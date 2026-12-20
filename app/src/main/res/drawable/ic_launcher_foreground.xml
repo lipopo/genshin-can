@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Four-pointed primogem-inspired star -->
+    <path
+        android:fillColor="#F4D078"
+        android:pathData="M54,24 L61,47 L84,54 L61,61 L54,84 L47,61 L24,54 L47,47 Z" />
+    <path
+        android:fillColor="#FFF5D6"
+        android:pathData="M54,34 L58,50 L74,54 L58,58 L54,74 L50,58 L34,54 L50,50 Z" />
+</vector>

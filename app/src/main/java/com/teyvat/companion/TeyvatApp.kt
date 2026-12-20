@@ -1,0 +1,66 @@
+package com.teyvat.companion
+
+import android.app.Application
+import com.teyvat.companion.core.network.NetworkClient
+import com.teyvat.companion.core.storage.MetadataStore
+import com.teyvat.companion.core.storage.TokenVault
+import com.teyvat.companion.data.api.EnkaService
+import com.teyvat.companion.data.api.GachaService
+import com.teyvat.companion.data.api.GameRecordService
+import com.teyvat.companion.data.api.PassportService
+import com.teyvat.companion.data.db.AppDatabase
+import com.teyvat.companion.data.repository.AbyssRepository
+import com.teyvat.companion.data.repository.AuthRepository
+import com.teyvat.companion.data.repository.CharacterRepository
+import com.teyvat.companion.data.repository.GachaRepository
+
+class AppContainer(app: Application) {
+    val json = NetworkClient.json
+    val httpClient = NetworkClient.httpClient
+
+    val tokenVault = TokenVault(app, json)
+    val metadataStore = MetadataStore(app, httpClient, json)
+    val database = AppDatabase.getInstance(app)
+
+    val passportService = PassportService(httpClient, json)
+    val gachaService = GachaService(httpClient, json)
+    val gameRecordService = GameRecordService(httpClient, json)
+    val enkaService = EnkaService(httpClient, json)
+
+    val authRepository = AuthRepository(passportService, database.accountDao(), tokenVault)
+    val gachaRepository = GachaRepository(
+        gachaService = gachaService,
+        passportService = passportService,
+        gachaDao = database.gachaDao(),
+        accountDao = database.accountDao(),
+        tokenVault = tokenVault,
+        json = json
+    )
+    val characterRepository = CharacterRepository(
+        enkaService = enkaService,
+        gameRecordService = gameRecordService,
+        authRepository = authRepository,
+        characterDao = database.characterDao(),
+        accountDao = database.accountDao(),
+        tokenVault = tokenVault,
+        metadataStore = metadataStore,
+        json = json
+    )
+    val abyssRepository = AbyssRepository(
+        gameRecordService = gameRecordService,
+        authRepository = authRepository,
+        abyssDao = database.abyssDao(),
+        tokenVault = tokenVault,
+        json = json
+    )
+}
+
+class TeyvatApp : Application() {
+    lateinit var container: AppContainer
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        container = AppContainer(this)
+    }
+}
