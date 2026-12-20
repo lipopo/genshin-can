@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -79,7 +80,6 @@ fun AccountScreen(vm: MainViewModel) {
     val qrState by vm.qrState.collectAsState()
     val saltConfig by vm.saltConfig.collectAsState()
     val isBusy by vm.isBusy.collectAsState()
-    val showCaptcha by vm.showCaptchaDialog.collectAsState()
 
     var showQrDialog by remember { mutableStateOf(false) }
     var showWebLogin by remember { mutableStateOf(false) }
@@ -108,8 +108,19 @@ fun AccountScreen(vm: MainViewModel) {
             }
         }
 
-        // Real-time Resin Card
+        // Real-time Resin Card + One-Tap Sync All
         if (activeAccount != null) {
+            item {
+                Button(
+                    onClick = { vm.syncAll() },
+                    enabled = !isBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("一键全部同步（树脂 · 角色圣遗物 · 深渊 · 抽卡）")
+                }
+            }
             item {
                 DailyNoteCard(
                     note = dailyNote,
@@ -268,10 +279,6 @@ fun AccountScreen(vm: MainViewModel) {
                 vm.saveSaltConfig(it)
             }
         )
-    }
-
-    if (showCaptcha) {
-        CaptchaWebViewDialog(onDismiss = { vm.dismissCaptchaDialog() })
     }
 }
 
@@ -542,7 +549,10 @@ private fun WebLoginDialog(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun CaptchaWebViewDialog(onDismiss: () -> Unit) {
+fun CaptchaWebViewDialog(
+    cookieHeader: String,
+    onDismiss: () -> Unit
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("完成人机验证 (1034)") },
@@ -558,10 +568,26 @@ private fun CaptchaWebViewDialog(onDismiss: () -> Unit) {
                         .height(360.dp)
                         .clip(RoundedCornerShape(8.dp)),
                     factory = { ctx ->
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(true)
+                        if (cookieHeader.isNotBlank()) {
+                            val domains = listOf(
+                                "https://webstatic.mihoyo.com",
+                                "https://api-takumi-record.mihoyo.com",
+                                "https://m.miyoushe.com"
+                            )
+                            cookieHeader.split(";")
+                                .map { it.trim() }
+                                .filter { it.contains("=") }
+                                .forEach { kv ->
+                                    domains.forEach { d -> cm.setCookie(d, "$kv; Path=/") }
+                                }
+                            cm.flush()
+                        }
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
-                            CookieManager.getInstance().setAcceptCookie(true)
+                            cm.setAcceptThirdPartyCookies(this, true)
                             webViewClient = WebViewClient()
                             loadUrl("https://webstatic.mihoyo.com/app/community-game-records/index.html")
                         }

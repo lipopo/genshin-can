@@ -41,9 +41,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.teyvat.companion.core.storage.TokenVault
 import com.teyvat.companion.ui.MainViewModel
 import com.teyvat.companion.ui.abyss.AbyssScreen
 import com.teyvat.companion.ui.account.AccountScreen
+import com.teyvat.companion.ui.account.CaptchaWebViewDialog
 import com.teyvat.companion.ui.character.CharacterScreen
 import com.teyvat.companion.ui.gacha.GachaScreen
 import com.teyvat.companion.ui.theme.TeyvatTheme
@@ -76,6 +78,8 @@ private fun TeyvatScaffold(vm: MainViewModel) {
     }
     var selectedTab by remember { mutableIntStateOf(0) }
     val statusMessage by vm.statusMessage.collectAsState()
+    val showCaptcha by vm.showCaptchaDialog.collectAsState()
+    val activeAccount by vm.activeAccount.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(vm) {
@@ -137,5 +141,17 @@ private fun TeyvatScaffold(vm: MainViewModel) {
                 }
             }
         }
+    }
+
+    if (showCaptcha) {
+        val cookieHeader = remember(activeAccount) {
+            activeAccount?.uid?.let { uid ->
+                vm.container.tokenVault.getTokens(uid)?.let { TokenVault.buildWebCookie(it) }
+            }.orEmpty()
+        }
+        CaptchaWebViewDialog(
+            cookieHeader = cookieHeader,
+            onDismiss = { vm.dismissCaptchaDialog() }
+        )
     }
 }

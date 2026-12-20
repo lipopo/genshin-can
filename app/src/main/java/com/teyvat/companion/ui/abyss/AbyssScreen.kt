@@ -50,9 +50,13 @@ import java.util.Locale
 @Composable
 fun AbyssScreen(vm: MainViewModel) {
     val records by vm.abyssRecords.collectAsState()
+    val characters by vm.characters.collectAsState()
     val isBusy by vm.isBusy.collectAsState()
     val json = vm.container.json
     val metadata = vm.container.metadataStore
+    val charNameMap = remember(characters) {
+        characters.associate { it.avatarId to it.name }
+    }
 
     var selectedScheduleId by remember(records) {
         mutableStateOf(records.firstOrNull()?.scheduleId)
@@ -154,8 +158,11 @@ fun AbyssScreen(vm: MainViewModel) {
                         }
                         if (mvp != null && mvp.damageValue > 0) {
                             HorizontalDivider()
+                            val mvpName = charNameMap[mvp.damageAvatarId]
+                                ?.takeIf { it.isNotBlank() && !it.startsWith("角色#") }
+                                ?: metadata.resolveCharacterName(mvp.damageAvatarId)
                             Text(
-                                text = "最强一击：${metadata.resolveCharacterName(mvp.damageAvatarId)} · ${mvp.damageValue}",
+                                text = "最强一击：$mvpName · ${mvp.damageValue}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = FiveStarGold,
                                 fontWeight = FontWeight.SemiBold

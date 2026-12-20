@@ -290,7 +290,11 @@ private fun CharacterDetailContent(ch: CharacterEntity, json: Json) {
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("核心战斗面板 (Enka 展柜)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = if (ch.source == "ENKA") "核心战斗面板 (Enka 展柜)" else "核心战斗面板 (米游社详情)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             PanelStat("生命上限", fightProps["2000"]?.toInt()?.toString() ?: "-")
                             PanelStat("攻击力", fightProps["2001"]?.toInt()?.toString() ?: "-")

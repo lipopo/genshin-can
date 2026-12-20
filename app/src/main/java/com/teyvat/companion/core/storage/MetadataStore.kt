@@ -1,6 +1,7 @@
 package com.teyvat.companion.core.storage
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -69,8 +70,8 @@ class MetadataStore(
 
     suspend fun refreshFromEnka(): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val charRaw = downloadText(ENKA_CHARACTERS_URL)
-            val locRaw = downloadText(ENKA_LOC_URL)
+            val charRaw = downloadFirstAvailable(ENKA_CHARACTERS_URLS)
+            val locRaw = downloadFirstAvailable(ENKA_LOC_URLS)
             val parsedChars = parseCharactersJson(charRaw)
             val parsedLoc = parseLocJson(locRaw)
             charactersFile.writeText(charRaw, Charsets.UTF_8)
@@ -78,7 +79,24 @@ class MetadataStore(
             charactersMap = parsedChars
             locZhCn = parsedLoc
             loadedFromDisk = true
+            Log.d(TAG, "Enka metadata updated: chars=${parsedChars.size} loc=${parsedLoc.size}")
+            Unit
+        }.onFailure {
+            Log.w(TAG, "Enka metadata update failed: ${it.message}")
         }
+    }
+
+    private fun downloadFirstAvailable(urls: List<String>): String {
+        var lastError: Throwable? = null
+        for (url in urls) {
+            try {
+                return downloadText(url)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Metadata download failed from $url: ${t.message}")
+                lastError = t
+            }
+        }
+        throw lastError ?: IllegalStateException("静态资源下载失败")
     }
 
     private fun downloadText(url: String): String {
@@ -143,10 +161,17 @@ class MetadataStore(
     }
 
     companion object {
-        private const val ENKA_CHARACTERS_URL =
+        private const val TAG = "TeyvatMeta"
+        private val ENKA_CHARACTERS_URLS = listOf(
+            "https://fastly.jsdelivr.net/gh/EnkaNetwork/API-docs@master/store/characters.json",
+            "https://cdn.jsdelivr.net/gh/EnkaNetwork/API-docs@master/store/characters.json",
             "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/characters.json"
-        private const val ENKA_LOC_URL =
+        )
+        private val ENKA_LOC_URLS = listOf(
+            "https://fastly.jsdelivr.net/gh/EnkaNetwork/API-docs@master/store/loc.json",
+            "https://cdn.jsdelivr.net/gh/EnkaNetwork/API-docs@master/store/loc.json",
             "https://raw.githubusercontent.com/EnkaNetwork/API-docs/master/store/loc.json"
+        )
 
         fun iconUrlFromName(iconName: String?): String {
             if (iconName.isNullOrBlank()) return ""

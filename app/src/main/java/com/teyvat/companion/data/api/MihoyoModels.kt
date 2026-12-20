@@ -49,6 +49,25 @@ data class QrRawAccount(
     val token: String = ""
 )
 
+// --- Passport App QR Login (ma-cn-passport) ---
+@Serializable
+data class PassportQrCreateData(
+    val url: String = "",
+    val ticket: String = ""
+)
+
+@Serializable
+data class PassportQrQueryReq(
+    val ticket: String
+)
+
+@Serializable
+data class PassportQrQueryData(
+    val status: String = "",
+    val tokens: List<TokenValue> = emptyList(),
+    @SerialName("user_info") val userInfo: TokenUserInfo? = null
+)
+
 // --- Token Exchange ---
 @Serializable
 data class GetTokenByGameTokenReq(
@@ -76,7 +95,9 @@ data class TokenByGameTokenData(
 
 @Serializable
 data class ExchangeTokenReq(
-    @SerialName("dst_token_type") val dstTokenType: Int
+    @SerialName("dst_token_type") val dstTokenType: Int,
+    @SerialName("src_token") val srcToken: TokenValue,
+    val mid: String
 )
 
 @Serializable
@@ -140,7 +161,7 @@ data class GameRoleItem(
 data class GenAuthKeyReq(
     @SerialName("auth_appid") val authAppId: String = "webview_gacha",
     @SerialName("game_biz") val gameBiz: String = "hk4e_cn",
-    @SerialName("game_uid") val gameUid: Int,
+    @SerialName("game_uid") val gameUid: Long,
     val region: String
 )
 
@@ -183,9 +204,71 @@ data class CharacterReq(
 )
 
 @Serializable
-data class MiyousheCharacterData(
-    val avatars: List<MiyousheAvatar> = emptyList()
+data class CharacterDetailReq(
+    @SerialName("role_id") val roleId: String,
+    val server: String,
+    @SerialName("character_ids") val characterIds: List<Int>
 )
+
+@Serializable
+data class MiyousheCharacterDetailData(
+    val list: List<MiyousheCharacterDetailItem> = emptyList(),
+    @SerialName("property_map") val propertyMap: Map<String, MiyoushePropertyInfo> = emptyMap()
+)
+
+@Serializable
+data class MiyousheCharacterDetailItem(
+    val base: MiyousheAvatar? = null,
+    val weapon: MiyousheWeapon? = null,
+    val relics: List<MiyousheDetailRelic> = emptyList(),
+    @SerialName("selected_properties") val selectedProperties: List<MiyousheSelectedProperty> = emptyList()
+)
+
+@Serializable
+data class MiyousheDetailRelic(
+    val id: Int = 0,
+    val name: String = "",
+    val icon: String = "",
+    val pos: Int = 0,
+    @SerialName("pos_name") val posName: String = "",
+    val rarity: Int = 5,
+    val level: Int = 0,
+    val set: MiyousheReliquarySet? = null,
+    @SerialName("main_property") val mainProperty: MiyoushePropertyValue? = null,
+    @SerialName("sub_property_list") val subPropertyList: List<MiyoushePropertyValue> = emptyList()
+)
+
+@Serializable
+data class MiyoushePropertyValue(
+    @SerialName("property_type") val propertyType: Int = 0,
+    val value: String = "",
+    @SerialName("val") val legacyVal: String = "",
+    val times: Int = 0
+) {
+    fun rawValue(): String = value.ifBlank { legacyVal }
+}
+
+@Serializable
+data class MiyousheSelectedProperty(
+    @SerialName("property_type") val propertyType: Int = 0,
+    val base: String = "",
+    val add: String = "",
+    val final: String = ""
+)
+
+@Serializable
+data class MiyoushePropertyInfo(
+    @SerialName("property_type") val propertyType: Int = 0,
+    val name: String = ""
+)
+
+@Serializable
+data class MiyousheCharacterData(
+    val avatars: List<MiyousheAvatar> = emptyList(),
+    val list: List<MiyousheAvatar> = emptyList()
+) {
+    fun allAvatars(): List<MiyousheAvatar> = avatars.ifEmpty { list }
+}
 
 @Serializable
 data class MiyousheAvatar(

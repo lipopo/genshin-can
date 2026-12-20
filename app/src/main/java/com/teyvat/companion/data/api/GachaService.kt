@@ -1,6 +1,8 @@
 package com.teyvat.companion.data.api
 
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
@@ -72,14 +74,32 @@ class GachaService(
             .addQueryParameter("authkey", params.authkey)
             .build()
 
-        val req = Request.Builder().url(url).get().build()
-        httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw MihoyoApiException(resp.code, "拉取抽卡记录失败: HTTP ${resp.code}")
+        val req = Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36"
+            )
+            .get()
+            .build()
+
+        var attempt = 0
+        while (attempt <= 2) {
+            val decoded = httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw MihoyoApiException(resp.code, "拉取抽卡记录失败: HTTP ${resp.code}")
+                }
+                val raw = resp.body?.string() ?: throw MihoyoApiException(-1, "抽卡响应为空")
+                json.decodeFromString<MihoyoResp<GachaLogData>>(raw)
             }
-            val raw = resp.body?.string() ?: throw MihoyoApiException(-1, "抽卡响应为空")
-            val decoded = json.decodeFromString<MihoyoResp<GachaLogData>>(raw)
+            if (decoded.retcode == -110 && attempt < 2) {
+                attempt++
+                Log.w(TAG, "getGachaLog rate limited (-110) on banner=$gachaType, retry #$attempt")
+                delay(1200L * attempt)
+                continue
+            }
             if (decoded.retcode != 0) {
+                Log.w(TAG, "getGachaLog retcode=${decoded.retcode} banner=$gachaType message=${decoded.message}")
                 val hint = when (decoded.retcode) {
                     -101 -> "authkey 已过期，请重新同步"
                     -110 -> "请求过于频繁，请稍后再试"
@@ -87,7 +107,12 @@ class GachaService(
                 }
                 throw MihoyoApiException(decoded.retcode, hint)
             }
-            decoded.data ?: GachaLogData()
+            return@withContext decoded.data ?: GachaLogData()
         }
+        GachaLogData()
+    }
+
+    companion object {
+        private const val TAG = "TeyvatGacha"
     }
 }

@@ -1,5 +1,6 @@
 package com.teyvat.companion.data.api
 
+import android.util.Log
 import com.teyvat.companion.core.crypto.DynamicSecret
 import com.teyvat.companion.core.crypto.SaltConfig
 import com.teyvat.companion.core.network.NetworkClient
@@ -18,7 +19,12 @@ import java.util.UUID
 sealed class QrPollResult {
     data object Init : QrPollResult()
     data object Scanned : QrPollResult()
-    data class Confirmed(val uid: String, val gameToken: String) : QrPollResult()
+    data class Confirmed(
+        val aid: String,
+        val mid: String = "",
+        val stoken: String = "",
+        val gameToken: String = ""
+    ) : QrPollResult()
     data object Expired : QrPollResult()
     data class Failed(val message: String) : QrPollResult()
 }
@@ -33,43 +39,84 @@ class PassportService(
     private val httpClient: OkHttpClient,
     private val json: Json
 ) {
-    suspend fun fetchQrCode(deviceId: String): QrSession = withContext(Dispatchers.IO) {
-        val bodyStr = json.encodeToString(QrFetchReq(appId = "4", device = deviceId))
+    suspend fun fetchQrCode(
+        deviceId: String,
+        deviceFp: String = "",
+        saltConfig: SaltConfig = SaltConfig()
+    ): QrSession = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("https://hk4e-sdk.mihoyo.com/hk4e_cn/combo/panda/qrcode/fetch")
-            .post(NetworkClient.jsonBody(bodyStr))
+            .url("https://passport-api.mihoyo.com/account/ma-cn-passport/app/createQRLogin")
+            .post(NetworkClient.jsonBody("{}"))
+            .applyMiyousheHeaders(
+                saltConfig = saltConfig,
+                deviceId = deviceId,
+                deviceFp = deviceFp,
+                clientType = "2",
+                referer = "https://app.mihoyo.com",
+                includeAppId = true
+            )
             .build()
-        val resp = executeDecode<QrFetchData>(req)
-        val url = resp.data?.url ?: throw MihoyoApiException(resp.retcode, "未返回二维码地址")
-        val ticket = url.toHttpUrlOrNull()?.queryParameter("ticket")
-            ?: throw MihoyoApiException(-1, "二维码地址缺少 ticket 参数")
+        val resp = executeDecode<PassportQrCreateData>(req)
+        Log.d(TAG, "createQRLogin retcode=${resp.retcode} message=${resp.message}")
+        if (resp.retcode != 0) {
+            throw MihoyoApiException(resp.retcode, "${resp.message} (${resp.retcode})")
+        }
+        val url = resp.data?.url.orEmpty()
+        if (url.isBlank()) {
+            throw MihoyoApiException(resp.retcode, "未返回二维码地址")
+        }
+        val ticket = resp.data?.ticket?.ifBlank {
+            url.toHttpUrlOrNull()?.queryParameter("tk")
+                ?: url.toHttpUrlOrNull()?.queryParameter("ticket")
+        }.orEmpty()
+        if (ticket.isBlank()) {
+            throw MihoyoApiException(-1, "二维码地址缺少 ticket 参数")
+        }
         QrSession(url = url, ticket = ticket)
     }
 
-    suspend fun queryQrCode(deviceId: String, ticket: String): QrPollResult =
+    suspend fun queryQrCode(
+        deviceId: String,
+        ticket: String,
+        deviceFp: String = "",
+        saltConfig: SaltConfig = SaltConfig()
+    ): QrPollResult =
         withContext(Dispatchers.IO) {
-            val bodyStr = json.encodeToString(QrQueryReq(appId = "4", device = deviceId, ticket = ticket))
+            val bodyStr = json.encodeToString(PassportQrQueryReq(ticket = ticket))
             val req = Request.Builder()
-                .url("https://hk4e-sdk.mihoyo.com/hk4e_cn/combo/panda/qrcode/query")
+                .url("https://passport-api.mihoyo.com/account/ma-cn-passport/app/queryQRLoginStatus")
                 .post(NetworkClient.jsonBody(bodyStr))
+                .applyMiyousheHeaders(
+                    saltConfig = saltConfig,
+                    deviceId = deviceId,
+                    deviceFp = deviceFp,
+                    clientType = "2",
+                    referer = "https://app.mihoyo.com",
+                    includeAppId = true
+                )
                 .build()
             val raw = executeRaw(req)
-            val resp = json.decodeFromString<MihoyoResp<QrQueryData>>(raw)
+            val resp = json.decodeFromString<MihoyoResp<PassportQrQueryData>>(raw)
+            Log.d(TAG, "queryQRLoginStatus retcode=${resp.retcode} status=${resp.data?.status} tokensCount=${resp.data?.tokens?.size ?: 0}")
             when {
-                resp.retcode == -106 -> QrPollResult.Expired
+                resp.retcode == -3501 || resp.retcode == -106 -> QrPollResult.Expired
+                resp.retcode == -3505 -> QrPollResult.Failed("用户已取消登录")
                 resp.retcode != 0 -> QrPollResult.Failed("${resp.message} (${resp.retcode})")
-                resp.data?.stat == "Init" -> QrPollResult.Init
-                resp.data?.stat == "Scanned" -> QrPollResult.Scanned
-                resp.data?.stat == "Confirmed" -> {
-                    val rawJson = resp.data.payload?.raw.orEmpty()
-                    val acct = json.decodeFromString<QrRawAccount>(rawJson)
-                    if (acct.uid.isBlank() || acct.token.isBlank()) {
-                        QrPollResult.Failed("扫码已确认但未解析到账号凭据")
+                resp.data?.status == "Created" || resp.data?.status == "Init" -> QrPollResult.Init
+                resp.data?.status == "Scanned" -> QrPollResult.Scanned
+                resp.data?.status == "Confirmed" -> {
+                    val data = resp.data
+                    val stoken = data.tokens.firstOrNull { it.tokenType == 1 }?.token
+                        ?: data.tokens.firstOrNull { it.token.isNotBlank() }?.token.orEmpty()
+                    val aid = data.userInfo?.aid.orEmpty()
+                    val mid = data.userInfo?.mid.orEmpty()
+                    if (stoken.isBlank()) {
+                        QrPollResult.Failed("扫码已确认但未返回 SToken")
                     } else {
-                        QrPollResult.Confirmed(uid = acct.uid, gameToken = acct.token)
+                        QrPollResult.Confirmed(aid = aid, mid = mid, stoken = stoken)
                     }
                 }
-                else -> QrPollResult.Failed("未知二维码状态: ${resp.data?.stat}")
+                else -> QrPollResult.Failed("未知二维码状态: ${resp.data?.status}")
             }
         }
 
@@ -120,10 +167,18 @@ class PassportService(
     ): AccountTokens = withContext(Dispatchers.IO) {
         var result = base
         val stokenCookie = TokenVault.buildStokenCookie(base)
+        Log.d(TAG, "exchangeTokens start hasStoken=${base.hasStoken()} hasMid=${base.mid.isNotBlank()} hasAid=${base.aid.isNotBlank()}")
 
-        // LToken v2
+        // 1. Modern ma-cn-session/app/exchange: SToken v2 -> LToken v2 (dst_token_type = 2)
         runCatching {
-            val body = json.encodeToString(ExchangeTokenReq(dstTokenType = 2))
+            val body = json.encodeToString(
+                ExchangeTokenReq(
+                    dstTokenType = 2,
+                    srcToken = TokenValue(tokenType = 1, token = base.stoken),
+                    mid = base.mid
+                )
+            )
+            val ds = DynamicSecret.generateDs2(saltConfig.saltProd, body = body)
             val req = Request.Builder()
                 .url("https://passport-api.mihoyo.com/account/ma-cn-session/app/exchange")
                 .post(NetworkClient.jsonBody(body))
@@ -134,21 +189,28 @@ class PassportService(
                     clientType = "2",
                     referer = "https://app.mihoyo.com",
                     cookie = stokenCookie,
+                    ds = ds,
                     includeAppId = true
                 )
                 .build()
             val resp = executeDecode<ExchangeTokenData>(req)
-            if (resp.retcode == 0) {
-                val lt = resp.data?.token?.token?.ifBlank { resp.data.ltoken }.orEmpty()
-                if (lt.isNotBlank()) {
-                    result = result.copy(ltokenV2 = lt)
-                }
+            val lt = resp.data?.token?.token?.ifBlank { resp.data.ltoken }.orEmpty()
+            Log.d(TAG, "exchange(dst=2) retcode=${resp.retcode} message=${resp.message} hasLtoken=${lt.isNotBlank()}")
+            if (resp.retcode == 0 && lt.isNotBlank()) {
+                result = if (lt.startsWith("v2_")) result.copy(ltokenV2 = lt) else result.copy(ltoken = lt)
             }
-        }
+        }.onFailure { Log.w(TAG, "exchange(dst=2) exception: ${it.message}") }
 
-        // CookieToken v2
+        // 2. Modern ma-cn-session/app/exchange: SToken v2 -> CookieToken v2 (dst_token_type = 4)
         runCatching {
-            val body = json.encodeToString(ExchangeTokenReq(dstTokenType = 4))
+            val body = json.encodeToString(
+                ExchangeTokenReq(
+                    dstTokenType = 4,
+                    srcToken = TokenValue(tokenType = 1, token = base.stoken),
+                    mid = base.mid
+                )
+            )
+            val ds = DynamicSecret.generateDs2(saltConfig.saltProd, body = body)
             val req = Request.Builder()
                 .url("https://passport-api.mihoyo.com/account/ma-cn-session/app/exchange")
                 .post(NetworkClient.jsonBody(body))
@@ -159,61 +221,19 @@ class PassportService(
                     clientType = "2",
                     referer = "https://app.mihoyo.com",
                     cookie = stokenCookie,
+                    ds = ds,
                     includeAppId = true
                 )
                 .build()
             val resp = executeDecode<ExchangeTokenData>(req)
-            if (resp.retcode == 0) {
-                val ct = resp.data?.token?.token?.ifBlank { resp.data.cookieToken }.orEmpty()
-                if (ct.isNotBlank()) {
-                    result = result.copy(cookieTokenV2 = ct)
-                }
+            val ct = resp.data?.token?.token?.ifBlank { resp.data.cookieToken }.orEmpty()
+            Log.d(TAG, "exchange(dst=4) retcode=${resp.retcode} message=${resp.message} hasCookieToken=${ct.isNotBlank()}")
+            if (resp.retcode == 0 && ct.isNotBlank()) {
+                result = if (ct.startsWith("v2_")) result.copy(cookieTokenV2 = ct) else result.copy(cookieToken = ct)
             }
-        }
+        }.onFailure { Log.w(TAG, "exchange(dst=4) exception: ${it.message}") }
 
-        // Legacy fallbacks if exchange didn't populate cookies
-        if (result.cookieTokenV2.isBlank() && result.cookieToken.isBlank()) {
-            runCatching {
-                val req = Request.Builder()
-                    .url(
-                        "https://api-takumi.mihoyo.com/auth/api/getCookieAccountInfoBySToken" +
-                            "?stoken=${base.stoken}&uid=${base.aid}"
-                    )
-                    .get()
-                    .applyMiyousheHeaders(
-                        saltConfig = saltConfig,
-                        deviceId = deviceId,
-                        deviceFp = deviceFp,
-                        cookie = stokenCookie
-                    )
-                    .build()
-                val resp = executeDecode<CookieAccountInfoData>(req)
-                if (resp.retcode == 0 && resp.data?.cookieToken?.isNotBlank() == true) {
-                    result = result.copy(cookieToken = resp.data.cookieToken)
-                }
-            }
-        }
-
-        if (result.ltokenV2.isBlank() && result.ltoken.isBlank()) {
-            runCatching {
-                val req = Request.Builder()
-                    .url("https://passport-api.mihoyo.com/account/auth/api/getLTokenBySToken")
-                    .get()
-                    .applyMiyousheHeaders(
-                        saltConfig = saltConfig,
-                        deviceId = deviceId,
-                        deviceFp = deviceFp,
-                        cookie = stokenCookie,
-                        includeAppId = true
-                    )
-                    .build()
-                val resp = executeDecode<LTokenData>(req)
-                if (resp.retcode == 0 && resp.data?.ltoken?.isNotBlank() == true) {
-                    result = result.copy(ltoken = resp.data.ltoken)
-                }
-            }
-        }
-
+        Log.d(TAG, "exchangeTokens done hasWebCookie=${result.hasWebCookie()}")
         result
     }
 
@@ -251,22 +271,53 @@ class PassportService(
         deviceFp: String,
         saltConfig: SaltConfig
     ): List<GameRoleItem> = withContext(Dispatchers.IO) {
-        val cookie = TokenVault.buildWebCookie(tokens).ifBlank { TokenVault.buildStokenCookie(tokens) }
-        val req = Request.Builder()
-            .url("https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=hk4e_cn")
-            .get()
-            .applyMiyousheHeaders(
-                saltConfig = saltConfig,
-                deviceId = deviceId,
-                deviceFp = deviceFp,
-                cookie = cookie
-            )
-            .build()
-        val resp = executeDecode<UserGameRolesData>(req)
-        if (resp.retcode != 0) {
-            throw MihoyoApiException(resp.retcode, "查询绑定角色失败: ${resp.message} (${resp.retcode})")
+        if (tokens.hasWebCookie()) {
+            val cookie = TokenVault.buildWebCookie(tokens)
+            val req = Request.Builder()
+                .url("https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=hk4e_cn")
+                .get()
+                .applyMiyousheHeaders(
+                    saltConfig = saltConfig,
+                    deviceId = deviceId,
+                    deviceFp = deviceFp,
+                    cookie = cookie
+                )
+                .build()
+            val resp = executeDecode<UserGameRolesData>(req)
+            Log.d(TAG, "getUserGameRolesByCookie retcode=${resp.retcode} count=${resp.data?.list?.size ?: 0}")
+            if (resp.retcode == 0) {
+                return@withContext resp.data?.list.orEmpty()
+            }
+            if (!tokens.hasStoken()) {
+                throw MihoyoApiException(resp.retcode, "查询绑定角色失败: ${resp.message} (${resp.retcode})")
+            }
         }
-        resp.data?.list.orEmpty()
+
+        if (tokens.hasStoken()) {
+            val ds = DynamicSecret.generateDs1(saltConfig.saltLK2)
+            val req = Request.Builder()
+                .url("https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByStoken?game_biz=hk4e_cn")
+                .get()
+                .applyMiyousheHeaders(
+                    saltConfig = saltConfig,
+                    deviceId = deviceId,
+                    deviceFp = deviceFp,
+                    clientType = "5",
+                    referer = "https://app.mihoyo.com",
+                    cookie = TokenVault.buildStokenCookie(tokens),
+                    ds = ds,
+                    includeAppId = true
+                )
+                .build()
+            val resp = executeDecode<UserGameRolesData>(req)
+            Log.d(TAG, "getUserGameRolesByStoken retcode=${resp.retcode} count=${resp.data?.list?.size ?: 0}")
+            if (resp.retcode != 0) {
+                throw MihoyoApiException(resp.retcode, "查询绑定角色失败: ${resp.message} (${resp.retcode})")
+            }
+            return@withContext resp.data?.list.orEmpty()
+        }
+
+        throw MihoyoApiException(-100, "查询绑定角色失败: 缺少有效登录凭据")
     }
 
     suspend fun genGachaAuthKey(
@@ -280,13 +331,13 @@ class PassportService(
         if (!tokens.hasStoken()) {
             throw MihoyoApiException(-100, "当前账号缺少 SToken，请先使用米游社扫码登录")
         }
-        val uidInt = uid.toIntOrNull()
+        val uidLong = uid.toLongOrNull()
             ?: throw MihoyoApiException(-1, "UID 格式不正确: $uid")
         val bodyStr = json.encodeToString(
             GenAuthKeyReq(
                 authAppId = "webview_gacha",
                 gameBiz = "hk4e_cn",
-                gameUid = uidInt,
+                gameUid = uidLong,
                 region = region
             )
         )
@@ -306,6 +357,7 @@ class PassportService(
             )
             .build()
         val resp = executeDecode<GenAuthKeyData>(req)
+        Log.d(TAG, "genAuthKey retcode=${resp.retcode} message=${resp.message} hasKey=${resp.data?.authkey?.isNotBlank() == true}")
         if (resp.retcode != 0) {
             throw MihoyoApiException(
                 resp.retcode,
@@ -323,9 +375,14 @@ class PassportService(
     private fun executeRaw(request: Request): String {
         httpClient.newCall(request).execute().use { resp ->
             if (!resp.isSuccessful) {
+                Log.w(TAG, "HTTP ${resp.code} for ${request.url.encodedPath}")
                 throw MihoyoApiException(resp.code, "网络请求失败: HTTP ${resp.code}")
             }
             return resp.body?.string() ?: throw MihoyoApiException(-1, "服务器响应为空")
         }
+    }
+
+    companion object {
+        private const val TAG = "TeyvatAuth"
     }
 }

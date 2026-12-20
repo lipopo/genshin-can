@@ -29,28 +29,38 @@ class AuthRepository(
 
     suspend fun startQrLogin(): QrSession {
         val deviceId = tokenVault.getOrCreateDeviceId()
-        return passportService.fetchQrCode(deviceId)
+        val fp = getOrRegisterDeviceFp()
+        val saltConfig = tokenVault.getSaltConfig()
+        return passportService.fetchQrCode(deviceId, fp, saltConfig)
     }
 
     suspend fun pollQrOnce(ticket: String): QrPollResult {
         val deviceId = tokenVault.getOrCreateDeviceId()
-        return passportService.queryQrCode(deviceId, ticket)
+        val fp = tokenVault.getDeviceFp()
+        val saltConfig = tokenVault.getSaltConfig()
+        return passportService.queryQrCode(deviceId, ticket, fp, saltConfig)
     }
 
-    suspend fun completeLoginWithGameToken(
-        accountId: String,
-        gameToken: String
+    suspend fun completeLoginWithConfirmed(
+        aid: String,
+        mid: String,
+        stoken: String,
+        gameToken: String = ""
     ): Result<List<AccountEntity>> = runCatching {
         val deviceId = tokenVault.getOrCreateDeviceId()
         val saltConfig = tokenVault.getSaltConfig()
         val fp = getOrRegisterDeviceFp()
 
-        val baseTokens = passportService.getStokenByGameToken(
-            accountId = accountId,
-            gameToken = gameToken,
-            deviceId = deviceId,
-            saltConfig = saltConfig
-        )
+        val baseTokens = if (stoken.isNotBlank()) {
+            AccountTokens(aid = aid, mid = mid, stoken = stoken)
+        } else {
+            passportService.getStokenByGameToken(
+                accountId = aid,
+                gameToken = gameToken,
+                deviceId = deviceId,
+                saltConfig = saltConfig
+            )
+        }
         val fullTokens = passportService.exchangeTokens(
             base = baseTokens,
             deviceId = deviceId,
@@ -87,20 +97,27 @@ class AuthRepository(
         saved
     }
 
-    suspend fun refreshWebCookiesIfNeeded(uid: String): AccountTokens? {
+    suspend fun refreshWebCookiesIfNeeded(
+        uid: String,
+        forceRefresh: Boolean = false
+    ): AccountTokens? {
         val tokens = tokenVault.getTokens(uid) ?: return null
-        if (tokens.hasWebCookie() || !tokens.hasStoken()) return tokens
+        if ((!forceRefresh && tokens.hasWebCookie()) || !tokens.hasStoken()) return tokens
         return runCatching {
             val deviceId = tokenVault.getOrCreateDeviceId()
             val fp = getOrRegisterDeviceFp()
             val updated = passportService.exchangeTokens(
-                base = tokens,
+                base = tokens.copy(ltokenV2 = "", cookieTokenV2 = "", ltoken = "", cookieToken = ""),
                 deviceId = deviceId,
                 deviceFp = fp,
                 saltConfig = tokenVault.getSaltConfig()
             )
-            tokenVault.saveTokens(uid, updated)
-            updated
+            if (updated.hasWebCookie()) {
+                tokenVault.saveTokens(uid, updated)
+                updated
+            } else {
+                tokens
+            }
         }.getOrDefault(tokens)
     }
 

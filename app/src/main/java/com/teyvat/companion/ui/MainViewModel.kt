@@ -92,6 +92,22 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val toastEvent = _toastEvent.asSharedFlow()
 
     private var qrPollJob: Job? = null
+    private var autoRefreshedUid: String? = null
+
+    init {
+        viewModelScope.launch {
+            activeAccount.collect { acct ->
+                if (acct != null && acct.authMode != "UID_ONLY" && acct.authMode != "URL_OS" && autoRefreshedUid != acct.uid) {
+                    autoRefreshedUid = acct.uid
+                    runCatching {
+                        container.abyssRepository.fetchDailyNote(acct).onSuccess { note ->
+                            _dailyNote.value = note
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fun selectBanner(uigfType: String) {
         _selectedBanner.value = uigfType
@@ -138,7 +154,12 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
                             ticket = session.ticket,
                             statusText = "正在换取 SToken v2 与绑定角色..."
                         )
-                        container.authRepository.completeLoginWithGameToken(poll.uid, poll.gameToken)
+                        container.authRepository.completeLoginWithConfirmed(
+                            aid = poll.aid,
+                            mid = poll.mid,
+                            stoken = poll.stoken,
+                            gameToken = poll.gameToken
+                        )
                             .onSuccess { list ->
                                 val first = list.first()
                                 _qrState.value = QrLoginUiState.Success(
@@ -263,13 +284,75 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     fun syncMiyousheCharacters() {
         val acct = activeAccount.value ?: return notify("请先登录米游社")
-        runBusy("正在同步米游社全角色与武器...") {
-            container.characterRepository.syncMiyousheCharacters(acct)
-                .onSuccess { count -> notify("已同步 $count 名角色") }
+        runBusy("正在同步米游社全角色与圣遗物...") {
+            container.characterRepository.syncMiyousheCharacters(acct) { progress ->
+                _statusMessage.value = progress
+            }
+                .onSuccess { count -> notify("已同步 $count 名角色与圣遗物") }
                 .onFailure { err ->
                     if (err is CaptchaRequiredException) _showCaptchaDialog.value = true
                     notify("同步失败：${err.message}")
                 }
+        }
+    }
+
+    fun syncAll() {
+        val acct = activeAccount.value ?: return notify("请先登录米游社账号")
+        runBusy("开始一键全部同步...") {
+            val summary = mutableListOf<String>()
+            var hitCaptcha = false
+
+            // 1. 实时便笺（树脂）
+            _statusMessage.value = "1/4 正在刷新实时树脂便笺..."
+            container.abyssRepository.fetchDailyNote(acct)
+                .onSuccess { note ->
+                    _dailyNote.value = note
+                    summary += "树脂 ${note.currentResin}/${note.maxResin}"
+                }
+                .onFailure { err ->
+                    if (err is CaptchaRequiredException) hitCaptcha = true
+                }
+
+            // 2. 米游社全角色与圣遗物详情
+            if (!hitCaptcha) {
+                _statusMessage.value = "2/4 正在同步全角色与圣遗物..."
+                container.characterRepository.syncMiyousheCharacters(acct) { p ->
+                    _statusMessage.value = "2/4 $p"
+                }
+                    .onSuccess { count -> summary += "角色 $count 名" }
+                    .onFailure { err ->
+                        if (err is CaptchaRequiredException) hitCaptcha = true
+                    }
+            }
+
+            // 3. 深境螺旋
+            if (!hitCaptcha) {
+                _statusMessage.value = "3/4 正在同步深境螺旋..."
+                container.abyssRepository.syncSpiralAbyss(acct)
+                    .onSuccess { count -> summary += "深渊 $count 期" }
+                    .onFailure { err ->
+                        if (err is CaptchaRequiredException) hitCaptcha = true
+                    }
+            }
+
+            // 4. 抽卡记录增量同步（SToken）
+            if (!hitCaptcha && acct.authMode == "STOKEN") {
+                _statusMessage.value = "4/4 正在增量同步抽卡记录..."
+                container.gachaRepository.syncViaStoken(acct) { p ->
+                    _statusMessage.value = "4/4 $p"
+                }
+                    .onSuccess { sum -> summary += "抽卡+${sum.addedCount}" }
+                    .onFailure { /* ignore optional gacha error in batch */ }
+            }
+
+            if (hitCaptcha) {
+                _showCaptchaDialog.value = true
+                notify("触发米游社人机验证 (1034)，请完成验证后再点一次「一键全部同步」")
+            } else if (summary.isNotEmpty()) {
+                notify("一键同步完成：${summary.joinToString(" · ")}")
+            } else {
+                notify("一键同步未获取到数据，请检查登录状态")
+            }
         }
     }
 

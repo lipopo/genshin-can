@@ -45,7 +45,11 @@ class GachaRepository(
         }
         onProgress("正在签发祈愿 authkey...")
         val deviceId = vault.getOrCreateDeviceId()
-        val fp = vault.getDeviceFp()
+        val fp = vault.getDeviceFp().ifBlank {
+            runCatching { passportService.fetchDeviceFp(deviceId) }
+                .getOrDefault("")
+                .also { if (it.isNotBlank()) vault.saveDeviceFp(it) }
+        }
         val keyData = passportService.genGachaAuthKey(
             tokens = tokens,
             uid = account.uid,
