@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -48,6 +49,7 @@ import com.teyvat.companion.ui.account.AccountScreen
 import com.teyvat.companion.ui.account.CaptchaWebViewDialog
 import com.teyvat.companion.ui.character.CharacterScreen
 import com.teyvat.companion.ui.gacha.GachaScreen
+import com.teyvat.companion.ui.simulator.SimulatorScreen
 import com.teyvat.companion.ui.theme.TeyvatTheme
 
 private data class NavTab(val label: String, val icon: ImageVector)
@@ -73,6 +75,7 @@ private fun TeyvatScaffold(vm: MainViewModel) {
             NavTab("抽卡", Icons.Default.AutoAwesome),
             NavTab("角色", Icons.Default.Group),
             NavTab("深渊", Icons.Default.Whatshot),
+            NavTab("推演", Icons.Default.Science),
             NavTab("我的", Icons.Default.AccountCircle)
         )
     }
@@ -137,7 +140,8 @@ private fun TeyvatScaffold(vm: MainViewModel) {
                     0 -> GachaScreen(vm)
                     1 -> CharacterScreen(vm)
                     2 -> AbyssScreen(vm)
-                    3 -> AccountScreen(vm)
+                    3 -> SimulatorScreen(vm)
+                    4 -> AccountScreen(vm)
                 }
             }
         }
