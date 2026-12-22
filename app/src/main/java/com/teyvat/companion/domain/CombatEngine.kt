@@ -271,11 +271,16 @@ object CombatEngine {
             )
         }
 
-        // Approximate base stat (~45% of total stat for ATK/HP/DEF) when applying % buffs
+        // Realistic Lv-scaled base stat for applying % buffs (Lv.90 5★: Base ATK ~900, Base HP ~12500, Base DEF ~780)
+        val lvScale = (panel.level.coerceIn(1, 100) / 90.0).coerceIn(0.25, 1.12)
+        val estBaseAtk = (if (panel.rarity >= 5) 900.0 else 730.0) * lvScale
+        val estBaseHp = (if (panel.rarity >= 5) 12800.0 else 10800.0) * lvScale
+        val estBaseDef = (if (panel.rarity >= 5) 780.0 else 680.0) * lvScale
+
         val statValue = when (scalingStat) {
-            ScalingStat.ATK -> panel.atk + (panel.atk * 0.45 * buffs.atkPercentBonus) + buffs.flatAtkBonus
-            ScalingStat.HP -> panel.hp + (panel.hp * 0.45 * buffs.hpPercentBonus)
-            ScalingStat.DEF -> panel.def + (panel.def * 0.45 * buffs.defPercentBonus)
+            ScalingStat.ATK -> panel.atk + (estBaseAtk * buffs.atkPercentBonus) + buffs.flatAtkBonus
+            ScalingStat.HP -> panel.hp + (estBaseHp * buffs.hpPercentBonus)
+            ScalingStat.DEF -> panel.def + (estBaseDef * buffs.defPercentBonus)
             ScalingStat.EM -> effEm
         }
 

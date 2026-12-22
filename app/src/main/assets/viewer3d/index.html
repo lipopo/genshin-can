@@ -1,0 +1,1051 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>Teyvat 3D Stage</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, #1d2538 0%, #0d111a 75%, #07090f 100%);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    touch-action: none;
+    user-select: none;
+  }
+  #canvas-host { width: 100%; height: 100%; position: relative; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #loading {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px;
+    background: rgba(10, 13, 22, 0.72); color: #e6ecf8; font-size: 13px;
+    pointer-events: none; opacity: 0; transition: opacity 0.2s ease;
+  }
+  #loading.visible { opacity: 1; }
+  .spinner {
+    width: 32px; height: 32px; border-radius: 50%;
+    border: 3px solid rgba(255,255,255,0.18);
+    border-top-color: #6cc8ff;
+    animation: spin 0.85s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="canvas-host"></div>
+<div id="loading"><div class="spinner"></div><div id="loading-text">正在加载 3D 模型...</div></div>
+<script src="three_bundle.js"></script>
+<script>
+(function () {
+  const { THREE, OrbitControls, GLTFLoader, MMDLoader, TGALoader } = window.TeyvatThree;
+
+  const host = document.getElementById('canvas-host');
+  const loadingEl = document.getElementById('loading');
+  const loadingText = document.getElementById('loading-text');
+
+  const scene = new THREE.Scene();
+  const initW = Math.max(host.clientWidth || window.innerWidth || 360, 1);
+  const initH = Math.max(host.clientHeight || window.innerHeight || 640, 1);
+  const camera = new THREE.PerspectiveCamera(38, initW / initH, 0.05, 200);
+  camera.position.set(0, 1.32, 3.45);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(initW, initH, false);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  // Balanced exposure without washing out anime cel-shaded PMX textures
+  renderer.toneMapping = THREE.LinearToneMapping;
+  renderer.toneMappingExposure = 0.94;
+  host.appendChild(renderer.domElement);
+
+  let lastW = initW;
+  let lastH = initH;
+  function syncViewportSize() {
+    const w = host.clientWidth || window.innerWidth;
+    const h = host.clientHeight || window.innerHeight;
+    if (w > 0 && h > 0 && (w !== lastW || h !== lastH)) {
+      lastW = w;
+      lastH = h;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+    }
+  }
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.07;
+  controls.minDistance = 0.7;
+  controls.maxDistance = 12.0;
+  controls.maxPolarAngle = Math.PI * 0.62;
+  controls.target.set(0, 1.0, 0);
+  controls.autoRotate = true;
+  controls.autoRotateSpeed = 1.1;
+
+  // Calibrated Anime Lighting (prevents pale/washed-out skin & dark fabric)
+  const hemiLight = new THREE.HemisphereLight(0xfff6eb, 0x384159, 0.72);
+  scene.add(hemiLight);
+
+  const keyLight = new THREE.DirectionalLight(0xfff5e8, 0.95);
+  keyLight.position.set(2.4, 4.2, 3.4);
+  scene.add(keyLight);
+
+  const fillLight = new THREE.DirectionalLight(0x9bc4f5, 0.32);
+  fillLight.position.set(-3.0, 2.0, -1.6);
+  scene.add(fillLight);
+
+  const rimLight = new THREE.PointLight(0x4cc2f1, 0.75, 8.0);
+  rimLight.position.set(0, 1.9, -2.1);
+  scene.add(rimLight);
+
+  // Stage Pedestal
+  const stageGroup = new THREE.Group();
+  scene.add(stageGroup);
+
+  const floorGeo = new THREE.CylinderGeometry(1.22, 1.32, 0.08, 48);
+  const floorMat = new THREE.MeshStandardMaterial({
+    color: 0x141926, metalness: 0.45, roughness: 0.45
+  });
+  const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+  floorMesh.position.y = -0.04;
+  stageGroup.add(floorMesh);
+
+  const ringGeo = new THREE.TorusGeometry(1.23, 0.018, 12, 64);
+  const ringMat = new THREE.MeshStandardMaterial({
+    color: 0x4cc2f1, emissive: 0x4cc2f1, emissiveIntensity: 1.2, metalness: 0.6, roughness: 0.2
+  });
+  const outerRing = new THREE.Mesh(ringGeo, ringMat);
+  outerRing.rotation.x = Math.PI / 2;
+  outerRing.position.y = 0.005;
+  stageGroup.add(outerRing);
+
+  const innerRingGeo = new THREE.RingGeometry(0.74, 0.77, 48);
+  const innerRingMat = new THREE.MeshBasicMaterial({
+    color: 0x4cc2f1, side: THREE.DoubleSide, transparent: true, opacity: 0.42
+  });
+  const innerRing = new THREE.Mesh(innerRingGeo, innerRingMat);
+  innerRing.rotation.x = -Math.PI / 2;
+  innerRing.position.y = 0.008;
+  stageGroup.add(innerRing);
+
+  // Ambient floating particles
+  const particleCount = 44;
+  const pPos = new Float32Array(particleCount * 3);
+  for (let i = 0; i < particleCount; i++) {
+    const r = 0.6 + Math.random() * 1.4;
+    const theta = Math.random() * Math.PI * 2;
+    pPos[i * 3] = Math.cos(theta) * r;
+    pPos[i * 3 + 1] = 0.1 + Math.random() * 2.4;
+    pPos[i * 3 + 2] = Math.sin(theta) * r;
+  }
+  const pGeo = new THREE.BufferGeometry();
+  pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+  const pMat = new THREE.PointsMaterial({
+    color: 0x6cc8ff, size: 0.032, transparent: true, opacity: 0.58
+  });
+  const particles = new THREE.Points(pGeo, pMat);
+  scene.add(particles);
+
+  // Loaders
+  const loadingManager = new THREE.LoadingManager();
+  loadingManager.addHandler(/\.tga$/i, new TGALoader(loadingManager));
+  const gltfLoader = new GLTFLoader(loadingManager);
+  const mmdLoader = new MMDLoader(loadingManager);
+
+  let currentRoot = null;
+  let skeletonHelper = null;
+  let showSkeleton = false;
+  let mixer = null;
+  let clips = [];
+  let activeAction = null;
+  let animPlaying = true;
+  let isWireframe = false;
+  let hologramAnimatedNodes = [];
+  let loadSeq = 0;
+
+  // Procedural MMD Rig & Animation State
+  let rigState = null;
+  let currentPoseName = 'idle'; // 'idle' | 'wave' | 'combat' | 'showcase'
+  let isSpeaking = false;
+  let speakTime = 0;
+
+  const DEG = Math.PI / 180;
+  const tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const tmpQuat = new THREE.Quaternion();
+  const targetQuat = new THREE.Quaternion();
+
+  function setLoading(visible, msg) {
+    if (msg) loadingText.textContent = msg;
+    loadingEl.classList.toggle('visible', !!visible);
+  }
+
+  function applyAccentColor(hex) {
+    try {
+      const c = new THREE.Color(hex || '#4CC2F1');
+      ringMat.color.copy(c);
+      ringMat.emissive.copy(c);
+      innerRingMat.color.copy(c);
+      rimLight.color.copy(c);
+      pMat.color.copy(c);
+    } catch (_) {}
+  }
+
+  function clearCurrentModel() {
+    hologramAnimatedNodes = [];
+    rigState = null;
+    if (skeletonHelper) {
+      scene.remove(skeletonHelper);
+      skeletonHelper.dispose?.();
+      skeletonHelper = null;
+    }
+    if (mixer) {
+      mixer.stopAllAction();
+      mixer = null;
+    }
+    clips = [];
+    activeAction = null;
+    if (currentRoot) {
+      scene.remove(currentRoot);
+      currentRoot.traverse((obj) => {
+        if (obj.geometry) obj.geometry.dispose();
+        if (obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach((m) => {
+            if (m.map) m.map.dispose();
+            if (m.gradientMap) m.gradientMap.dispose();
+            m.dispose();
+          });
+        }
+      });
+      currentRoot = null;
+    }
+  }
+
+  /**
+   * Calibrates MMDLoader PMX materials to eliminate washed-out/pale appearance:
+   * - PMX ambient=[0.6,0.6,0.6] is mapped to material.emissive by MMDLoader, which blows out
+   *   skin and dark outfits in Three.js r150+. Zeroing emissive & using sRGB diffuse textures
+   *   restores deep, rich anime cel-shaded colors.
+   */
+  function calibratePMXMaterials(root) {
+    root.traverse((obj) => {
+      if (!obj.isMesh || !obj.material) return;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      mats.forEach((m) => {
+        if (!m) return;
+        // 1. Remove heavy PMX ambient->emissive white wash
+        if (m.emissive) {
+          m.emissive.setRGB(0, 0, 0);
+          m.emissiveIntensity = 0;
+        }
+        // 2. Keep true sRGB color space on diffuse textures
+        if (m.map) {
+          m.map.colorSpace = THREE.SRGBColorSpace;
+          m.map.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+          m.map.needsUpdate = true;
+        }
+        // 3. Crisp anime toon ramp without blur
+        if (m.gradientMap) {
+          m.gradientMap.minFilter = THREE.NearestFilter;
+          m.gradientMap.magFilter = THREE.NearestFilter;
+          m.gradientMap.generateMipmaps = false;
+          m.gradientMap.needsUpdate = true;
+        }
+        // 4. Slightly deepen diffuse albedo to counter flat white blow-out on faces/legs
+        if (m.color) {
+          m.color.setRGB(0.95, 0.94, 0.94);
+        }
+        if (typeof m.shininess === 'number') {
+          m.shininess = Math.min(m.shininess, 18);
+        }
+        if (m.specular) {
+          m.specular.multiplyScalar(0.15);
+        }
+        m.fog = false;
+        m.side = THREE.DoubleSide;
+        m.needsUpdate = true;
+      });
+    });
+  }
+
+  /**
+   * Binds standard MMD skeleton bones and facial morph targets for real-time procedural animation
+   * and voice lip-sync across all official HoYoverse PMX character models.
+   */
+  function setupProceduralRig(mesh) {
+    if (!mesh || !mesh.skeleton || !mesh.skeleton.bones || mesh.skeleton.bones.length === 0) {
+      return 0;
+    }
+    const bones = {};
+    const restQuat = {};
+    const restPos = {};
+    const secondaryBones = [];
+
+    mesh.skeleton.bones.forEach((b) => {
+      const n = (b.name || '').trim();
+      if (!n) return;
+      if (!bones[n]) {
+        bones[n] = b;
+        restQuat[n] = b.quaternion.clone();
+        restPos[n] = b.position.clone();
+      }
+      // Detect hair / ribbon / skirt / cape secondary motion bones
+      if (/(髪|ヘア|hair|ribbon|リボン|裙|skirt|飘|带|尾|tail|袖|sleeve)/i.test(n)) {
+        if (secondaryBones.length < 24) {
+          secondaryBones.push({ bone: b, rest: b.quaternion.clone(), phase: secondaryBones.length * 0.73 });
+        }
+      }
+    });
+
+    const morphDict = mesh.morphTargetDictionary || {};
+    const morphInfluences = mesh.morphTargetInfluences || null;
+
+    function findMorph(candidates) {
+      for (const c of candidates) {
+        if (c in morphDict) return morphDict[c];
+      }
+      const keys = Object.keys(morphDict);
+      for (const c of candidates) {
+        const found = keys.find((k) => k.includes(c));
+        if (found !== undefined) return morphDict[found];
+      }
+      return -1;
+    }
+
+    rigState = {
+      mesh,
+      bones,
+      restQuat,
+      restPos,
+      secondaryBones,
+      morphInfluences,
+      morphs: {
+        blink: findMorph(['まばたき', '眨眼', 'blink']),
+        smile: findMorph(['笑い', 'にっこり', '喜び', '笑']),
+        wink: findMorph(['ウィンク', 'ウィンク２', 'wink']),
+        a: findMorph(['あ', 'あ2', 'A']),
+        i: findMorph(['い', 'I']),
+        u: findMorph(['う', 'U']),
+        e: findMorph(['え', 'E']),
+        o: findMorph(['お', 'O'])
+      },
+      time: 0,
+      blinkTimer: 2.2,
+      blinkProgress: -1,
+      boneCount: mesh.skeleton.bones.length
+    };
+
+    if (showSkeleton) {
+      attachSkeletonHelper(mesh);
+    }
+    return rigState.boneCount;
+  }
+
+  function attachSkeletonHelper(mesh) {
+    if (skeletonHelper) {
+      scene.remove(skeletonHelper);
+      skeletonHelper.dispose?.();
+      skeletonHelper = null;
+    }
+    if (mesh && showSkeleton) {
+      skeletonHelper = new THREE.SkeletonHelper(mesh);
+      if (skeletonHelper.material) {
+        skeletonHelper.material.linewidth = 2;
+      }
+      scene.add(skeletonHelper);
+    }
+  }
+
+  function setBoneDeltaEuler(name, rxDeg, ryDeg, rzDeg, blend) {
+    if (!rigState) return;
+    const b = rigState.bones[name];
+    const rq = rigState.restQuat[name];
+    if (!b || !rq) return;
+    tmpEuler.set(rxDeg * DEG, ryDeg * DEG, rzDeg * DEG, 'YXZ');
+    tmpQuat.setFromEuler(tmpEuler);
+    targetQuat.copy(rq).multiply(tmpQuat);
+    b.quaternion.slerp(targetQuat, blend);
+  }
+
+  function setBoneDeltaPos(name, dx, dy, dz, blend) {
+    if (!rigState) return;
+    const b = rigState.bones[name];
+    const rp = rigState.restPos[name];
+    if (!b || !rp) return;
+    b.position.x += (rp.x + dx - b.position.x) * blend;
+    b.position.y += (rp.y + dy - b.position.y) * blend;
+    b.position.z += (rp.z + dz - b.position.z) * blend;
+  }
+
+  function setMorphWeight(idx, value, blend) {
+    if (!rigState || !rigState.morphInfluences || idx < 0) return;
+    const cur = rigState.morphInfluences[idx] || 0;
+    rigState.morphInfluences[idx] = cur + (value - cur) * blend;
+  }
+
+  function updateProceduralRig(dt) {
+    if (!rigState) return;
+    if (animPlaying) {
+      rigState.time += dt;
+    }
+    const t = rigState.time;
+    const blend = Math.min(1, dt * 8.5);
+    const breath = Math.sin(t * 2.1);
+    const sway = Math.sin(t * 1.05);
+
+    // Default relaxed targets (in degrees relative to rest A-pose)
+    let centerDx = sway * 0.14;
+    let centerDy = breath * 0.06;
+    let centerDz = 0;
+
+    let upperRx = breath * 1.6;
+    let upperRy = sway * 2.2;
+    let upperRz = sway * 1.4;
+
+    let upper2Rx = breath * 1.8;
+    let upper2Ry = sway * 1.8;
+    let upper2Rz = 0;
+
+    let lowerRx = 0;
+    let lowerRy = -sway * 1.5;
+    let lowerRz = -sway * 1.2;
+
+    let neckRx = -breath * 1.0;
+    let neckRy = Math.sin(t * 0.72) * 4.5;
+    let neckRz = Math.sin(t * 0.55) * 2.2;
+
+    let headRx = Math.sin(t * 0.9) * 1.8;
+    let headRy = Math.sin(t * 0.65) * 3.5;
+    let headRz = Math.cos(t * 0.52) * 2.0;
+
+    // Arms lowered naturally from 45° A-pose to relaxed sides
+    // Note: in MMD coordinates, Left Arm (+X) lowers with negative Z rotation; Right Arm (-X) lowers with positive Z rotation
+    let lShoulderRz = -4;
+    let rShoulderRz = 4;
+
+    let lArmRx = 5 + breath * 1.2;
+    let lArmRy = 4;
+    let lArmRz = -34 + sway * 1.8;
+
+    let rArmRx = 5 + breath * 1.2;
+    let rArmRy = -4;
+    let rArmRz = 34 + sway * 1.8;
+
+    let lElbowRx = 10;
+    let lElbowRy = 14;
+    let lElbowRz = -6;
+
+    let rElbowRx = 10;
+    let rElbowRy = -14;
+    let rElbowRz = 6;
+
+    let lWristRx = 0, lWristRy = 0, lWristRz = 4;
+    let rWristRx = 0, rWristRy = 0, rWristRz = -4;
+
+    let lLegRx = 0, lLegRy = 3, lLegRz = -1.5;
+    let rLegRx = 0, rLegRy = -3, rLegRz = 1.5;
+    let lKneeRx = 0, rKneeRx = 0;
+
+    let smileTarget = 0.08;
+    let winkTarget = 0.0;
+
+    if (currentPoseName === 'wave') {
+      // Friendly right-hand wave!
+      const waveOsc = Math.sin(t * 6.5);
+      centerDx = Math.sin(t * 1.4) * 0.22;
+      centerDy = Math.abs(Math.sin(t * 2.8)) * 0.1;
+      upperRy = -8;
+      upperRz = -4 + waveOsc * 1.5;
+      upper2Ry = -5;
+      neckRy = 7;
+      headRz = -8 + waveOsc * 2.5;
+      headRx = -3;
+
+      // Raise right arm up and wave forearm/hand
+      rShoulderRz = -16;
+      rArmRx = -24;
+      rArmRy = -22;
+      rArmRz = -62;
+      rElbowRx = -18;
+      rElbowRy = -72 + waveOsc * 24;
+      rElbowRz = -12 + waveOsc * 14;
+      rWristRz = waveOsc * 16;
+
+      // Left arm relaxed with slight expressive bend
+      lArmRx = 10;
+      lArmRz = -32;
+      lElbowRy = 22;
+      lElbowRx = 14;
+
+      smileTarget = 0.72;
+    } else if (currentPoseName === 'combat') {
+      // Dynamic combat ready stance
+      const pulse = Math.sin(t * 3.6);
+      centerDy = -0.55 + pulse * 0.1;
+      centerDx = -0.15;
+      lowerRy = 18;
+      upperRx = 8 + pulse * 1.8;
+      upperRy = -14;
+      upper2Rx = 5;
+      upper2Ry = -10;
+      neckRy = 16;
+      headRx = -6;
+      headRy = 8;
+
+      // Poised guard arms
+      lShoulderRz = -6;
+      lArmRx = -28 + pulse * 2.5;
+      lArmRy = 22;
+      lArmRz = -22;
+      lElbowRx = 26;
+      lElbowRy = 42;
+      lElbowRz = -12;
+
+      rShoulderRz = 8;
+      rArmRx = -18 - pulse * 2.5;
+      rArmRy = -18;
+      rArmRz = 26;
+      rElbowRx = 24;
+      rElbowRy = -48;
+      rElbowRz = 16;
+
+      // Athletic knee bend
+      lLegRx = -14;
+      lLegRz = -6;
+      lKneeRx = 24;
+      rLegRx = 10;
+      rLegRz = 6;
+      rKneeRx = 18;
+
+      smileTarget = 0.0;
+    } else if (currentPoseName === 'showcase') {
+      // Graceful expressive showcase pose
+      const grace = Math.sin(t * 1.6);
+      centerDx = grace * 0.28;
+      centerDy = Math.sin(t * 3.2) * 0.08;
+      upperRy = grace * 10;
+      upperRz = grace * 5;
+      neckRy = -grace * 6;
+      headRz = 7 * Math.sin(t * 1.2);
+      headRx = -3 + breath * 1.5;
+
+      // Graceful asymmetric arm sweep
+      lArmRx = -12 + grace * 8;
+      lArmRy = 16;
+      lArmRz = -18 + grace * 10;
+      lElbowRy = 34;
+      lElbowRx = 16;
+      lWristRz = 12;
+
+      rArmRx = 8 - grace * 6;
+      rArmRy = -12;
+      rArmRz = 28 - grace * 8;
+      rElbowRy = -28;
+      rElbowRx = 18;
+
+      smileTarget = 0.45;
+      winkTarget = Math.sin(t * 0.85) > 0.82 ? 0.85 : 0.0;
+    }
+
+    // Add expressive head nod & subtle hand gesture while speaking
+    if (isSpeaking) {
+      speakTime += dt;
+      headRx += Math.sin(speakTime * 5.2) * 3.2;
+      headRy += Math.sin(speakTime * 2.7) * 3.0;
+      upper2Rx += Math.sin(speakTime * 3.5) * 1.2;
+      smileTarget = Math.max(smileTarget, 0.28);
+    } else {
+      speakTime = 0;
+    }
+
+    // Apply core skeleton poses
+    setBoneDeltaPos('センター', centerDx, centerDy, centerDz, blend);
+    setBoneDeltaEuler('下半身', lowerRx, lowerRy, lowerRz, blend);
+    setBoneDeltaEuler('上半身', upperRx, upperRy, upperRz, blend);
+    setBoneDeltaEuler('上半身2', upper2Rx, upper2Ry, upper2Rz, blend);
+    setBoneDeltaEuler('首', neckRx, neckRy, neckRz, blend);
+    setBoneDeltaEuler('頭', headRx, headRy, headRz, blend);
+
+    setBoneDeltaEuler('左肩', 0, 0, lShoulderRz, blend);
+    setBoneDeltaEuler('右肩', 0, 0, rShoulderRz, blend);
+    setBoneDeltaEuler('左腕', lArmRx, lArmRy, lArmRz, blend);
+    setBoneDeltaEuler('右腕', rArmRx, rArmRy, rArmRz, blend);
+    setBoneDeltaEuler('左ひじ', lElbowRx, lElbowRy, lElbowRz, blend);
+    setBoneDeltaEuler('右ひじ', rElbowRx, rElbowRy, rElbowRz, blend);
+    setBoneDeltaEuler('左手首', lWristRx, lWristRy, lWristRz, blend);
+    setBoneDeltaEuler('右手首', rWristRx, rWristRy, rWristRz, blend);
+
+    setBoneDeltaEuler('左足', lLegRx, lLegRy, lLegRz, blend);
+    setBoneDeltaEuler('右足', rLegRx, rLegRy, rLegRz, blend);
+    setBoneDeltaEuler('左ひざ', lKneeRx, 0, 0, blend);
+    setBoneDeltaEuler('右ひざ', rKneeRx, 0, 0, blend);
+
+    // Subtle secondary hair / ribbon / skirt sway
+    for (let i = 0; i < rigState.secondaryBones.length; i++) {
+      const sb = rigState.secondaryBones[i];
+      const wave = Math.sin(t * 2.2 + sb.phase) * 3.2;
+      const swayZ = Math.cos(t * 1.7 + sb.phase) * 2.0;
+      tmpEuler.set(wave * DEG, 0, swayZ * DEG, 'YXZ');
+      tmpQuat.setFromEuler(tmpEuler);
+      targetQuat.copy(sb.rest).multiply(tmpQuat);
+      sb.bone.quaternion.slerp(targetQuat, blend * 0.5);
+    }
+
+    // Auto eye blinking every 2.8 - 5.0 seconds
+    rigState.blinkTimer -= dt;
+    if (rigState.blinkTimer <= 0 && rigState.blinkProgress < 0) {
+      rigState.blinkProgress = 0;
+      rigState.blinkTimer = 2.8 + Math.random() * 2.4;
+    }
+    let blinkWeight = 0;
+    if (rigState.blinkProgress >= 0) {
+      rigState.blinkProgress += dt * 7.5;
+      if (rigState.blinkProgress >= Math.PI) {
+        rigState.blinkProgress = -1;
+        blinkWeight = 0;
+      } else {
+        blinkWeight = Math.sin(rigState.blinkProgress);
+      }
+    }
+
+    setMorphWeight(rigState.morphs.blink, winkTarget > 0.1 ? 0 : blinkWeight, 0.55);
+    setMorphWeight(rigState.morphs.smile, smileTarget, blend);
+    setMorphWeight(rigState.morphs.wink, winkTarget, blend);
+
+    // Real-time lip-sync mouth animation when voice is playing
+    if (isSpeaking) {
+      const env = 0.5 + 0.5 * Math.sin(speakTime * 11.5) * Math.cos(speakTime * 4.3);
+      const aW = Math.max(0, Math.sin(speakTime * 9.0)) * env * 0.78;
+      const oW = Math.max(0, Math.sin(speakTime * 7.2 + 1.8)) * env * 0.52;
+      const iW = Math.max(0, Math.sin(speakTime * 13.0 + 3.1)) * env * 0.35;
+      setMorphWeight(rigState.morphs.a, aW, 0.45);
+      setMorphWeight(rigState.morphs.o, oW, 0.45);
+      setMorphWeight(rigState.morphs.i, iW, 0.45);
+      setMorphWeight(rigState.morphs.e, 0, 0.35);
+      setMorphWeight(rigState.morphs.u, 0, 0.35);
+    } else {
+      setMorphWeight(rigState.morphs.a, 0, 0.35);
+      setMorphWeight(rigState.morphs.i, 0, 0.35);
+      setMorphWeight(rigState.morphs.u, 0, 0.35);
+      setMorphWeight(rigState.morphs.e, 0, 0.35);
+      setMorphWeight(rigState.morphs.o, 0, 0.35);
+    }
+  }
+
+  function normalizeAndAttach(root, targetHeight = 2.05, isPMX = false) {
+    root.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(root);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+
+    const maxDim = Math.max(size.x, size.y, size.z);
+    const scale = maxDim > 0.0001 ? targetHeight / maxDim : 1.0;
+
+    const wrapper = new THREE.Group();
+    root.position.x -= center.x;
+    root.position.z -= center.z;
+    root.position.y -= box.min.y;
+    wrapper.add(root);
+    wrapper.scale.setScalar(scale);
+
+    let vertexCount = 0;
+    let triangleCount = 0;
+    const matSet = new Set();
+    wrapper.traverse((obj) => {
+      if (obj.isMesh) {
+        if (obj.geometry) {
+          const pos = obj.geometry.attributes.position;
+          if (pos) vertexCount += pos.count;
+          if (obj.geometry.index) {
+            triangleCount += obj.geometry.index.count / 3;
+          } else if (pos) {
+            triangleCount += pos.count / 3;
+          }
+        }
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        mats.forEach((m) => {
+          if (!m) return;
+          matSet.add(m);
+          m.wireframe = isWireframe;
+          if (m.side === THREE.FrontSide) m.side = THREE.DoubleSide;
+        });
+      }
+    });
+
+    scene.add(wrapper);
+    currentRoot = wrapper;
+
+    const scaledBox = new THREE.Box3().setFromObject(wrapper);
+    const scaledSize = new THREE.Vector3();
+    scaledBox.getSize(scaledSize);
+    const focusY = Math.max(0.55, scaledSize.y * 0.52);
+    controls.target.set(0, focusY, 0);
+    camera.position.set(0, focusY + 0.28, Math.max(2.6, scaledSize.y * 1.68));
+    controls.update();
+
+    const boneCount = isPMX ? setupProceduralRig(root) : 0;
+    const animList = isPMX && boneCount > 0
+      ? ['自然待机', '热情挥手', '战斗准备', '优雅展示']
+      : clips.map((c, idx) => c.name || ('Clip ' + (idx + 1)));
+
+    return {
+      vertices: Math.round(vertexCount),
+      triangles: Math.round(triangleCount),
+      materials: matSet.size,
+      bones: boneCount,
+      animations: animList
+    };
+  }
+
+  function makeBadgeTexture(name, elementLabel, hexColor) {
+    const cvs = document.createElement('canvas');
+    cvs.width = 512;
+    cvs.height = 680;
+    const ctx = cvs.getContext('2d');
+
+    const grad = ctx.createLinearGradient(0, 0, 0, 680);
+    grad.addColorStop(0, '#1e273c');
+    grad.addColorStop(1, '#0e1320');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 512, 680);
+
+    ctx.strokeStyle = hexColor || '#4CC2F1';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(18, 18, 476, 644);
+
+    ctx.save();
+    ctx.translate(256, 280);
+    ctx.fillStyle = hexColor || '#4CC2F1';
+    ctx.globalAlpha = 0.25;
+    ctx.beginPath();
+    ctx.moveTo(0, -145); ctx.lineTo(115, 0); ctx.lineTo(0, 145); ctx.lineTo(-115, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1.0;
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 48px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(name || 'Teyvat', 256, 515);
+
+    ctx.fillStyle = hexColor || '#6cc8ff';
+    ctx.font = '28px sans-serif';
+    ctx.fillText((elementLabel || '3D 全息立牌') + ' · 未绑定外部模型', 256, 575);
+
+    const tex = new THREE.CanvasTexture(cvs);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
+  }
+
+  function buildHologramStandee(cfg) {
+    const group = new THREE.Group();
+    const color = new THREE.Color(cfg.elementColorHex || '#4CC2F1');
+
+    const frameGeo = new THREE.BoxGeometry(1.18, 1.56, 0.055);
+    const frameMat = new THREE.MeshPhysicalMaterial({
+      color: color, metalness: 0.25, roughness: 0.15, transparent: true, opacity: 0.32
+    });
+    const frame = new THREE.Mesh(frameGeo, frameMat);
+    frame.position.y = 1.02;
+    group.add(frame);
+
+    const cardGeo = new THREE.PlaneGeometry(1.06, 1.44);
+    const fallbackTex = makeBadgeTexture(cfg.avatarName, cfg.elementLabel, cfg.elementColorHex);
+    const cardMat = new THREE.MeshBasicMaterial({ map: fallbackTex, side: THREE.DoubleSide });
+    const card = new THREE.Mesh(cardGeo, cardMat);
+    card.position.set(0, 1.02, 0.032);
+    group.add(card);
+
+    const cardBack = new THREE.Mesh(cardGeo, cardMat);
+    cardBack.position.set(0, 1.02, -0.032);
+    cardBack.rotation.y = Math.PI;
+    group.add(cardBack);
+
+    const crystalGeo = new THREE.OctahedronGeometry(0.16, 0);
+    const crystalMat = new THREE.MeshStandardMaterial({
+      color: color, emissive: color, emissiveIntensity: 0.85, metalness: 0.35, roughness: 0.15
+    });
+    const crystal = new THREE.Mesh(crystalGeo, crystalMat);
+    crystal.position.set(0, 2.02, 0);
+    group.add(crystal);
+    hologramAnimatedNodes.push(crystal);
+
+    const haloGeo = new THREE.TorusGeometry(0.28, 0.012, 10, 48);
+    const haloMat = new THREE.MeshBasicMaterial({ color: color, transparent: true, opacity: 0.75 });
+    const halo = new THREE.Mesh(haloGeo, haloMat);
+    halo.position.set(0, 2.02, 0);
+    halo.rotation.x = Math.PI / 3;
+    group.add(halo);
+    hologramAnimatedNodes.push(halo);
+
+    if (cfg.iconUrl) {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const cvs = document.createElement('canvas');
+          cvs.width = 512;
+          cvs.height = 680;
+          const ctx = cvs.getContext('2d');
+          const grad = ctx.createLinearGradient(0, 0, 0, 680);
+          grad.addColorStop(0, '#1e273c');
+          grad.addColorStop(1, '#0d111a');
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, 512, 680);
+
+          ctx.strokeStyle = cfg.elementColorHex || '#4CC2F1';
+          ctx.lineWidth = 10;
+          ctx.strokeRect(16, 16, 480, 648);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(256, 270, 172, 0, Math.PI * 2);
+          ctx.closePath();
+          ctx.clip();
+          ctx.drawImage(img, 84, 98, 344, 344);
+          ctx.restore();
+
+          ctx.strokeStyle = cfg.elementColorHex || '#4CC2F1';
+          ctx.lineWidth = 8;
+          ctx.beginPath();
+          ctx.arc(256, 270, 172, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 46px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(cfg.avatarName || '', 256, 520);
+
+          ctx.fillStyle = cfg.elementColorHex || '#6cc8ff';
+          ctx.font = '26px sans-serif';
+          ctx.fillText((cfg.elementLabel || '') + ' · 3D 全息展台', 256, 575);
+
+          const tex = new THREE.CanvasTexture(cvs);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          cardMat.map = tex;
+          cardMat.needsUpdate = true;
+        } catch (_) {}
+      };
+      img.src = cfg.iconUrl;
+    }
+
+    const stats = normalizeAndAttach(group, 2.05, false);
+    notifyLoaded('HOLOGRAM', stats);
+  }
+
+  function notifyLoaded(format, stats) {
+    setLoading(false);
+    if (window.AndroidBridge && window.AndroidBridge.onModelLoaded) {
+      window.AndroidBridge.onModelLoaded(JSON.stringify({ format, ...stats }));
+    }
+  }
+
+  function notifyError(msg) {
+    setLoading(false);
+    if (window.AndroidBridge && window.AndroidBridge.onModelError) {
+      window.AndroidBridge.onModelError(String(msg || '未知加载错误'));
+    }
+  }
+
+  const POSE_KEYS = ['idle', 'wave', 'combat', 'showcase'];
+
+  window.TeyvatViewer = {
+    loadModel(configJson) {
+      const cfg = typeof configJson === 'string' ? JSON.parse(configJson) : configJson;
+      const seq = ++loadSeq;
+      clearCurrentModel();
+      applyAccentColor(cfg.elementColorHex);
+      currentPoseName = 'idle';
+
+      if (cfg.mode === 'hologram' || !cfg.url) {
+        buildHologramStandee(cfg);
+        return;
+      }
+
+      setLoading(true, '正在解析 ' + (cfg.mode || '').toUpperCase() + ' 模型...');
+
+      if (cfg.mode === 'pmx') {
+        mmdLoader.load(
+          cfg.url,
+          (mesh) => {
+            if (seq !== loadSeq) return;
+            calibratePMXMaterials(mesh);
+            const stats = normalizeAndAttach(mesh, 2.05, true);
+            // Apply initial relaxed idle pose immediately so first frame isn't A-pose
+            updateProceduralRig(0.5);
+            notifyLoaded('PMX', stats);
+          },
+          (xhr) => {
+            if (seq === loadSeq && xhr.total > 0) {
+              const pct = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
+              setLoading(true, '正在加载 PMX 模型 ' + pct + '%');
+            }
+          },
+          (err) => {
+            if (seq !== loadSeq) return;
+            notifyError('PMX 加载失败：' + (err?.message || err));
+          }
+        );
+      } else {
+        gltfLoader.load(
+          cfg.url,
+          (gltf) => {
+            if (seq !== loadSeq) return;
+            clips = gltf.animations || [];
+            const stats = normalizeAndAttach(gltf.scene, 2.05, false);
+            if (clips.length > 0) {
+              mixer = new THREE.AnimationMixer(gltf.scene);
+              activeAction = mixer.clipAction(clips[0]);
+              activeAction.play();
+              animPlaying = true;
+            }
+            notifyLoaded((cfg.mode || 'GLB').toUpperCase(), stats);
+          },
+          (xhr) => {
+            if (seq === loadSeq && xhr.total > 0) {
+              const pct = Math.min(100, Math.round((xhr.loaded / xhr.total) * 100));
+              setLoading(true, '正在加载 GLB/glTF 模型 ' + pct + '%');
+            }
+          },
+          (err) => {
+            if (seq !== loadSeq) return;
+            notifyError('GLB/glTF 加载失败：' + (err?.message || err));
+          }
+        );
+      }
+    },
+
+    setAutoRotate(enabled) {
+      controls.autoRotate = !!enabled;
+    },
+
+    setWireframe(enabled) {
+      isWireframe = !!enabled;
+      if (!currentRoot) return;
+      currentRoot.traverse((obj) => {
+        if (obj.isMesh && obj.material) {
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          mats.forEach((m) => { if (m) m.wireframe = isWireframe; });
+        }
+      });
+    },
+
+    setShowSkeleton(enabled) {
+      showSkeleton = !!enabled;
+      if (rigState && rigState.mesh) {
+        attachSkeletonHelper(rigState.mesh);
+      } else if (!showSkeleton && skeletonHelper) {
+        scene.remove(skeletonHelper);
+        skeletonHelper.dispose?.();
+        skeletonHelper = null;
+      }
+    },
+
+    setPose(poseNameOrIndex) {
+      if (typeof poseNameOrIndex === 'number') {
+        currentPoseName = POSE_KEYS[poseNameOrIndex % POSE_KEYS.length] || 'idle';
+      } else if (POSE_KEYS.includes(poseNameOrIndex)) {
+        currentPoseName = poseNameOrIndex;
+      }
+      animPlaying = true;
+    },
+
+    setSpeaking(speaking) {
+      isSpeaking = !!speaking;
+      if (isSpeaking && currentPoseName === 'combat') {
+        currentPoseName = 'idle';
+      }
+    },
+
+    setLighting(preset) {
+      if (preset === 'abyss') {
+        renderer.toneMappingExposure = 0.90;
+        hemiLight.color.setHex(0xc4b5fd);
+        hemiLight.groundColor.setHex(0x1b1630);
+        hemiLight.intensity = 0.55;
+        keyLight.color.setHex(0xd8b4fe);
+        keyLight.intensity = 0.85;
+        fillLight.color.setHex(0x38bdf8);
+        fillLight.intensity = 0.55;
+        rimLight.intensity = 1.45;
+      } else if (preset === 'studio') {
+        renderer.toneMappingExposure = 0.98;
+        hemiLight.color.setHex(0xffffff);
+        hemiLight.groundColor.setHex(0x475569);
+        hemiLight.intensity = 0.88;
+        keyLight.color.setHex(0xffffff);
+        keyLight.intensity = 1.0;
+        fillLight.color.setHex(0xe2e8f0);
+        fillLight.intensity = 0.45;
+        rimLight.intensity = 0.55;
+      } else {
+        renderer.toneMappingExposure = 0.94;
+        hemiLight.color.setHex(0xfff6eb);
+        hemiLight.groundColor.setHex(0x384159);
+        hemiLight.intensity = 0.72;
+        keyLight.color.setHex(0xfff5e8);
+        keyLight.intensity = 0.95;
+        fillLight.color.setHex(0x9bc4f5);
+        fillLight.intensity = 0.32;
+        rimLight.intensity = 0.75;
+      }
+    },
+
+    playAnimation(index) {
+      if (rigState) {
+        currentPoseName = POSE_KEYS[index % POSE_KEYS.length] || 'idle';
+        animPlaying = true;
+        return;
+      }
+      if (!mixer || !clips[index]) return;
+      mixer.stopAllAction();
+      activeAction = mixer.clipAction(clips[index]);
+      activeAction.play();
+      animPlaying = true;
+    },
+
+    setAnimationPlaying(playing) {
+      animPlaying = !!playing;
+      if (activeAction) activeAction.paused = !animPlaying;
+    },
+
+    resetCamera() {
+      camera.position.set(0, 1.32, 3.45);
+      controls.target.set(0, 1.0, 0);
+      controls.update();
+    }
+  };
+
+  window.addEventListener('resize', syncViewportSize);
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(syncViewportSize).observe(host);
+  }
+
+  const clock = new THREE.Clock();
+  function animate() {
+    requestAnimationFrame(animate);
+    syncViewportSize();
+    const dt = Math.min(clock.getDelta(), 0.05);
+    controls.update();
+    if (rigState) updateProceduralRig(dt);
+    if (mixer && animPlaying) mixer.update(dt);
+    particles.rotation.y += dt * 0.14;
+    hologramAnimatedNodes.forEach((n, idx) => {
+      n.rotation.y += dt * (idx % 2 === 0 ? 1.1 : -0.7);
+    });
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  if (window.AndroidBridge && window.AndroidBridge.onViewerReady) {
+    window.AndroidBridge.onViewerReady();
+  }
+})();
+</script>
+</body>
+</html>

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material.icons.filled.Whatshot
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -69,6 +70,7 @@ import com.teyvat.companion.domain.ScalingStat
 import com.teyvat.companion.domain.WargamePresets
 import com.teyvat.companion.domain.WargameSimulator
 import com.teyvat.companion.ui.MainViewModel
+import com.teyvat.companion.ui.model3d.Model3DViewerDialog
 import com.teyvat.companion.ui.theme.FiveStarGold
 import com.teyvat.companion.ui.theme.FourStarPurple
 import com.teyvat.companion.ui.theme.LuckyGreen
@@ -147,6 +149,7 @@ fun SimulatorScreen(vm: MainViewModel) {
 
         when (mode) {
             LabMode.WARGAME -> WargameTab(
+                vm = vm,
                 characters = characters,
                 abyssRecords = abyssRecords,
                 json = json,
@@ -167,6 +170,7 @@ fun SimulatorScreen(vm: MainViewModel) {
 
 @Composable
 private fun WargameTab(
+    vm: MainViewModel,
     characters: List<CharacterEntity>,
     abyssRecords: List<AbyssRecordEntity>,
     json: Json,
@@ -187,6 +191,7 @@ private fun WargameTab(
     var selectedPresetIdx by remember { mutableIntStateOf(0) }
     var pickingSlot by remember { mutableStateOf<Int?>(null) }
     var showTimeline by remember { mutableStateOf(false) }
+    var showSquad3D by remember { mutableStateOf(false) }
 
     val squadEntities = remember(squadIds, characters) {
         val byId = characters.associateBy { it.avatarId }
@@ -228,7 +233,22 @@ private fun WargameTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("出战小队 (点头像换人 · 点标签设主C)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text(
+                            "出战小队 (点头像换人 · 点标签设主C)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (squadEntities.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showSquad3D = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Default.ViewInAr, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("3D 舞台", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -585,6 +605,16 @@ private fun WargameTab(
                 pickingSlot = null
             },
             onDismiss = { pickingSlot = null }
+        )
+    }
+
+    if (showSquad3D && squadEntities.isNotEmpty()) {
+        val initial = squadEntities.getOrElse(mainDpsIdx.coerceIn(0, squadEntities.lastIndex)) { squadEntities.first() }
+        Model3DViewerDialog(
+            initialCharacter = initial,
+            squadCharacters = squadEntities,
+            vm = vm,
+            onDismiss = { showSquad3D = false }
         )
     }
 }

@@ -13,3 +13,12 @@ captures/
 *.keystore
 *.jks
 .kotlin/
+
+# External 3D character models and voice audio assets (never commit to git)
+*.pmx
+*.pmd
+*.vmd
+*.vrm
+models3d/
+models3d_drop/
+voices/

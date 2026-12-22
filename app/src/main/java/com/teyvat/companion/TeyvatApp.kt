@@ -13,6 +13,8 @@ import com.teyvat.companion.data.repository.AbyssRepository
 import com.teyvat.companion.data.repository.AuthRepository
 import com.teyvat.companion.data.repository.CharacterRepository
 import com.teyvat.companion.data.repository.GachaRepository
+import com.teyvat.companion.data.repository.Model3DRepository
+import com.teyvat.companion.data.repository.VoiceRepository
 
 class AppContainer(app: Application) {
     val json = NetworkClient.json
@@ -51,6 +53,16 @@ class AppContainer(app: Application) {
         authRepository = authRepository,
         abyssDao = database.abyssDao(),
         tokenVault = tokenVault,
+        json = json
+    )
+    val model3DRepository = Model3DRepository(
+        context = app,
+        httpClient = httpClient,
+        json = json
+    )
+    val voiceRepository = VoiceRepository(
+        context = app,
+        httpClient = httpClient,
         json = json
     )
 }

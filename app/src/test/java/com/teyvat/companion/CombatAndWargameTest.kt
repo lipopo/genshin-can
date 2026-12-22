@@ -129,7 +129,16 @@ class CombatAndWargameTest {
         assertTrue("Should detect Furina fanfare", report.activeSynergies.any { it.contains("芙宁娜") })
         assertTrue("Should detect Xilonen shred", report.activeSynergies.any { it.contains("希诺宁") })
         assertTrue("Timeline should be non-empty", report.timeline.isNotEmpty())
-        assertTrue("Team DPS should be positive", report.teamDps > 10_000.0)
+        // KQM/gCSim sanity check: C1 Neuvillette premium multi-target team should be in realistic 80k..280k DPS range (not absurd 1M+!)
+        assertTrue("Team DPS should be realistic (got ${report.teamDps})", report.teamDps in 70_000.0..300_000.0)
+
+        // Single-target boss check: Neuvillette C1 premium should clear 2.6M boss around 15s..45s
+        val bossReport = WargameSimulator.simulate(
+            squad = listOf(neuvillette, furina, kazuha, xilonen),
+            enemy = WargamePresets.ALL[0],
+            mainDpsIndex = 0
+        )
+        assertTrue("Boss single-target DPS should be realistic (got ${bossReport.teamDps})", bossReport.teamDps in 60_000.0..200_000.0)
 
         val kazuhaSummary = report.memberBreakdown.first { it.name == "枫原万叶" }
         assertEquals(ErStatus.SHORT, kazuhaSummary.erStatus)

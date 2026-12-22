@@ -1,5 +1,7 @@
 package com.teyvat.companion.ui
 
+import android.content.ContentResolver
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -12,6 +14,7 @@ import com.teyvat.companion.data.db.AbyssRecordEntity
 import com.teyvat.companion.data.db.AccountEntity
 import com.teyvat.companion.data.db.CharacterEntity
 import com.teyvat.companion.data.db.GachaItemEntity
+import com.teyvat.companion.data.repository.BoundModel3D
 import com.teyvat.companion.domain.BannerSummary
 import com.teyvat.companion.domain.GachaAnalyzer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -66,6 +69,8 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val abyssRecords: StateFlow<List<AbyssRecordEntity>> = activeAccount
         .flatMapLatest { acct -> if (acct == null) flowOf(emptyList()) else container.abyssRepository.observeRecords(acct.uid) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val boundModels3D: StateFlow<Map<Int, BoundModel3D>> = container.model3DRepository.boundModels
 
     private val _selectedBanner = MutableStateFlow("301")
     val selectedBanner: StateFlow<String> = _selectedBanner.asStateFlow()
@@ -381,6 +386,53 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
                     if (err is CaptchaRequiredException) _showCaptchaDialog.value = true
                     notify("便笺查询失败：${err.message}")
                 }
+        }
+    }
+
+    // --- 3D Models ---
+    fun importModel3DFromUri(avatarId: Int, avatarName: String, contentResolver: ContentResolver, uri: Uri) {
+        runBusy("正在导入 ${avatarName.ifBlank { "#$avatarId" }} 的 3D 模型...") {
+            container.model3DRepository.importFromUri(avatarId, avatarName, contentResolver, uri)
+                .onSuccess { bound ->
+                    notify("已绑定 3D 模型：${bound.displayFileName} (${bound.format.uppercase()})")
+                }
+                .onFailure { notify("3D 模型导入失败：${it.message}") }
+        }
+    }
+
+    fun importModel3DFromUrl(avatarId: Int, avatarName: String, url: String) {
+        runBusy("正在下载 3D 模型...") {
+            container.model3DRepository.importFromUrl(avatarId, avatarName, url)
+                .onSuccess { bound ->
+                    notify("已下载并绑定 3D 模型：${bound.displayFileName}")
+                }
+                .onFailure { notify("下载失败：${it.message}") }
+        }
+    }
+
+    fun bindBuiltInDemoModel3D(avatarId: Int, avatarName: String) {
+        viewModelScope.launch {
+            container.model3DRepository.bindBuiltInDemo(avatarId, avatarName)
+            notify("已绑定内置示例 GLB（神之眼 3D 晶石）")
+        }
+    }
+
+    fun unbindModel3D(avatarId: Int, avatarName: String) {
+        viewModelScope.launch {
+            container.model3DRepository.unbindModel(avatarId)
+            notify("已移除 ${avatarName.ifBlank { "#$avatarId" }} 的本地 3D 模型")
+        }
+    }
+
+    fun scanModel3DDropFolder() {
+        runBusy("正在扫描本地批量导入目录...") {
+            val lookup = characters.value.associate { it.avatarId to it.name }
+            container.model3DRepository.scanDropFolder(lookup)
+                .onSuccess { count ->
+                    if (count > 0) notify("批量导入成功：共绑定 $count 个角色 3D 模型")
+                    else notify("目录中未找到可匹配的角色模型（请按 角色ID.glb 或 角色名.zip 命名）")
+                }
+                .onFailure { notify("扫描失败：${it.message}") }
         }
     }
 

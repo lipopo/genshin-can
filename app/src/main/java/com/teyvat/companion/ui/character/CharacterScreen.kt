@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -54,6 +55,8 @@ import com.teyvat.companion.data.api.WeaponSnapshot
 import com.teyvat.companion.data.db.CharacterEntity
 import com.teyvat.companion.domain.ArtifactScorer
 import com.teyvat.companion.ui.MainViewModel
+import com.teyvat.companion.ui.model3d.Model3DLibraryDialog
+import com.teyvat.companion.ui.model3d.Model3DViewerDialog
 import com.teyvat.companion.ui.theme.FiveStarGold
 import com.teyvat.companion.ui.theme.FourStarPurple
 import com.teyvat.companion.ui.theme.elementColor
@@ -66,10 +69,13 @@ import java.util.Locale
 fun CharacterScreen(vm: MainViewModel) {
     val activeAccount by vm.activeAccount.collectAsState()
     val characters by vm.characters.collectAsState()
+    val boundModels3D by vm.boundModels3D.collectAsState()
     val isBusy by vm.isBusy.collectAsState()
     val json = vm.container.json
 
     var selected by remember { mutableStateOf<CharacterEntity?>(null) }
+    var viewing3DChar by remember { mutableStateOf<CharacterEntity?>(null) }
+    var showModelLibrary by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -111,6 +117,18 @@ fun CharacterScreen(vm: MainViewModel) {
                     Text("同步全角色")
                 }
             }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { showModelLibrary = true },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.ViewInAr, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (boundModels3D.isEmpty()) "3D 模型库与获取指南"
+                    else "3D 模型库 (已绑定 ${boundModels3D.size} 个角色)"
+                )
+            }
         }
 
         if (characters.isEmpty()) {
@@ -129,20 +147,48 @@ fun CharacterScreen(vm: MainViewModel) {
             }
         } else {
             items(characters, key = { "${it.uid}_${it.avatarId}" }) { ch ->
-                CharacterRowCard(character = ch, onClick = { selected = ch })
+                CharacterRowCard(
+                    character = ch,
+                    has3DModel = boundModels3D.containsKey(ch.avatarId),
+                    onClick = { selected = ch }
+                )
             }
         }
     }
 
     selected?.let { ch ->
         ModalBottomSheet(onDismissRequest = { selected = null }) {
-            CharacterDetailContent(ch = ch, json = json)
+            CharacterDetailContent(
+                ch = ch,
+                json = json,
+                has3DModel = boundModels3D.containsKey(ch.avatarId),
+                onOpen3D = {
+                    selected = null
+                    viewing3DChar = ch
+                }
+            )
         }
+    }
+
+    viewing3DChar?.let { ch ->
+        Model3DViewerDialog(
+            initialCharacter = ch,
+            vm = vm,
+            onDismiss = { viewing3DChar = null }
+        )
+    }
+
+    if (showModelLibrary) {
+        Model3DLibraryDialog(
+            vm = vm,
+            onOpenViewer = { ch -> viewing3DChar = ch },
+            onDismiss = { showModelLibrary = false }
+        )
     }
 }
 
 @Composable
-private fun CharacterRowCard(character: CharacterEntity, onClick: () -> Unit) {
+private fun CharacterRowCard(character: CharacterEntity, has3DModel: Boolean, onClick: () -> Unit) {
     val bgTint = if (character.rarity == 5) FiveStarGold else FourStarPurple
     Card(
         modifier = Modifier
@@ -235,18 +281,39 @@ private fun CharacterRowCard(character: CharacterEntity, onClick: () -> Unit) {
                         )
                     }
                 }
-                Text(
-                    text = if (character.source == "ENKA") "展柜" else "米游社",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (has3DModel) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "3D",
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (character.source == "ENKA") "展柜" else "米游社",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun CharacterDetailContent(ch: CharacterEntity, json: Json) {
+private fun CharacterDetailContent(
+    ch: CharacterEntity,
+    json: Json,
+    has3DModel: Boolean,
+    onOpen3D: () -> Unit
+) {
     val weapon = remember(ch.weaponJson) {
         runCatching { json.decodeFromString<WeaponSnapshot>(ch.weaponJson) }.getOrNull()
     }
@@ -265,13 +332,27 @@ private fun CharacterDetailContent(ch: CharacterEntity, json: Json) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = ch.name,
-                    style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.Bold
-                )
-                Text("Lv.${ch.level} · ${ch.constellation}命 · 好感${ch.fetter}", style = MaterialTheme.typography.bodyMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = ch.name,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text("Lv.${ch.level} · ${ch.constellation}命 · 好感${ch.fetter}", style = MaterialTheme.typography.bodyMedium)
+                }
+                Button(
+                    onClick = onOpen3D,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Default.ViewInAr, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (has3DModel) "3D 模型" else "3D 检视")
+                }
             }
             if (ch.artifactGrade.isNotBlank()) {
                 Text(
