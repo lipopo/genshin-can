@@ -13,7 +13,9 @@ import com.teyvat.companion.data.repository.AbyssRepository
 import com.teyvat.companion.data.repository.AuthRepository
 import com.teyvat.companion.data.repository.CharacterRepository
 import com.teyvat.companion.data.repository.GachaRepository
+import com.teyvat.companion.core.shizuku.ShizukuManager
 import com.teyvat.companion.data.repository.Model3DRepository
+import com.teyvat.companion.data.repository.ShizukuAutomationRepository
 import com.teyvat.companion.data.repository.VoiceRepository
 
 class AppContainer(app: Application) {
@@ -64,6 +66,12 @@ class AppContainer(app: Application) {
         context = app,
         httpClient = httpClient,
         json = json
+    )
+    val shizukuManager = ShizukuManager(app)
+    val shizukuRepository = ShizukuAutomationRepository(
+        context = app,
+        executor = shizukuManager,
+        modelDropDir = model3DRepository.dropImportDir
     )
 }
 

@@ -42,6 +42,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     packaging {
@@ -93,6 +94,8 @@ dependencies {
 
     implementation(libs.zxing.core)
     implementation(libs.coil.compose)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
 
     testImplementation(platform(libs.androidx.compose.bom))
     testImplementation(libs.junit)

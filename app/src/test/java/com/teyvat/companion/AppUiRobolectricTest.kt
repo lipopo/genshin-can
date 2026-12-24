@@ -72,7 +72,18 @@ class AppUiRobolectricTest {
         composeRule.onNodeWithText("取消").performClick()
         composeRule.waitForIdle()
 
-        // 7. Scroll back to 仅添 UID, add UID-only account via dialog, and verify Room persistence + DailyNoteCard
+        // 7. Open and close Shizuku Automation Center dialog before adding UID (avoids snackbar overlap)
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("打开自动化中枢"))
+        composeRule.onNodeWithText("打开自动化中枢").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithText("Shizuku 运行状态").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Shizuku 运行状态").assertIsDisplayed()
+        composeRule.onNodeWithText("目标原神客户端").assertIsDisplayed()
+        composeRule.onNode(androidx.compose.ui.test.hasContentDescription("关闭")).performClick()
+        composeRule.waitForIdle()
+
+        // 8. Scroll back to 仅添 UID, add UID-only account via dialog, and verify Room persistence + DailyNoteCard
         composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("仅添 UID"))
         composeRule.onNodeWithText("仅添 UID").performClick()
         composeRule.onNodeWithText("原神 UID").performTextInput("100000001")

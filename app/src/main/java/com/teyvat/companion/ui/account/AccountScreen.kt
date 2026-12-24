@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
@@ -64,12 +65,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.teyvat.companion.core.crypto.SaltConfig
+import com.teyvat.companion.core.shizuku.ShizukuAvailability
 import com.teyvat.companion.core.storage.MetadataStore
 import com.teyvat.companion.data.api.DailyNoteData
 import com.teyvat.companion.data.db.AccountEntity
 import com.teyvat.companion.domain.QrBitmapGenerator
 import com.teyvat.companion.ui.MainViewModel
 import com.teyvat.companion.ui.QrLoginUiState
+import com.teyvat.companion.ui.shizuku.ShizukuAutomationDialog
+import com.teyvat.companion.ui.theme.CelestialGold
 import com.teyvat.companion.ui.theme.LuckyGreen
 
 @Composable
@@ -79,12 +83,14 @@ fun AccountScreen(vm: MainViewModel) {
     val dailyNote by vm.dailyNote.collectAsState()
     val qrState by vm.qrState.collectAsState()
     val saltConfig by vm.saltConfig.collectAsState()
+    val shizukuStatus by vm.shizukuStatus.collectAsState()
     val isBusy by vm.isBusy.collectAsState()
 
     var showQrDialog by remember { mutableStateOf(false) }
     var showWebLogin by remember { mutableStateOf(false) }
     var showUidDialog by remember { mutableStateOf(false) }
     var showSaltDialog by remember { mutableStateOf(false) }
+    var showShizukuDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -201,6 +207,72 @@ fun AccountScreen(vm: MainViewModel) {
             }
         }
 
+        // Shizuku Automation Hub Entry Card
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Bolt,
+                                contentDescription = null,
+                                tint = if (shizukuStatus.isReady) LuckyGreen else CelestialGold,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text("Shizuku 自动化中枢", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        }
+                        Surface(
+                            color = if (shizukuStatus.isReady) {
+                                LuckyGreen.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = shizukuStatus.badgeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (shizukuStatus.isReady) LuckyGreen else MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "免 Root 解锁 5 项系统级自动化：原神本地抽卡链接提取、跨目录（QQ/微信/下载）3D 模型自动归集、满血性能启动/还原、更新防杀保活与剧情自动推进、温控诊断与安全清缓存。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { showShizukuDialog = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("打开自动化中枢")
+                        }
+                        if (shizukuStatus.availability == ShizukuAvailability.UNAUTHORIZED) {
+                            OutlinedButton(
+                                onClick = { vm.requestShizukuPermission() }
+                            ) {
+                                Text("申请授权")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Advanced settings
         item {
             Card(
@@ -238,14 +310,23 @@ fun AccountScreen(vm: MainViewModel) {
         }
     }
 
+    if (showShizukuDialog) {
+        ShizukuAutomationDialog(
+            vm = vm,
+            onDismiss = { showShizukuDialog = false }
+        )
+    }
+
     if (showQrDialog) {
         QrLoginDialog(
             state = qrState,
+            shizukuReady = shizukuStatus.isReady,
             onRetry = { vm.startQrLogin() },
             onDismiss = {
                 vm.cancelQrLogin()
                 showQrDialog = false
             },
+            onShizukuAssistLaunch = { filename -> vm.assistQrLaunchViaShizuku(filename) },
             onNotify = { vm.notify(it) }
         )
     }
@@ -404,8 +485,10 @@ private fun AccountRow(
 @Composable
 private fun QrLoginDialog(
     state: QrLoginUiState,
+    shizukuReady: Boolean,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
+    onShizukuAssistLaunch: (String) -> Unit,
     onNotify: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -443,18 +526,22 @@ private fun QrLoginDialog(
                             Button(
                                 onClick = {
                                     QrBitmapGenerator.saveQrToGallery(context, bmp)
-                                        .onSuccess {
-                                            val launched = QrBitmapGenerator.launchMiyousheApp(context)
-                                            onNotify(
-                                                if (launched) "二维码已存入相册，请在米游社扫一扫中选择识别"
-                                                else "二维码已存入相册，请手动打开米游社扫一扫识别"
-                                            )
+                                        .onSuccess { filename ->
+                                            if (shizukuReady) {
+                                                onShizukuAssistLaunch(filename)
+                                            } else {
+                                                val launched = QrBitmapGenerator.launchMiyousheApp(context)
+                                                onNotify(
+                                                    if (launched) "二维码已存入相册，请在米游社扫一扫中选择识别"
+                                                    else "二维码已存入相册，请手动打开米游社扫一扫识别"
+                                                )
+                                            }
                                         }
                                         .onFailure { onNotify("保存失败：${it.message}") }
                                 },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("保存二维码并打开米游社")
+                                Text(if (shizukuReady) "保存二维码并由 Shizuku 极速拉起米游社" else "保存二维码并打开米游社")
                             }
                         }
                         Text(

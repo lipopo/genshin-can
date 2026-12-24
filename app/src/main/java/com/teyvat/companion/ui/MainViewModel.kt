@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.teyvat.companion.AppContainer
 import com.teyvat.companion.core.crypto.SaltConfig
+import com.teyvat.companion.core.shizuku.ShizukuStatus
 import com.teyvat.companion.data.api.CaptchaRequiredException
 import com.teyvat.companion.data.api.DailyNoteData
 import com.teyvat.companion.data.api.QrPollResult
@@ -14,9 +15,16 @@ import com.teyvat.companion.data.db.AbyssRecordEntity
 import com.teyvat.companion.data.db.AccountEntity
 import com.teyvat.companion.data.db.CharacterEntity
 import com.teyvat.companion.data.db.GachaItemEntity
+import com.teyvat.companion.data.repository.AutomationLogEntry
 import com.teyvat.companion.data.repository.BoundModel3D
+import com.teyvat.companion.data.repository.DeviceDiagnostics
+import com.teyvat.companion.data.repository.GenshinClientInfo
+import com.teyvat.companion.data.repository.ShizukuAutomationRepository
+import com.teyvat.companion.data.repository.StoryTapConfig
+import com.teyvat.companion.data.repository.TurboLaunchOptions
 import com.teyvat.companion.domain.BannerSummary
 import com.teyvat.companion.domain.GachaAnalyzer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -72,6 +80,18 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     val boundModels3D: StateFlow<Map<Int, BoundModel3D>> = container.model3DRepository.boundModels
 
+    val shizukuStatus: StateFlow<ShizukuStatus> = container.shizukuRepository.status
+    val shizukuLogs: StateFlow<List<AutomationLogEntry>> = container.shizukuRepository.logs
+    val detectedGenshinClients: StateFlow<List<GenshinClientInfo>> = container.shizukuRepository.detectedClients
+    val shizukuTurboActive: StateFlow<Boolean> = container.shizukuRepository.turboActive
+    val shizukuKeepAliveActive: StateFlow<Boolean> = container.shizukuRepository.keepAliveActive
+
+    private val _deviceDiagnostics = MutableStateFlow<DeviceDiagnostics?>(null)
+    val deviceDiagnostics: StateFlow<DeviceDiagnostics?> = _deviceDiagnostics.asStateFlow()
+
+    private val _storyTapProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val storyTapProgress: StateFlow<Pair<Int, Int>?> = _storyTapProgress.asStateFlow()
+
     private val _selectedBanner = MutableStateFlow("301")
     val selectedBanner: StateFlow<String> = _selectedBanner.asStateFlow()
 
@@ -97,6 +117,7 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val toastEvent = _toastEvent.asSharedFlow()
 
     private var qrPollJob: Job? = null
+    private var storyTapJob: Job? = null
     private var autoRefreshedUid: String? = null
 
     init {
@@ -436,6 +457,185 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         }
     }
 
+    // --- Shizuku Automation ---
+    fun refreshShizukuStatus() {
+        val st = container.shizukuRepository.executor.refreshStatus()
+        if (st.isReady) {
+            viewModelScope.launch {
+                container.shizukuRepository.detectInstalledClients()
+            }
+        }
+    }
+
+    fun requestShizukuPermission() {
+        val ok = container.shizukuRepository.executor.requestPermission()
+        if (!ok) {
+            val st = container.shizukuRepository.executor.refreshStatus()
+            notify(st.detail)
+        }
+    }
+
+    fun openShizukuApp() {
+        val launched = container.shizukuRepository.executor.openShizukuApp()
+        if (!launched) {
+            notify("未检测到 Shizuku App，请先前往 shizuku.rikka.app 安装并启动")
+        }
+    }
+
+    fun detectGenshinClients() {
+        runBusy("正在通过 Shizuku 扫描已安装的原神客户端...") {
+            container.shizukuRepository.detectInstalledClients()
+                .onSuccess { list ->
+                    val count = list.count { it.installed }
+                    notify(if (count > 0) "检测到 $count 个已安装的原神客户端" else "未检测到原神客户端")
+                }
+                .onFailure { notify(it.message ?: "扫描失败") }
+        }
+    }
+
+    fun extractAndSyncGachaViaShizuku(preferredPackage: String? = null) {
+        val fallbackUid = activeAccount.value?.uid.orEmpty()
+        runBusy("正在通过 Shizuku 提取原神本地抽卡链接...") {
+            container.shizukuRepository.extractGachaUrlFromGameCache(preferredPackage)
+                .onSuccess { extracted ->
+                    _statusMessage.value = "已提取 ${extracted.params.gameBiz} authkey，开始增量同步..."
+                    container.gachaRepository.syncViaUrl(
+                        rawInput = extracted.rawUrl,
+                        fallbackUid = fallbackUid
+                    ) { progress ->
+                        _statusMessage.value = progress
+                    }.onSuccess { sum ->
+                        if (sum.uid.isNotBlank()) {
+                            container.authRepository.switchAccount(sum.uid)
+                        }
+                        notify("Shizuku 抽卡同步完成，新增 ${sum.addedCount} 条记录")
+                    }.onFailure { err ->
+                        notify("抽卡记录拉取失败：${err.message}")
+                    }
+                }
+                .onFailure { err ->
+                    notify(err.message ?: "未能提取到抽卡链接")
+                }
+        }
+    }
+
+    fun collect3DModelsViaShizuku(includeAllZips: Boolean = false) {
+        runBusy("正在通过 Shizuku 扫描下载/QQ/微信目录中的 3D 模型...") {
+            val lookup = characters.value.associate { it.avatarId to it.name }
+            container.shizukuRepository.collect3DModelsToDropDir(
+                model3DRepository = container.model3DRepository,
+                characterNameById = lookup,
+                includeAllZips = includeAllZips
+            ).onSuccess { res ->
+                notify(
+                    if (res.copiedFiles.isEmpty()) {
+                        "已扫描 ${res.scannedDirs} 个目录，未发现新的 3D 模型文件"
+                    } else {
+                        "已归集 ${res.copiedFiles.size} 个模型文件，并自动绑定 ${res.boundCount} 个角色"
+                    }
+                )
+            }.onFailure { err ->
+                notify("模型归集失败：${err.message}")
+            }
+        }
+    }
+
+    fun backupGenshinScreenshotsViaShizuku(preferredPackage: String? = null) {
+        runBusy("正在通过 Shizuku 备份原神游戏截图...") {
+            container.shizukuRepository.backupGenshinScreenshots(preferredPackage)
+                .onSuccess { res ->
+                    notify("扫描 ${res.scannedFiles} 张截图，新备份 ${res.copiedCount} 张到相册")
+                }
+                .onFailure { err ->
+                    notify("截图备份失败：${err.message}")
+                }
+        }
+    }
+
+    fun launchGenshinTurboViaShizuku(options: TurboLaunchOptions) {
+        runBusy("正在应用性能配置并启动 ${ShizukuAutomationRepository.clientDisplayName(options.packageName)}...") {
+            container.shizukuRepository.launchGenshinTurbo(options)
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("启动失败：${err.message}") }
+        }
+    }
+
+    fun restoreNormalModeViaShizuku(packageName: String, forceStopGame: Boolean) {
+        runBusy("正在通过 Shizuku 恢复日常系统环境...") {
+            container.shizukuRepository.restoreNormalMode(packageName, forceStopGame)
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("恢复失败：${err.message}") }
+        }
+    }
+
+    fun toggleUpdateKeepAliveViaShizuku(packageName: String, enable: Boolean) {
+        runBusy(if (enable) "正在开启大更新防杀后台保活..." else "正在关闭更新保活...") {
+            container.shizukuRepository.setUpdateKeepAlive(packageName, enable)
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("操作失败：${err.message}") }
+        }
+    }
+
+    fun startStoryAutoTapViaShizuku(config: StoryTapConfig) {
+        storyTapJob?.cancel()
+        storyTapJob = viewModelScope.launch {
+            _storyTapProgress.value = 0 to config.tapCount
+            try {
+                container.shizukuRepository.runStoryAutoTap(config) { cur, total ->
+                    _storyTapProgress.value = cur to total
+                }.onSuccess { done ->
+                    notify("剧情自动推进完成（共点击 $done 次）")
+                }.onFailure { err ->
+                    notify("自动推进失败：${err.message}")
+                }
+            } catch (ce: CancellationException) {
+                notify("已停止剧情自动推进")
+                throw ce
+            } finally {
+                _storyTapProgress.value = null
+            }
+        }
+    }
+
+    fun stopStoryAutoTapViaShizuku() {
+        storyTapJob?.cancel()
+        storyTapJob = null
+        _storyTapProgress.value = null
+    }
+
+    fun collectDeviceDiagnosticsViaShizuku(targetPackage: String) {
+        runBusy("正在通过 Shizuku 采集设备与原神状态...") {
+            container.shizukuRepository.collectDiagnostics(targetPackage)
+                .onSuccess { diag ->
+                    _deviceDiagnostics.value = diag
+                    notify("设备诊断已更新")
+                }
+                .onFailure { err -> notify("诊断失败：${err.message}") }
+        }
+    }
+
+    fun cleanSafeTempCacheViaShizuku(packageName: String, includeMiyoushe: Boolean = true) {
+        runBusy("正在通过 Shizuku 安全清理临时缓存...") {
+            container.shizukuRepository.cleanSafeTempCache(packageName, includeMiyoushe)
+                .onSuccess { res ->
+                    notify("清理完成，释放 ${ShizukuAutomationRepository.formatKb(res.freedKb)}")
+                }
+                .onFailure { err -> notify("清理失败：${err.message}") }
+        }
+    }
+
+    fun assistQrLaunchViaShizuku(savedFileName: String) {
+        viewModelScope.launch {
+            container.shizukuRepository.assistMiyousheQrLaunch(savedFileName)
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("Shizuku 辅助启动失败：${err.message}") }
+        }
+    }
+
+    fun clearShizukuLogs() {
+        container.shizukuRepository.clearLogs()
+    }
+
     // --- Settings ---
     fun saveSaltConfig(config: SaltConfig) {
         container.tokenVault.saveSaltConfig(config)
@@ -449,6 +649,12 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
                 .onSuccess { notify("静态资源字典已更新") }
                 .onFailure { notify("字典更新失败：${it.message}") }
         }
+    }
+
+    override fun onCleared() {
+        storyTapJob?.cancel()
+        qrPollJob?.cancel()
+        super.onCleared()
     }
 
     private fun runBusy(initialStatus: String, block: suspend () -> Unit) {

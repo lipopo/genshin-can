@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
@@ -72,6 +73,7 @@ fun GachaScreen(vm: MainViewModel) {
     val activeAccount by vm.activeAccount.collectAsState()
     val summaries by vm.bannerSummaries.collectAsState()
     val selectedBanner by vm.selectedBanner.collectAsState()
+    val shizukuStatus by vm.shizukuStatus.collectAsState()
     val isBusy by vm.isBusy.collectAsState()
 
     var showUrlDialog by remember { mutableStateOf(false) }
@@ -253,7 +255,12 @@ fun GachaScreen(vm: MainViewModel) {
 
     if (showUrlDialog) {
         PasteGachaUrlDialog(
+            shizukuReady = shizukuStatus.isReady,
             onDismiss = { showUrlDialog = false },
+            onExtractViaShizuku = {
+                showUrlDialog = false
+                vm.extractAndSyncGachaViaShizuku()
+            },
             onSubmit = { url ->
                 showUrlDialog = false
                 vm.syncGachaViaUrl(url)
@@ -426,7 +433,9 @@ private fun TagChip(text: String, color: Color) {
 
 @Composable
 private fun PasteGachaUrlDialog(
+    shizukuReady: Boolean,
     onDismiss: () -> Unit,
+    onExtractViaShizuku: () -> Unit,
     onSubmit: (String) -> Unit
 ) {
     var input by remember { mutableStateOf("") }
@@ -440,6 +449,18 @@ private fun PasteGachaUrlDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                OutlinedButton(
+                    onClick = onExtractViaShizuku,
+                    enabled = shizukuReady,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (shizukuReady) "Shizuku 一键提取原神本地抽卡链接"
+                        else "Shizuku 一键提取（请先在「我的」授权 Shizuku）"
+                    )
+                }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
