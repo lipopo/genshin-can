@@ -1,0 +1,257 @@
+package com.teyvat.companion.core.shizuku
+
+import kotlinx.coroutines.delay
+
+/**
+ * Tactical action decided by [JevCombatSpecialist] for one combat tick (~260ms).
+ */
+enum class CombatActionType(val labelZh: String) {
+    SHIELD_OR_HEAL_SKILL("开盾/治疗 E"),
+    CAST_BURST_Q("释放元素爆发 Q"),
+    CAST_SKILL_E("释放元素战技 E"),
+    ROTATE_TEAMMATE("切人打速切循环"),
+    EMERGENCY_SWAP("残血紧急切人"),
+    DODGE_IFRAME("闪避无敌帧"),
+    ATTACK_COMBO("普攻连段追击"),
+    POST_COMBAT_LOOT("脱战清场拾取")
+}
+
+data class CombatDecision(
+    val action: CombatActionType,
+    val lx: Float = 0f,
+    val ly: Float = 0f,
+    val rx: Float = 0f,
+    val rt: Float = 0f,
+    val dpad: Int = UhidVirtualGamepad.DPAD_CENTER,
+    val buttonsMask: Int = 0,
+    val holdMs: Long = 220L,
+    val detail: String = ""
+)
+
+/**
+ * Dedicated Autonomous Combat Specialist (`专用的自主战斗模块`).
+ *
+ * Replaces Jev Traversal's naive `EVADE_COMBAT` flee reflex with an active Genshin 4-character
+ * combat engine using verified CN Xbox Controller bindings:
+ * - `BTN_B`: Normal Attack combo
+ * - `BTN_RT`: Elemental Skill (E)
+ * - `BTN_Y`: Elemental Burst (Q)
+ * - `BTN_RB`: Sprint / I-frame Dodge
+ * - `DPAD_UP / DPAD_RIGHT / DPAD_DOWN / DPAD_LEFT`: Party member swap (Slots 1..4)
+ */
+class JevCombatSpecialist {
+
+    private var combatTick: Int = 0
+    private var lastSwapTick: Int = -10
+    private var lastSkillTick: Int = -10
+    private var lastBurstTick: Int = -10
+    private var nextSwapIdx: Int = 0
+    private var calmFrameStreak: Int = 0
+
+    fun reset() {
+        combatTick = 0
+        lastSwapTick = -10
+        lastSkillTick = -10
+        lastBurstTick = -10
+        nextSwapIdx = 0
+        calmFrameStreak = 0
+    }
+
+    /**
+     * Returns true once combat has genuinely cleared for [calmThreshold] consecutive ticks.
+     */
+    fun isCombatCleared(snapshot: ScreenStateSnapshot, calmThreshold: Int = 5): Boolean {
+        if (snapshot.combatEngaged) {
+            calmFrameStreak = 0
+            return false
+        }
+        calmFrameStreak++
+        return calmFrameStreak >= calmThreshold
+    }
+
+    /**
+     * Pure deterministic tactical policy (100% JVM unit-testable) for a single combat tick.
+     */
+    fun decide(snapshot: ScreenStateSnapshot): CombatDecision {
+        combatTick++
+        val enemyRx = (snapshot.enemyDirectionHint * 0.72f).coerceIn(-0.75f, 0.75f)
+        val hp = snapshot.activeHpRatio
+
+        // 1. Critical HP (< 28%): swap to the healthiest alive off-field teammate immediately!
+        if (hp < 0.28f && (combatTick - lastSwapTick) >= 3) {
+            val bestSlot = pickHealthiestOffFieldSlot(snapshot.partySlotHpRatios)
+            if (bestSlot >= 0) {
+                lastSwapTick = combatTick
+                return CombatDecision(
+                    action = CombatActionType.EMERGENCY_SWAP,
+                    dpad = slotIndexToDpad(bestSlot),
+                    rx = enemyRx,
+                    holdMs = 150L,
+                    detail = "当前血量 ${(hp * 100).toInt()}% 危急，切换至高血量队友 #${bestSlot + 1}"
+                )
+            }
+        }
+
+        // 2. Low HP (< 58%): prioritize E shield/heal if off cooldown, else i-frame dodge!
+        if (hp < 0.58f) {
+            if (snapshot.skillEReady && (combatTick - lastSkillTick) >= 4) {
+                lastSkillTick = combatTick
+                return CombatDecision(
+                    action = CombatActionType.SHIELD_OR_HEAL_SKILL,
+                    ly = -0.25f,
+                    rx = enemyRx,
+                    rt = 1f,
+                    holdMs = 180L,
+                    detail = "血量 ${(hp * 100).toInt()}% 优先开盾/治疗 [RT]"
+                )
+            }
+            if (combatTick % 3 == 0) {
+                return CombatDecision(
+                    action = CombatActionType.DODGE_IFRAME,
+                    lx = if (combatTick % 6 == 0) 0.85f else -0.85f,
+                    ly = -0.35f,
+                    rx = enemyRx,
+                    buttonsMask = UhidVirtualGamepad.BTN_RB,
+                    holdMs = 200L,
+                    detail = "低血量侧向闪避拉扯 [RB]"
+                )
+            }
+        }
+
+        // 3. Elemental Burst Q ready -> unleash immediately!
+        if (snapshot.burstQReady && (combatTick - lastBurstTick) >= 6) {
+            lastBurstTick = combatTick
+            return CombatDecision(
+                action = CombatActionType.CAST_BURST_Q,
+                ly = -0.40f,
+                rx = enemyRx,
+                buttonsMask = UhidVirtualGamepad.BTN_Y,
+                holdMs = 180L,
+                detail = "元素爆发 Q 就绪，立即释放 [Y]"
+            )
+        }
+
+        // 4. Elemental Skill E ready -> cast for energy particles & elemental application!
+        if (snapshot.skillEReady && (combatTick - lastSkillTick) >= 5) {
+            lastSkillTick = combatTick
+            return CombatDecision(
+                action = CombatActionType.CAST_SKILL_E,
+                ly = -0.45f,
+                rx = enemyRx,
+                rt = 1f,
+                holdMs = 180L,
+                detail = "释放元素战技 E 产球挂元素 [RT]"
+            )
+        }
+
+        // 5. Periodic 4-character quick-swap rotation every 11 ticks (~3.2s) across alive teammates
+        if ((combatTick - lastSwapTick) >= 11 && snapshot.partyAliveCount >= 2) {
+            val slot = pickNextAliveSlot(snapshot.partySlotHpRatios)
+            if (slot >= 0) {
+                lastSwapTick = combatTick
+                return CombatDecision(
+                    action = CombatActionType.ROTATE_TEAMMATE,
+                    dpad = slotIndexToDpad(slot),
+                    rx = enemyRx,
+                    holdMs = 150L,
+                    detail = "速切循环：切换队友 #${slot + 1} 放技能"
+                )
+            }
+        }
+
+        // 6. Rhythmic i-frame dodge every 5th tick to avoid hilichurl/mitachurl slams
+        if (combatTick % 5 == 0) {
+            return CombatDecision(
+                action = CombatActionType.DODGE_IFRAME,
+                lx = if ((combatTick / 5) % 2 == 0) 0.65f else -0.65f,
+                ly = -0.65f,
+                rx = enemyRx,
+                buttonsMask = UhidVirtualGamepad.BTN_RB,
+                holdMs = 190L,
+                detail = "节奏冲刺闪避走位 [RB]"
+            )
+        }
+
+        // 7. Default: advance toward enemy & execute rapid Normal Attack [B] combo!
+        return CombatDecision(
+            action = CombatActionType.ATTACK_COMBO,
+            ly = -0.72f,
+            rx = enemyRx,
+            buttonsMask = UhidVirtualGamepad.BTN_B,
+            holdMs = 150L,
+            detail = "普攻连段输出 [B] (敌方位=${String.format(java.util.Locale.US, "%+.2f", snapshot.enemyDirectionHint)})"
+        )
+    }
+
+    /**
+     * Executes a single [CombatDecision] on the live UHID virtual Xbox controller.
+     */
+    suspend fun executeDecision(executor: ShizukuExecutor, decision: CombatDecision) {
+        if (decision.action == CombatActionType.ATTACK_COMBO) {
+            // Double-tap B for smooth 2-hit normal combo cadence
+            executor.gamepadSetState(
+                lx = decision.lx,
+                ly = decision.ly,
+                rx = decision.rx,
+                buttonsMask = UhidVirtualGamepad.BTN_B
+            )
+            delay(100L)
+            executor.gamepadSetState(
+                lx = decision.lx,
+                ly = decision.ly,
+                rx = decision.rx,
+                buttonsMask = 0
+            )
+            delay(85L)
+            executor.gamepadSetState(
+                lx = decision.lx,
+                ly = decision.ly,
+                rx = decision.rx,
+                buttonsMask = UhidVirtualGamepad.BTN_B
+            )
+            delay(100L)
+            executor.gamepadSetState(lx = 0f, ly = -0.30f, rx = 0f, buttonsMask = 0)
+        } else {
+            executor.gamepadSetState(
+                lx = decision.lx,
+                ly = decision.ly,
+                rx = decision.rx,
+                rt = decision.rt,
+                dpad = decision.dpad,
+                buttonsMask = decision.buttonsMask
+            )
+            delay(decision.holdMs)
+            executor.gamepadSetState(lx = 0f, ly = 0f, rx = 0f, rt = 0f, buttonsMask = 0)
+        }
+    }
+
+    private fun pickHealthiestOffFieldSlot(hps: FloatArray): Int {
+        var best = -1
+        var bestHp = 0.32f
+        for (i in hps.indices) {
+            if (hps[i] > bestHp) {
+                bestHp = hps[i]
+                best = i
+            }
+        }
+        return best
+    }
+
+    private fun pickNextAliveSlot(hps: FloatArray): Int {
+        if (hps.isEmpty()) return -1
+        for (offset in hps.indices) {
+            val idx = (nextSwapIdx + offset) % hps.size
+            if (hps[idx] > 0.25f) {
+                nextSwapIdx = (idx + 1) % hps.size
+                return idx
+            }
+        }
+        return -1
+    }
+
+    private fun slotIndexToDpad(offFieldIdx: Int): Int = when (offFieldIdx) {
+        0 -> UhidVirtualGamepad.DPAD_UP
+        1 -> UhidVirtualGamepad.DPAD_RIGHT
+        else -> UhidVirtualGamepad.DPAD_LEFT
+    }
+}

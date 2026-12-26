@@ -2,9 +2,28 @@ package com.teyvat.companion.data.repository
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Base64
+import com.teyvat.companion.core.shizuku.CuratedResourceSpot
+import com.teyvat.companion.core.shizuku.GenshinFrameFeatureExtractor
+import com.teyvat.companion.core.shizuku.GuidedJevNavigator
+import com.teyvat.companion.core.shizuku.GuidedNavigationProgress
+import com.teyvat.companion.core.shizuku.GuidedNavigationResult
+import com.teyvat.companion.core.shizuku.JevActionDecision
+import com.teyvat.companion.core.shizuku.JevTraversalPolicy
+import com.teyvat.companion.core.shizuku.MinimapLocalizer
+import com.teyvat.companion.core.shizuku.NavPoint
+import com.teyvat.companion.core.shizuku.NavigationPlan
 import com.teyvat.companion.core.shizuku.RemoteFileEntry
 import com.teyvat.companion.core.shizuku.ShizukuExecutor
 import com.teyvat.companion.core.shizuku.ShizukuStatus
+import com.teyvat.companion.core.shizuku.TeyvatNavAnchor
+import com.teyvat.companion.core.shizuku.TeyvatNavigationPlanner
+import com.teyvat.companion.core.shizuku.TeyvatTerrainCostGrid
+import com.teyvat.companion.core.shizuku.UhidVirtualGamepad
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import com.teyvat.companion.data.api.GachaAuthParams
 import com.teyvat.companion.data.api.GachaUrlParser
 import kotlinx.coroutines.CancellationException
@@ -88,6 +107,45 @@ data class CacheCleanResult(
     val cleanedPaths: List<String>
 )
 
+data class GamepadActionStep(
+    val lx: Float = 0f,
+    val ly: Float = 0f,
+    val rx: Float = 0f,
+    val ry: Float = 0f,
+    val lt: Float = 0f,
+    val rt: Float = 0f,
+    val dpad: Int = UhidVirtualGamepad.DPAD_CENTER,
+    val buttonsMask: Int = 0,
+    val durationMs: Long = 500L
+)
+
+data class ScreenFrameSample(
+    val base64Jpeg: String,
+    val approxBytes: Int,
+    val captureMs: Long
+)
+
+data class JevTraversalStepReport(
+    val step: Int,
+    val maxSteps: Int,
+    val featureSummary: String,
+    val decision: JevActionDecision,
+    val captureMs: Long,
+    val extractMs: Long
+)
+
+data class TeyvatMapMetaSummary(
+    val navAnchors: Int = 0,
+    val undergroundAnchors: Int = 0,
+    val subMaps: Int = 1,
+    val layerPortals: Int = 0,
+    val specialtyTypes: Int = 0,
+    val featuredResourcePoints: Int = 0,
+    val oculiCount: Int = 0,
+    val totalOfficialPoints: Int = 0,
+    val traversalNodes: Int = 0
+)
+
 interface AutomationStateStore {
     fun getInt(key: String, defaultValue: Int): Int
     fun putInt(key: String, value: Int)
@@ -115,7 +173,9 @@ class ShizukuAutomationRepository(
     val executor: ShizukuExecutor,
     private val ownPackageName: String,
     private val modelDropDir: File?,
-    private val stateStore: AutomationStateStore
+    private val stateStore: AutomationStateStore,
+    private val assetTextLoader: ((String) -> String?)? = null,
+    private val assetBytesLoader: ((String) -> ByteArray?)? = null
 ) {
     constructor(
         context: Context,
@@ -127,7 +187,21 @@ class ShizukuAutomationRepository(
         modelDropDir = modelDropDir,
         stateStore = SharedPrefsAutomationStateStore(
             context.getSharedPreferences("teyvat_shizuku_state", Context.MODE_PRIVATE)
-        )
+        ),
+        assetTextLoader = { assetPath ->
+            try {
+                context.assets.open(assetPath).bufferedReader().use { it.readText() }
+            } catch (_: Throwable) {
+                null
+            }
+        },
+        assetBytesLoader = { assetPath ->
+            try {
+                context.assets.open(assetPath).use { it.readBytes() }
+            } catch (_: Throwable) {
+                null
+            }
+        }
     )
 
     val status: StateFlow<ShizukuStatus> = executor.status
@@ -143,6 +217,171 @@ class ShizukuAutomationRepository(
 
     private val _keepAliveActive = MutableStateFlow(stateStore.getBoolean(KEY_KEEP_ALIVE_ACTIVE, false))
     val keepAliveActive: StateFlow<Boolean> = _keepAliveActive.asStateFlow()
+
+    private val _gamepadConnected = MutableStateFlow(false)
+    val gamepadConnected: StateFlow<Boolean> = _gamepadConnected.asStateFlow()
+
+    @Volatile
+    private var cachedJevPolicy: JevTraversalPolicy? = null
+
+    @Volatile
+    private var cachedNavPlanner: TeyvatNavigationPlanner? = null
+
+    @Volatile
+    private var cachedMinimapLocalizer: MinimapLocalizer? = null
+
+    @Volatile
+    private var cachedVisual3dNet: com.teyvat.companion.core.shizuku.TinyVisualTraversabilityNet? = null
+
+    fun getOrLoadVisual3dNet(): com.teyvat.companion.core.shizuku.TinyVisualTraversabilityNet? {
+        cachedVisual3dNet?.let { return it }
+        val raw = assetTextLoader?.invoke(com.teyvat.companion.core.shizuku.TinyVisualTraversabilityNet.ASSET_PATH)
+            ?: return null
+        return com.teyvat.companion.core.shizuku.TinyVisualTraversabilityNet.fromJson(raw)?.also {
+            cachedVisual3dNet = it
+        }
+    }
+
+    fun getOrLoadJevPolicyPublic(): JevTraversalPolicy? {
+        cachedJevPolicy?.let { return it }
+        val raw = assetTextLoader?.invoke(JevTraversalPolicy.ASSET_PATH) ?: return null
+        return runCatching { JevTraversalPolicy.fromJson(raw) }.getOrNull()?.also {
+            cachedJevPolicy = it
+        }
+    }
+
+    fun getOrLoadNavigationPlanner(): TeyvatNavigationPlanner {
+        cachedNavPlanner?.let { return it }
+        val raw = assetTextLoader?.invoke(TeyvatNavigationPlanner.ASSET_PATH)
+        val terrainBytes = assetBytesLoader?.invoke(TeyvatTerrainCostGrid.ASSET_PATH)
+        val terrainGrid = terrainBytes?.let { runCatching { TeyvatTerrainCostGrid.fromBytes(it) }.getOrNull() }
+        val planner = if (!raw.isNullOrBlank()) {
+            runCatching { TeyvatNavigationPlanner.fromJson(raw, terrainGrid) }.getOrElse { TeyvatNavigationPlanner(emptyList()) }
+        } else {
+            TeyvatNavigationPlanner(emptyList(), terrainGrid = terrainGrid)
+        }
+        cachedNavPlanner = planner
+        return planner
+    }
+
+    fun getOrLoadMinimapLocalizer(): MinimapLocalizer? {
+        cachedMinimapLocalizer?.let { return it }
+        val bytes = assetBytesLoader?.invoke(MinimapLocalizer.ASSET_PATH) ?: return null
+        return runCatching { MinimapLocalizer.fromJpegBytes(bytes) }.getOrNull()?.also {
+            cachedMinimapLocalizer = it
+        }
+    }
+
+    fun previewNavigationPlan(
+        startPos: NavPoint,
+        targetPos: NavPoint,
+        targetLabel: String,
+        lockedAnchorIds: Set<Int> = emptySet(),
+        pinTargetOnMap: Boolean = false,
+        noTeleportOverland: Boolean = false
+    ): NavigationPlan {
+        return getOrLoadNavigationPlanner().planRoute(
+            currentPos = startPos,
+            targetPos = targetPos,
+            targetLabel = targetLabel,
+            lockedAnchorIds = lockedAnchorIds,
+            pinTargetOnMap = pinTargetOnMap,
+            teleportThresholdUnits = if (noTeleportOverland) 1_000_000f else TeyvatNavigationPlanner.DEFAULT_TELEPORT_THRESHOLD_UNITS
+        )
+    }
+
+    fun resourceSpotForAnchor(anchor: TeyvatNavAnchor): CuratedResourceSpot {
+        return getOrLoadNavigationPlanner().resourceSpotForAnchor(anchor)
+    }
+
+    fun availableResourceTypes(): List<String> = getOrLoadNavigationPlanner().availableResourceTypes()
+
+    fun previewFarmingRoute(
+        resourceName: String,
+        startPos: NavPoint,
+        maxStops: Int = 3,
+        preferUnderground: Boolean = false
+    ): List<NavigationPlan> = getOrLoadNavigationPlanner().planMultiStopFarmingRoute(
+        resourceName = resourceName,
+        startPos = startPos,
+        maxStops = maxStops,
+        preferUnderground = preferUnderground
+    )
+
+    suspend fun runPointToPointNavigation(
+        packageName: String,
+        currentPos: NavPoint,
+        targetPos: NavPoint,
+        targetLabel: String,
+        lockedAnchorIds: Set<Int> = emptySet(),
+        placeMapPinFirst: Boolean = false,
+        noTeleportOverland: Boolean = false,
+        relocalizeIntervalSteps: Int = 0,
+        maxRunSteps: Int = 45,
+        onProgress: (GuidedNavigationProgress) -> Unit = {}
+    ): Result<GuidedNavigationResult> = withContext(Dispatchers.IO) {
+        try {
+            requireReady()
+            val policy = getOrLoadJevPolicy()
+                ?: error("未找到内置 Jev 决策模型 (${JevTraversalPolicy.ASSET_PATH})")
+            val planner = getOrLoadNavigationPlanner()
+            val minimapLocalizer = getOrLoadMinimapLocalizer()
+            val navigator = GuidedJevNavigator(executor, planner, policy, minimapLocalizer)
+            val result = navigator.navigateToTarget(
+                packageName = packageName,
+                currentPos = currentPos,
+                targetPos = targetPos,
+                targetLabel = targetLabel,
+                lockedAnchorIds = lockedAnchorIds,
+                placeMapPinFirst = placeMapPinFirst,
+                noTeleportOverland = noTeleportOverland,
+                relocalizeIntervalSteps = relocalizeIntervalSteps,
+                maxRunSteps = maxRunSteps,
+                onProgress = onProgress
+            )
+            _gamepadConnected.value = runCatching { executor.gamepadIsConnected() }.getOrDefault(false)
+            recordLog(
+                action = "A* 定点跑图（$targetLabel）",
+                success = result.arrived || result.teleported || result.stepsExecuted > 0,
+                detail = result.detail
+            )
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            runCatching { executor.gamepadReset() }
+            recordLog("A* 定点跑图已停止", true, "用户主动中止，虚拟手柄已安全回中")
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { executor.gamepadReset() }
+            recordLog("A* 定点跑图失败", false, t.message ?: "导航失败")
+            Result.failure(t)
+        }
+    }
+
+    fun loadMapMetaSummary(): TeyvatMapMetaSummary {
+        val raw = assetTextLoader?.invoke("map/teyvat_world_meta.json") ?: return TeyvatMapMetaSummary()
+        return runCatching {
+            val stats = Json.parseToJsonElement(raw).jsonObject["stats"]!!.jsonObject
+            TeyvatMapMetaSummary(
+                navAnchors = stats["navAnchors"]?.jsonPrimitive?.intOrNull ?: 0,
+                undergroundAnchors = stats["undergroundAnchors"]?.jsonPrimitive?.intOrNull ?: 0,
+                subMaps = stats["subMaps"]?.jsonPrimitive?.intOrNull ?: 1,
+                layerPortals = stats["layerPortals"]?.jsonPrimitive?.intOrNull ?: 0,
+                specialtyTypes = stats["specialtyTypes"]?.jsonPrimitive?.intOrNull ?: 0,
+                featuredResourcePoints = stats["featuredResourcePoints"]?.jsonPrimitive?.intOrNull ?: 0,
+                oculiCount = stats["oculi"]?.jsonPrimitive?.intOrNull ?: 0,
+                totalOfficialPoints = stats["totalOfficialPoints"]?.jsonPrimitive?.intOrNull ?: 0,
+                traversalNodes = stats["traversalNodes"]?.jsonPrimitive?.intOrNull ?: 0
+            )
+        }.getOrDefault(TeyvatMapMetaSummary())
+    }
+
+    fun getOrLoadJevPolicy(): JevTraversalPolicy? {
+        cachedJevPolicy?.let { return it }
+        val raw = assetTextLoader?.invoke(JevTraversalPolicy.ASSET_PATH) ?: return null
+        return runCatching { JevTraversalPolicy.fromJson(raw) }.getOrNull()?.also {
+            cachedJevPolicy = it
+        }
+    }
 
     private var logSeq = 0L
 
@@ -675,6 +914,246 @@ class ShizukuAutomationRepository(
             msg
         }.onFailure {
             recordLog("Shizuku 扫码登录辅助", false, it.message ?: "操作失败")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Capability 6: Rootless UHID Virtual Xbox Gamepad & Visual Traversal Engine
+    // -------------------------------------------------------------------------
+
+    suspend fun syncGamepadConnectionState(): Boolean = withContext(Dispatchers.IO) {
+        val connected = runCatching { executor.gamepadIsConnected() }.getOrDefault(false)
+        _gamepadConnected.value = connected
+        connected
+    }
+
+    suspend fun connectVirtualGamepad(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireReady()
+            val ok = executor.gamepadConnect()
+            if (!ok) {
+                error("虚拟 Xbox 手柄注册失败：请确认设备内核支持 /dev/uhid 且 Shizuku 进程具备 uhid(3011) 组权限")
+            }
+            _gamepadConnected.value = true
+            val msg = "已通过 /dev/uhid 注册真实内核级 Xbox Wireless Controller (045e:02fd)，原神设置→控制中可直接识别为「手柄」"
+            recordLog("连接 UHID 虚拟 Xbox 手柄", true, msg)
+            msg
+        }.onFailure {
+            _gamepadConnected.value = false
+            recordLog("连接 UHID 虚拟 Xbox 手柄", false, it.message ?: "连接失败")
+        }
+    }
+
+    suspend fun disconnectVirtualGamepad(): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            executor.gamepadDisconnect()
+            _gamepadConnected.value = false
+            val msg = "已断开虚拟 Xbox 手柄并释放 /dev/uhid 设备节点"
+            recordLog("断开 UHID 虚拟手柄", true, msg)
+            msg
+        }.onFailure {
+            recordLog("断开 UHID 虚拟手柄", false, it.message ?: "断开失败")
+        }
+    }
+
+    suspend fun executeGamepadSequence(
+        label: String,
+        steps: List<GamepadActionStep>
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            requireReady()
+            if (!executor.gamepadIsConnected()) {
+                val connected = executor.gamepadConnect()
+                if (!connected) error("虚拟 Xbox 手柄未就绪，无法发送手柄指令")
+                _gamepadConnected.value = true
+            }
+            var executed = 0
+            for (step in steps) {
+                val ok = executor.gamepadSetState(
+                    lx = step.lx,
+                    ly = step.ly,
+                    rx = step.rx,
+                    ry = step.ry,
+                    lt = step.lt,
+                    rt = step.rt,
+                    dpad = step.dpad,
+                    buttonsMask = step.buttonsMask
+                )
+                if (!ok) error("发送手柄输入帧失败（第 ${executed + 1} 步）")
+                executed++
+                delay(step.durationMs.coerceIn(30L, 15_000L))
+            }
+            executor.gamepadReset()
+            recordLog(label, true, "已通过 UHID Xbox 手柄执行 $executed 段连续摇杆/按键动作并回中")
+            Result.success(executed)
+        } catch (ce: CancellationException) {
+            runCatching { executor.gamepadReset() }
+            recordLog(label, true, "手柄动作序列已中止并安全回中")
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { executor.gamepadReset() }
+            recordLog(label, false, t.message ?: "执行失败")
+            Result.failure(t)
+        }
+    }
+
+    suspend fun captureLiveFrame(
+        maxWidth: Int = 1280,
+        quality: Int = 80
+    ): Result<ScreenFrameSample> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireReady()
+            val t0 = System.currentTimeMillis()
+            val b64 = executor.captureScreenBase64Jpeg(maxWidth, quality)
+            val elapsed = System.currentTimeMillis() - t0
+            if (b64.isBlank()) error("高速截屏返回空数据")
+            val approxBytes = (b64.length * 3) / 4
+            recordLog(
+                action = "视觉闭环高速采帧",
+                success = true,
+                detail = "捕获 ${maxWidth}px JPEG（约 ${approxBytes / 1024} KB），耗时 ${elapsed}ms"
+            )
+            ScreenFrameSample(b64, approxBytes, elapsed)
+        }.onFailure {
+            recordLog("视觉闭环高速采帧", false, it.message ?: "截屏失败")
+        }
+    }
+
+    suspend fun runGamepadTraversalDemo(packageName: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            requireReady()
+            if (!executor.gamepadIsConnected()) {
+                val ok = executor.gamepadConnect()
+                if (!ok) error("无法注册 UHID 虚拟手柄")
+                _gamepadConnected.value = true
+            }
+            executor.execShell("monkey -p ${shellQuote(packageName)} -c android.intent.category.LAUNCHER 1", 6_000L)
+            delay(1500)
+            val demoSteps = listOf(
+                GamepadActionStep(lx = 0f, ly = -1f, rx = 0.45f, ry = 0f, buttonsMask = UhidVirtualGamepad.BTN_RB, durationMs = 1100L),
+                GamepadActionStep(lx = 0f, ly = -1f, rx = -0.35f, ry = 0f, rt = 1f, buttonsMask = UhidVirtualGamepad.BTN_RB, durationMs = 200L),
+                GamepadActionStep(lx = 0f, ly = -1f, rx = -0.25f, ry = 0f, buttonsMask = UhidVirtualGamepad.BTN_RB, durationMs = 1000L),
+                GamepadActionStep(lx = 0f, ly = -0.7f, rx = 0f, ry = 0f, buttonsMask = UhidVirtualGamepad.BTN_A, durationMs = 160L),
+                GamepadActionStep(lx = 0f, ly = 0f, rx = 0f, ry = 0f, buttonsMask = 0, durationMs = 100L)
+            )
+            executeGamepadSequence("虚拟手柄跑图联调演示", demoSteps).getOrThrow()
+            "已在 ${clientDisplayName(packageName)} 中完成原生 Xbox 手柄跑图演示（RB 疾跑 + RT 战技 + A 跳跃）"
+        }
+    }
+
+    /**
+     * Full on-device closed-loop traversal powered by:
+     * Shizuku Fast JPEG (~130ms) -> [GenshinFrameFeatureExtractor] (~12ms) ->
+     * Colab-trained [JevTraversalPolicy] (<0.5ms) -> [UhidVirtualGamepad] Native Xbox Controller (<1ms).
+     */
+    suspend fun runAutonomousJevTraversal(
+        packageName: String,
+        maxSteps: Int = 30,
+        holdPerStepMs: Long = 380L,
+        onStep: (JevTraversalStepReport) -> Unit = {}
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        try {
+            requireReady()
+            val policy = getOrLoadJevPolicy()
+                ?: error("未找到内置 Jev 决策模型 (${JevTraversalPolicy.ASSET_PATH})")
+
+            // On Lenovo ZUI tablets, disable static HID touch-mapper so raw Xbox controller reaches Genshin natively
+            runCatching { executor.execShell("settings put system hid_events_mapping_enabled 0", 3_000L) }
+
+            if (!executor.gamepadIsConnected()) {
+                val ok = executor.gamepadConnect()
+                if (!ok) error("虚拟 Xbox 手柄连接失败")
+                _gamepadConnected.value = true
+            }
+            executor.execShell("monkey -p ${shellQuote(packageName)} -c android.intent.category.LAUNCHER 1", 6_000L)
+            delay(1400)
+
+            val extractor = GenshinFrameFeatureExtractor()
+            var prevLy = 0f
+            var prevRx = 0f
+            var executed = 0
+            val cappedSteps = maxSteps.coerceIn(1, 200)
+            val holdMs = holdPerStepMs.coerceIn(120L, 1500L)
+
+            recordLog(
+                action = "启动 Jev 视觉自主跑图",
+                success = true,
+                detail = "模型 ${policy.version} 已就绪（原生 Xbox 手柄模式：RB疾跑 / RT战技 / A跳 / X交互），共 $cappedSteps 步"
+            )
+
+            for (step in 1..cappedSteps) {
+                val tCap0 = System.currentTimeMillis()
+                val b64 = executor.captureScreenBase64Jpeg(1280, 80)
+                val capMs = System.currentTimeMillis() - tCap0
+                if (b64.isBlank()) {
+                    delay(200)
+                    continue
+                }
+                val jpegBytes = Base64.decode(b64, Base64.DEFAULT)
+                val feat = extractor.extractFromJpeg(jpegBytes, targetBearingNorm = 0f, prevLy = prevLy, prevRx = prevRx)
+                    ?: continue
+
+                val decision = policy.decide(feat)
+                if (feat.isOpenWorld) {
+                    val safeRt = if (feat.lowerDropoffRisk >= 0.13f || feat.isAirborne || feat.isGliding || feat.isClimbing) 0f else decision.nativeRtTrigger
+                    val safeMask = if (feat.isGliding) 0 else decision.nativeButtonsMask
+                    val stepHold = if (decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.DEPLOY_GLIDER || decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.CLIMB_ABORT_DROP) 170L else holdMs
+                    executor.gamepadSetState(
+                        lx = decision.lx,
+                        ly = decision.ly,
+                        rx = decision.rx,
+                        ry = 0f,
+                        lt = 0f,
+                        rt = safeRt,
+                        dpad = UhidVirtualGamepad.DPAD_CENTER,
+                        buttonsMask = safeMask
+                    )
+                    delay(stepHold)
+                    if (safeRt > 0f || decision.jumpA || decision.interactX || decision.dropOrAttackB) {
+                        executor.gamepadSetState(
+                            lx = decision.lx,
+                            ly = decision.ly,
+                            rx = decision.rx,
+                            ry = 0f,
+                            lt = 0f,
+                            rt = 0f,
+                            dpad = UhidVirtualGamepad.DPAD_CENTER,
+                            buttonsMask = if (decision.sprintRb && !feat.isGliding && !feat.isClimbing) UhidVirtualGamepad.BTN_RB else 0
+                        )
+                    }
+                    prevLy = decision.ly
+                    prevRx = decision.rx
+                } else {
+                    executor.gamepadReset()
+                    prevLy = 0f
+                    prevRx = 0f
+                    delay(400)
+                }
+
+                executed = step
+                onStep(
+                    JevTraversalStepReport(
+                        step = step,
+                        maxSteps = cappedSteps,
+                        featureSummary = feat.summary(),
+                        decision = decision,
+                        captureMs = capMs,
+                        extractMs = feat.extractMs
+                    )
+                )
+            }
+
+            executor.gamepadReset()
+            recordLog("Jev 视觉自主跑图完成", true, "已完成 $executed/$cappedSteps 步闭环控制并安全回中")
+            Result.success(executed)
+        } catch (ce: CancellationException) {
+            runCatching { executor.gamepadReset() }
+            recordLog("Jev 视觉自主跑图已停止", true, "用户主动中止，虚拟手柄已安全回中")
+            throw ce
+        } catch (t: Throwable) {
+            runCatching { executor.gamepadReset() }
+            recordLog("Jev 视觉自主跑图失败", false, t.message ?: "执行失败")
+            Result.failure(t)
         }
     }
 

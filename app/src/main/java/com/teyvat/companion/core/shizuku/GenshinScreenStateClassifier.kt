@@ -1,0 +1,635 @@
+package com.teyvat.companion.core.shizuku
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import kotlin.math.abs
+
+/**
+ * Exhaustive real-time Genshin Impact screen states monitored by the Workflow Decision Brain.
+ *
+ * Every decision step in [AgentWorkflowBrain] checks the current [GenshinScreenState] before
+ * dispatching to a micro-specialist (Traversal, Combat, UI Interaction, or Map Teleport).
+ */
+enum class GenshinScreenState(val labelZh: String, val isOpenWorldPlayable: Boolean = false) {
+    NOT_IN_GENSHIN("未在原神前台", false),
+    RECONNECTING_SERVER("重连服务器弹窗", false),
+    WELKIN_MOON("空月祝福领取页", false),
+    TITLE_OR_DOOR("登录/开门界面", false),
+    LOADING_SCREEN("加载界面", false),
+    DEATH_REVIVE("队伍全灭·待复苏", false),
+    PAIMON_MENU("派蒙菜单", false),
+    SETTINGS_SCREEN("设置界面", false),
+    WORLD_MAP("提瓦特大地图", false),
+    ADVENTURER_HANDBOOK("冒险之证/手册", false),
+    DIALOG_NPC("剧情/NPC对话", false),
+    REWARD_POPUP("奖励/系统弹窗", false),
+    OPEN_WORLD_GAMEPAD("大世界·Xbox手柄", true),
+    OPEN_WORLD_TOUCH("大世界·触屏模式", true),
+    UNKNOWN("未知界面", false)
+}
+
+enum class GenshinControlMode(val labelZh: String) {
+    XBOX_GAMEPAD("Xbox手柄"),
+    TOUCH_SCREEN("触屏模式"),
+    UNKNOWN("未知")
+}
+
+/**
+ * Real-time structured perception snapshot produced by [GenshinScreenStateClassifier] in < 6ms.
+ */
+data class ScreenStateSnapshot(
+    val state: GenshinScreenState,
+    val confidence: Float,
+    val controlMode: GenshinControlMode,
+    val combatEngaged: Boolean = false,
+    val combatScore: Float = 0f,
+    /** -1 (enemy left) .. 0 (center/unknown) .. +1 (enemy right) from red enemy HP bars. */
+    val enemyDirectionHint: Float = 0f,
+    val lootInteractPrompt: Boolean = false,
+    val activeHpRatio: Float = 1f,
+    /** Estimated HP ratio [0..1] for the 3 off-field party slots shown on the right HUD. */
+    val partySlotHpRatios: FloatArray = floatArrayOf(1f, 1f, 1f),
+    val partyAliveCount: Int = 4,
+    val skillEReady: Boolean = false,
+    val burstQReady: Boolean = false,
+    val minimapPresent: Boolean = false,
+    val detail: String = "",
+    val classifyMs: Long = 0L
+) {
+    val isPlayable: Boolean get() = state.isOpenWorldPlayable
+    val isGamepadReady: Boolean get() = state == GenshinScreenState.OPEN_WORLD_GAMEPAD
+    val needsSwitchToGamepad: Boolean get() = state == GenshinScreenState.OPEN_WORLD_TOUCH
+}
+
+/**
+ * Pure-Kotlin real-time visual state & HUD monitor (`< 6ms` per frame).
+ *
+ * Calibrated directly on live Lenovo Y700 (`2560×1600`, 16:10) and standard 16:9 Genshin Impact
+ * frames, distinguishing:
+ * - Open World Xbox Controller HUD (`RB`/`RT` pills + `Y`/`B`/`A` diamond + D-pad party icons)
+ *   vs Touch Screen HUD (no Xbox button badges)
+ * - Blocking entry/interrupt screens: Reconnecting server modal, Welkin Moon daily reward,
+ *   Loading/Title screens, Death Revive, Paimon Menu, Settings, World Map, Adventurer Handbook,
+ *   NPC Dialogue, and Reward Popups
+ * - Live in-world tactical triggers: Enemy Combat engagement + enemy bearing, `[X]` Loot/Interact
+ *   prompts, active & teammate HP bars, and E/Q skill readiness.
+ */
+class GenshinScreenStateClassifier {
+
+    private var prevActiveHp: Float = -1f
+
+    fun reset() {
+        prevActiveHp = -1f
+    }
+
+    fun classify(
+        bitmap: Bitmap,
+        isGenshinForeground: Boolean = true
+    ): ScreenStateSnapshot {
+        val t0 = System.currentTimeMillis()
+        if (!isGenshinForeground) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.NOT_IN_GENSHIN,
+                confidence = 1f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "原神未处于前台",
+                classifyMs = System.currentTimeMillis() - t0
+            )
+        }
+
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        return classifyPixels(pixels, w, h, t0)
+    }
+
+    /**
+     * Pure pixel-array entry point (also directly unit-testable on JVM without Android Bitmap!).
+     */
+    fun classifyPixels(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        startMs: Long = System.currentTimeMillis()
+    ): ScreenStateSnapshot {
+        // 1. Global luminance & uniformity (Loading / White / Black screen check)
+        var sumLum = 0L
+        var brightWhite = 0
+        var nearBlack = 0
+        var globalCnt = 0
+        val stepG = (w / 40).coerceAtLeast(4)
+        var gy = (h * 0.08f).toInt()
+        while (gy < (h * 0.92f).toInt()) {
+            val row = gy * w
+            var gx = (w * 0.08f).toInt()
+            while (gx < (w * 0.92f).toInt()) {
+                val c = pixels[row + gx]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                val lum = (299 * r + 587 * g + 114 * b) / 1000
+                sumLum += lum
+                if (r > 235 && g > 235 && b > 235) brightWhite++
+                if (lum < 18) nearBlack++
+                globalCnt++
+                gx += stepG
+            }
+            gy += stepG
+        }
+        val meanLum = if (globalCnt > 0) sumLum.toFloat() / globalCnt else 128f
+        val whiteFrac = if (globalCnt > 0) brightWhite.toFloat() / globalCnt else 0f
+        val blackFrac = if (globalCnt > 0) nearBlack.toFloat() / globalCnt else 0f
+
+        if (whiteFrac > 0.78f || blackFrac > 0.85f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.LOADING_SCREEN,
+                confidence = 0.96f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = if (whiteFrac > 0.78f) "白屏加载中" else "黑屏过场加载中",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 2. Minimap cyan player arrow & circular HUD check (Open World primary anchor)
+        val cyanArrowCount = countPixels(pixels, w, h, 0.092f, 0.125f, 0.105f, 0.155f, 2) { r, g, b ->
+            b > 190 && g > 175 && r < 120 && (b - r) > 85
+        }
+        // Top-left Paimon white portrait badge presence
+        val paimonBright = fracPixels(pixels, w, h, 0.015f, 0.062f, 0.015f, 0.095f, 3) { r, g, b ->
+            r > 200 && g > 195 && b > 190
+        }
+        val minimapPresent = cyanArrowCount >= 8 && paimonBright > 0.14f
+
+        // 3. Reconnecting Server modal ("重新连接服务器": dark slate rounded box dead-center)
+        val centerBoxSlate = fracPixels(pixels, w, h, 0.32f, 0.68f, 0.45f, 0.55f, 4) { r, g, b ->
+            r in 32..68 && g in 40..78 && b in 54..96 && (b - r) in 8..34
+        }
+        val centerBoxWhiteText = fracPixels(pixels, w, h, 0.41f, 0.59f, 0.48f, 0.525f, 2) { r, g, b ->
+            r > 205 && g > 205 && b > 205
+        }
+        val outerDark = fracPixels(pixels, w, h, 0.05f, 0.25f, 0.30f, 0.75f, 6) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 58
+        }
+        if (!minimapPresent && centerBoxSlate > 0.52f && centerBoxWhiteText > 0.025f && outerDark > 0.70f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.RECONNECTING_SERVER,
+                confidence = 0.94f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到「重新连接服务器」弹窗，等待重连",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 4. Welkin Moon daily reward screen ("领取今日空月祝福奖励": dark backdrop + centered blue/violet moon + bottom gold text + confirm button)
+        val welkinMoonBlue = fracPixels(pixels, w, h, 0.36f, 0.64f, 0.18f, 0.68f, 5) { r, g, b ->
+            b > 135 && b > r + 20 && g > 85
+        }
+        val welkinBottomGold = fracPixels(pixels, w, h, 0.43f, 0.57f, 0.81f, 0.87f, 2) { r, g, b ->
+            r > 180 && g > 145 && b < 135 && (r - b) > 55
+        }
+        val welkinTopRightDark = fracPixels(pixels, w, h, 0.78f, 0.96f, 0.15f, 0.45f, 6) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 55
+        }
+        if (!minimapPresent && outerDark > 0.62f && welkinTopRightDark > 0.65f &&
+            welkinMoonBlue > 0.12f && welkinBottomGold > 0.015f
+        ) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.WELKIN_MOON,
+                confidence = 0.93f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到「空月祝福」每日领取界面",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 5. Open World check -> Distinguish Xbox Gamepad Mode vs Touch Screen Mode!
+        if (minimapPresent) {
+            val xboxScore = computeXboxHudScore(pixels, w, h)
+            val isXbox = xboxScore >= 0.42f
+            val controlMode = if (isXbox) GenshinControlMode.XBOX_GAMEPAD else GenshinControlMode.TOUCH_SCREEN
+
+            val activeHp = extractActiveHpRatio(pixels, w, h)
+            val partyHps = extractPartySlotHpRatios(pixels, w, h)
+            val aliveOffField = partyHps.count { it > 0.04f }
+            val partyAliveCount = (if (activeHp > 0.02f) 1 else 0) + aliveOffField
+
+            val (combatEngaged, combatScore, enemyDir) = detectCombatSignals(pixels, w, h, activeHp)
+            val lootPrompt = detectLootInteractPrompt(pixels, w, h, isXbox)
+            val skillEReady = detectSkillEReady(pixels, w, h)
+            val burstQReady = detectBurstQReady(pixels, w, h)
+
+            prevActiveHp = activeHp
+
+            val state = if (isXbox) GenshinScreenState.OPEN_WORLD_GAMEPAD else GenshinScreenState.OPEN_WORLD_TOUCH
+            val detail = buildString {
+                append(state.labelZh)
+                append(" | HP=").append((activeHp * 100).toInt()).append('%')
+                if (combatEngaged) append(" | 遇怪战斗(").append(String.format(java.util.Locale.US, "%.2f", combatScore)).append(')')
+                if (lootPrompt) append(" | 可拾取/交互[X]")
+                if (burstQReady) append(" | Q就绪")
+            }
+            return ScreenStateSnapshot(
+                state = state,
+                confidence = if (isXbox) (0.72f + 0.25f * xboxScore).coerceAtMost(0.99f) else 0.86f,
+                controlMode = controlMode,
+                combatEngaged = combatEngaged,
+                combatScore = combatScore,
+                enemyDirectionHint = enemyDir,
+                lootInteractPrompt = lootPrompt,
+                activeHpRatio = activeHp,
+                partySlotHpRatios = partyHps,
+                partyAliveCount = partyAliveCount.coerceIn(0, 4),
+                skillEReady = skillEReady,
+                burstQReady = burstQReady,
+                minimapPresent = true,
+                detail = detail,
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6. Non-Open-World UI Screens (no minimap)
+        // 6a. Paimon Menu: left vertical dark-slate panel [0..0.24w] + cream/white buttons + avatar header
+        val leftSidebarDark = fracPixels(pixels, w, h, 0.02f, 0.22f, 0.18f, 0.88f, 5) { r, g, b ->
+            r in 36..82 && g in 40..88 && b in 50..104 && abs(b - r) < 35
+        }
+        val leftSidebarIcons = fracPixels(pixels, w, h, 0.02f, 0.22f, 0.35f, 0.85f, 4) { r, g, b ->
+            r > 195 && g > 185 && b > 165
+        }
+        if (leftSidebarDark > 0.50f && leftSidebarIcons in 0.04f..0.32f) {
+            // Distinguish Settings screen (right side has uniform dark-cream/slate list panel) vs Paimon menu
+            val rightSettingsPanel = fracPixels(pixels, w, h, 0.28f, 0.94f, 0.14f, 0.88f, 6) { r, g, b ->
+                r in 215..250 && g in 205..242 && b in 182..225
+            }
+            val rightSettingsDark = fracPixels(pixels, w, h, 0.28f, 0.94f, 0.14f, 0.88f, 6) { r, g, b ->
+                r in 45..95 && g in 50..102 && b in 62..118
+            }
+            if (rightSettingsPanel > 0.45f || rightSettingsDark > 0.55f) {
+                return ScreenStateSnapshot(
+                    state = GenshinScreenState.SETTINGS_SCREEN,
+                    confidence = 0.86f,
+                    controlMode = GenshinControlMode.UNKNOWN,
+                    detail = "检测到系统「设置」界面",
+                    classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                )
+            }
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.PAIMON_MENU,
+                confidence = 0.85f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到「派蒙菜单」",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6b. Adventurer Handbook (beige parchment book covering center)
+        val parchmentCenter = fracPixels(pixels, w, h, 0.16f, 0.84f, 0.16f, 0.84f, 6) { r, g, b ->
+            r in 215..252 && g in 200..240 && b in 168..215 && r >= g && g >= b
+        }
+        if (parchmentCenter > 0.48f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.ADVENTURER_HANDBOOK,
+                confidence = 0.84f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到「冒险之证/手册」界面",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6c. World Map (strong map terrain greens/tans/blues + bottom-right map info bar, no dark edges)
+        val mapPalette = fracPixels(pixels, w, h, 0.10f, 0.90f, 0.10f, 0.90f, 6) { r, g, b ->
+            (g > r + 8 && g > b + 15 && g in 90..195) || // map grass
+                (b > r + 25 && g > r + 10 && b in 115..215) || // map water
+                (r in 165..225 && g in 148..208 && b in 105..165) // map road/sand
+        }
+        val topRightResinBar = fracPixels(pixels, w, h, 0.72f, 0.96f, 0.02f, 0.08f, 3) { r, g, b ->
+            r in 20..65 && g in 25..75 && b in 35..90
+        }
+        if (mapPalette > 0.56f && topRightResinBar > 0.25f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.WORLD_MAP,
+                confidence = 0.84f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到「提瓦特大地图」界面",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6d. Death Revive screen (very desaturated dark center + white/red revive banner)
+        val lowSatDark = fracPixels(pixels, w, h, 0.15f, 0.85f, 0.15f, 0.85f, 6) { r, g, b ->
+            val maxC = maxOf(r, maxOf(g, b))
+            val minC = minOf(r, minOf(g, b))
+            (maxC - minC) < 22 && maxC < 95
+        }
+        val reviveButtonBright = fracPixels(pixels, w, h, 0.35f, 0.65f, 0.68f, 0.86f, 3) { r, g, b ->
+            r > 205 && g > 195 && b > 180
+        }
+        if (lowSatDark > 0.62f && reviveButtonBright > 0.02f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.DEATH_REVIVE,
+                confidence = 0.86f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到队伍全灭「复苏」提示",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6e. NPC Dialog (bottom dark subtitle bar + crisp white dialogue text)
+        val dialogDarkBar = fracPixels(pixels, w, h, 0.18f, 0.82f, 0.78f, 0.94f, 4) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 62
+        }
+        val dialogWhiteText = fracPixels(pixels, w, h, 0.22f, 0.78f, 0.80f, 0.92f, 3) { r, g, b ->
+            r > 215 && g > 215 && b > 215
+        }
+        if (dialogDarkBar > 0.45f && dialogWhiteText > 0.015f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.DIALOG_NPC,
+                confidence = 0.85f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到剧情 / NPC 对话框",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6f. Reward / Notice popup (dark outer backdrop + golden-bordered center banner)
+        val rewardGoldBorder = fracPixels(pixels, w, h, 0.25f, 0.75f, 0.25f, 0.75f, 4) { r, g, b ->
+            r > 195 && g > 160 && b < 120 && (r - b) > 75
+        }
+        if (outerDark > 0.55f && rewardGoldBorder > 0.025f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.REWARD_POPUP,
+                confidence = 0.82f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到奖励/活动系统弹窗",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6g. Title / Login Door (very bright sky clouds + golden-white stone bridge)
+        if (meanLum > 185f && whiteFrac > 0.28f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.TITLE_OR_DOOR,
+                confidence = 0.78f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到启动登录/开门界面",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        return ScreenStateSnapshot(
+            state = GenshinScreenState.UNKNOWN,
+            confidence = 0.50f,
+            controlMode = GenshinControlMode.UNKNOWN,
+            detail = "过渡或未识别界面 (meanLum=${meanLum.toInt()})",
+            classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * Computes Xbox Controller HUD presence score [0..1] using exact live-calibrated `RB`/`RT`
+     * white-grey pills (`RGB ~175..245` depending on dark/bright scene tint), `LB` gadget pill,
+     * and colored `Y`/`B`/`A` diamond badges on 16:10 & 16:9 Genshin frames.
+     */
+    private fun computeXboxHudScore(pixels: IntArray, w: Int, h: Int): Float {
+        // RB badge pill: x=0.958..0.994, y=0.604..0.642 (neutral bright grey/white pill >= 165)
+        val rbWhite = fracPixels(pixels, w, h, 0.958f, 0.994f, 0.604f, 0.642f, 2) { r, g, b ->
+            r > 165 && g > 165 && b > 165 && abs(r - b) < 28
+        }
+        // RT badge pill: x=0.958..0.996, y=0.696..0.742 (neutral bright grey/white pill >= 165)
+        val rtWhite = fracPixels(pixels, w, h, 0.958f, 0.996f, 0.696f, 0.742f, 2) { r, g, b ->
+            r > 165 && g > 165 && b > 165 && abs(r - b) < 28
+        }
+        // Colored Y (yellow), B (red), A (green) letter circles in x=0.888..0.934, y=0.802..0.878
+        val diamondColored = fracPixels(pixels, w, h, 0.888f, 0.934f, 0.802f, 0.878f, 2) { r, g, b ->
+            (r > 120 && g > 105 && b < 72 && (r - b) > 50) || // yellow Y
+                (r > 125 && g < 80 && b < 80 && (r - g) > 45) || // red B
+                (g > 115 && r < 95 && b < 85 && (g - b) > 35) // green A
+        }
+        // LB pill at bottom-right gadget x=0.755..0.785, y=0.942..0.975 (ALWAYS visible in all postures; blue-white tinted!)
+        val lbWhite = fracPixels(pixels, w, h, 0.755f, 0.785f, 0.942f, 0.975f, 2) { r, g, b ->
+            (r + g + b) / 3 > 140
+        }
+        // Bottom-left Xbox [View/Select] icon (x=0.024..0.046, y=0.940..0.974; 0.38+ on 960x600 in all postures!)
+        val selectChatWhite = fracPixels(pixels, w, h, 0.024f, 0.046f, 0.940f, 0.974f, 2) { r, g, b ->
+            (r + g + b) / 3 > 150
+        }
+
+        var score = 0f
+        if (rbWhite > 0.10f) score += 0.35f
+        if (rtWhite > 0.12f) score += 0.35f
+        if (diamondColored > 0.010f) score += 0.25f
+        if (lbWhite > 0.12f) score += 0.30f
+        if (selectChatWhite > 0.14f) score += 0.25f
+        return score.coerceIn(0f, 1f)
+    }
+
+    private fun extractActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
+        val y = (h * 0.925f).toInt().coerceIn(0, h - 1)
+        val x0 = (w * 0.408f).toInt()
+        val x1 = (w * 0.592f).toInt()
+        var filled = 0
+        var total = 0
+        val row = y * w
+        var x = x0
+        while (x < x1) {
+            val c = pixels[row + x]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            total++
+            val isGreenHp = g > 155 && r in 75..215 && b < 130 && (g - b) > 55
+            val isRedHp = r > 175 && g < 110 && b < 110 && (r - b) > 75
+            if (isGreenHp || isRedHp) filled++
+            x += 2
+        }
+        return if (total > 0) (filled.toFloat() / total).coerceIn(0f, 1f) else 1f
+    }
+
+    /**
+     * Reads the 3 off-field party member HP strips on the right HUD (`x ≈ 0.875..0.925`,
+     * `y ≈ 0.278, 0.358, 0.438`).
+     */
+    private fun extractPartySlotHpRatios(pixels: IntArray, w: Int, h: Int): FloatArray {
+        val slotYs = floatArrayOf(0.285f, 0.365f, 0.445f)
+        val out = FloatArray(3)
+        val x0 = (w * 0.872f).toInt()
+        val x1 = (w * 0.930f).toInt()
+        for (s in 0 until 3) {
+            var bestFrac = 0f
+            for (dy in -4..4 step 2) {
+                val y = ((h * slotYs[s]).toInt() + dy).coerceIn(0, h - 1)
+                val row = y * w
+                var filled = 0
+                var tot = 0
+                var x = x0
+                while (x < x1) {
+                    val c = pixels[row + x]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    tot++
+                    if ((g > 145 && g - b > 45) || (r > 165 && r - g > 55 && r - b > 55)) filled++
+                    x += 2
+                }
+                val f = if (tot > 0) filled.toFloat() / tot else 0f
+                if (f > bestFrac) bestFrac = f
+            }
+            out[s] = bestFrac.coerceIn(0f, 1f)
+        }
+        return out
+    }
+
+    /**
+     * Detects live combat engagement via:
+     * 1) Minimap red aggro glow ring
+     * 2) Floating crimson enemy HP bars in upper-mid screen (also returns left/right direction!)
+     * 3) Sudden active player HP drop
+     */
+    private fun detectCombatSignals(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        activeHp: Float
+    ): Triple<Boolean, Float, Float> {
+        // 1. Minimap red aggro border (x=0.04..0.18, y=0.02..0.24)
+        val mmRed = fracPixels(pixels, w, h, 0.04f, 0.18f, 0.02f, 0.24f, 4) { r, g, b ->
+            r > 180 && g < 90 && b < 90 && (r - g) > 95
+        }
+        // 2. Floating crimson enemy HP bars in upper-middle viewport (x=0.18..0.82, y=0.10..0.55)
+        var redLeft = 0
+        var redRight = 0
+        var redTotal = 0
+        val y0 = (h * 0.10f).toInt()
+        val y1 = (h * 0.55f).toInt()
+        val x0 = (w * 0.18f).toInt()
+        val x1 = (w * 0.82f).toInt()
+        val midX = w / 2
+        var y = y0
+        while (y < y1) {
+            val row = y * w
+            var x = x0
+            while (x < x1) {
+                val c = pixels[row + x]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                if (r > 205 && g in 45..105 && b in 45..105 && (r - g) > 105) {
+                    redTotal++
+                    if (x < midX) redLeft++ else redRight++
+                }
+                x += 4
+            }
+            y += 4
+        }
+        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.45f else 0f
+        val mmScore = (mmRed / 0.045f).coerceIn(0f, 1f)
+        val barScore = (redTotal / 28f).coerceIn(0f, 1f)
+        val score = (0.55f * mmScore + 0.55f * barScore + hpDrop).coerceIn(0f, 1f)
+        val dirHint = if (redTotal >= 6) {
+            ((redRight - redLeft).toFloat() / redTotal).coerceIn(-1f, 1f)
+        } else {
+            0f
+        }
+        return Triple(score >= 0.42f, score, dirHint)
+    }
+
+    /**
+     * Detects the floating right-center `[X]` / pickup / talk interact prompt pill
+     * (`x ≈ 0.58..0.74`, `y ≈ 0.46..0.64`).
+     */
+    private fun detectLootInteractPrompt(pixels: IntArray, w: Int, h: Int, isXbox: Boolean): Boolean {
+        val pillDark = fracPixels(pixels, w, h, 0.58f, 0.72f, 0.48f, 0.62f, 3) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 in 18..68
+        }
+        val pillWhite = fracPixels(pixels, w, h, 0.58f, 0.72f, 0.48f, 0.62f, 3) { r, g, b ->
+            r > 225 && g > 225 && b > 225
+        }
+        val blueX = if (isXbox) {
+            fracPixels(pixels, w, h, 0.57f, 0.63f, 0.48f, 0.62f, 2) { r, g, b ->
+                b > 170 && g > 110 && r < 110
+            }
+        } else 0f
+        return (pillDark > 0.14f && pillWhite > 0.04f) || (blueX > 0.015f && pillWhite > 0.03f)
+    }
+
+    private fun detectSkillEReady(pixels: IntArray, w: Int, h: Int): Boolean {
+        // RT skill icon around x=0.92..0.96, y=0.69..0.76 (bright icon vs dim cooldown)
+        val bright = fracPixels(pixels, w, h, 0.922f, 0.962f, 0.690f, 0.758f, 2) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 > 155
+        }
+        return bright > 0.18f
+    }
+
+    private fun detectBurstQReady(pixels: IntArray, w: Int, h: Int): Boolean {
+        // Y burst icon around x=0.875..0.925, y=0.73..0.81 glows with bright saturated elemental color when 100% charged
+        val glow = fracPixels(pixels, w, h, 0.875f, 0.925f, 0.735f, 0.805f, 2) { r, g, b ->
+            val maxC = maxOf(r, maxOf(g, b))
+            val minC = minOf(r, minOf(g, b))
+            maxC > 195 && (maxC - minC) > 65
+        }
+        return glow > 0.22f
+    }
+
+    private inline fun fracPixels(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        fx0: Float,
+        fx1: Float,
+        fy0: Float,
+        fy1: Float,
+        step: Int,
+        predicate: (Int, Int, Int) -> Boolean
+    ): Float {
+        val x0 = (w * fx0).toInt().coerceIn(0, w - 1)
+        val x1 = (w * fx1).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * fy0).toInt().coerceIn(0, h - 1)
+        val y1 = (h * fy1).toInt().coerceIn(y0 + 1, h)
+        var hit = 0
+        var tot = 0
+        var y = y0
+        while (y < y1) {
+            val row = y * w
+            var x = x0
+            while (x < x1) {
+                val c = pixels[row + x]
+                if (predicate((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) hit++
+                tot++
+                x += step
+            }
+            y += step
+        }
+        return if (tot > 0) hit.toFloat() / tot else 0f
+    }
+
+    private inline fun countPixels(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        fx0: Float,
+        fx1: Float,
+        fy0: Float,
+        fy1: Float,
+        step: Int,
+        predicate: (Int, Int, Int) -> Boolean
+    ): Int {
+        val x0 = (w * fx0).toInt().coerceIn(0, w - 1)
+        val x1 = (w * fx1).toInt().coerceIn(x0 + 1, w)
+        val y0 = (h * fy0).toInt().coerceIn(0, h - 1)
+        val y1 = (h * fy1).toInt().coerceIn(y0 + 1, h)
+        var hit = 0
+        var y = y0
+        while (y < y1) {
+            val row = y * w
+            var x = x0
+            while (x < x1) {
+                val c = pixels[row + x]
+                if (predicate((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)) hit++
+                x += step
+            }
+            y += step
+        }
+        return hit
+    }
+}

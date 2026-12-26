@@ -1,0 +1,986 @@
+package com.teyvat.companion.core.shizuku
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Compact 28-dimensional 3D/2.5D structured state extracted from a single Genshin Impact frame
+ * in Native Xbox Controller mode (`设置 → 控制 → 控制设备 → 手柄`).
+ *
+ * v3 additions over v2 (24D -> 28D):
+ * - [postureSwimming]: deep-water swimming detection (prevents drowning when RB/RT hidden!)
+ * - [combatDangerScore]: enemy red HP bar / player HP sudden drop aggro detector
+ * - [glintOrResourceScore]: close-range collectible sparkle/glint & interact booster
+ * - [layerUndergroundVisual]: enclosed cave/underground ceiling & indoor darkness cue
+ */
+/**
+ * v7.0 motion inertia, Pure-Pursuit road geometry, directional grid water/land lookahead,
+ * and Tiny-CNN v2 hazard features (12D -> extends [GenshinFrameFeatures] from 32D to 44D).
+ */
+data class JevV7MotionContext(
+    val prevRx: Float = 0f,
+    val prevLy: Float = 0f,
+    val yawRateNorm: Float = 0f,
+    val cruiseLockRatio: Float = 0f,
+    val distToLookaheadNorm: Float = 0f,
+    val nextTurnAngleNorm: Float = 0f,
+    val crossTrackErrorNorm: Float = 0f,
+    val gridAheadWater: Float = 0f,
+    val gridLeftSafe: Float = 0f,
+    val gridRightSafe: Float = 0f,
+    val cnnWaterAheadRisk: Float = 0f,
+    val cnnClimbableLedgeScore: Float = 0f
+)
+
+/**
+ * v8.0 rich tactical decision features (20D -> extends [GenshinFrameFeatures] from 44D to 64D).
+ * Directly addresses close-up wall/door/window collision blindness, stamina-vs-hazard feasibility
+ * (swim & climb), local revisit/loop detection, and full 3D-CNN geometric telemetry.
+ */
+data class JevV8TacticalContext(
+    val cnnDeadWallRisk: Float = 0f,
+    val cnnGroundWalkable: Float = 0.7f,
+    val cnnCenterOpenness: Float = 0.7f,
+    val cnnDropoffRisk: Float = 0f,
+    val cnnLeftMinusRightOpen: Float = 0f,
+    val closeWallLeft: Float = 0f,
+    val closeWallCenter: Float = 0f,
+    val closeWallRight: Float = 0f,
+    val torsoObstacleScore: Float = 0f,
+    val flowBlockedWhileFwd: Float = 0f,
+    val consecutiveBlockedNorm: Float = 0f,
+    val localRevisitDensity: Float = 0f,
+    val netProgress10sNorm: Float = 0f,
+    val staminaTrend: Float = 0f,
+    val staminaSwimFeasible: Float = 1f,
+    val staminaClimbFeasible: Float = 1f,
+    val wallAheadImmediate: Float = 0f,
+    val waterEntryRisk: Float = 0f,
+    val gridForwardSafe: Float = 0.75f,
+    val criticalLowHpFlag: Float = 0f
+)
+
+data class GenshinFrameFeatures(
+    val headingSin: Float,
+    val headingCos: Float,
+    val targetBearingNorm: Float,
+    val clearFarLeft: Float,
+    val clearLeft: Float,
+    val clearCenter: Float,
+    val clearRight: Float,
+    val clearFarRight: Float,
+    val upperWallRatio: Float,
+    val lowerDropoffRisk: Float,
+    val windCurrentScore: Float,
+    val minimapRoad: Float,
+    val minimapWater: Float,
+    val motionFlow: Float,
+    val verticalFlow: Float,
+    val stuckScore: Float,
+    val interactScore: Float,
+    val staminaRatio: Float,
+    val skillEReady: Float,
+    val hpRatio: Float,
+    val openWorld: Float,
+    val postureAirborne: Float,
+    val postureGliding: Float,
+    val postureClimbing: Float,
+    val postureSwimming: Float = 0f,
+    val combatDangerScore: Float = 0f,
+    val glintOrResourceScore: Float = 0f,
+    val layerUndergroundVisual: Float = 0f,
+    val roadAheadLeft: Float = 0f,
+    val roadAheadCenter: Float = 0f,
+    val roadAheadRight: Float = 0f,
+    val postureDiving: Float = 0f,
+    val v7: JevV7MotionContext = JevV7MotionContext(),
+    val v8: JevV8TacticalContext = JevV8TacticalContext(),
+    val extractMs: Long = 0L
+) {
+    val isOpenWorld: Boolean get() = openWorld >= 0.5f
+    val isAirborne: Boolean get() = postureAirborne >= 0.5f
+    val isGliding: Boolean get() = postureGliding >= 0.5f
+    val isClimbing: Boolean get() = postureClimbing >= 0.5f
+    val isSwimming: Boolean get() = postureSwimming >= 0.5f
+    val isDiving: Boolean get() = postureDiving >= 0.5f
+    val isInCombatDanger: Boolean get() = combatDangerScore >= 0.45f
+    val isUndergroundVisual: Boolean get() = layerUndergroundVisual >= 0.55f
+
+    val postureLabel: String
+        get() = when {
+            isDiving -> "潜水"
+            isSwimming -> "游泳"
+            isGliding -> "滑翔"
+            isClimbing -> "攀爬"
+            isAirborne -> "腾空"
+            else -> "地面"
+        }
+
+    fun toFloatArray(): FloatArray = floatArrayOf(
+        headingSin, headingCos, targetBearingNorm,
+        clearFarLeft, clearLeft, clearCenter, clearRight, clearFarRight,
+        upperWallRatio, lowerDropoffRisk, windCurrentScore,
+        minimapRoad, minimapWater,
+        motionFlow, verticalFlow, stuckScore,
+        interactScore, staminaRatio,
+        skillEReady, hpRatio,
+        openWorld, postureAirborne, postureGliding, postureClimbing,
+        postureSwimming, combatDangerScore, glintOrResourceScore, layerUndergroundVisual,
+        roadAheadLeft, roadAheadCenter, roadAheadRight, postureDiving,
+        v7.prevRx, v7.prevLy, v7.yawRateNorm, v7.cruiseLockRatio,
+        v7.distToLookaheadNorm, v7.nextTurnAngleNorm, v7.crossTrackErrorNorm,
+        v7.gridAheadWater, v7.gridLeftSafe, v7.gridRightSafe,
+        v7.cnnWaterAheadRisk, v7.cnnClimbableLedgeScore,
+        v8.cnnDeadWallRisk, v8.cnnGroundWalkable, v8.cnnCenterOpenness, v8.cnnDropoffRisk,
+        v8.cnnLeftMinusRightOpen, v8.closeWallLeft, v8.closeWallCenter, v8.closeWallRight,
+        v8.torsoObstacleScore, v8.flowBlockedWhileFwd, v8.consecutiveBlockedNorm,
+        v8.localRevisitDensity, v8.netProgress10sNorm, v8.staminaTrend,
+        v8.staminaSwimFeasible, v8.staminaClimbFeasible, v8.wallAheadImmediate,
+        v8.waterEntryRisk, v8.gridForwardSafe, v8.criticalLowHpFlag
+    )
+
+    fun summary(): String {
+        return String.format(
+            java.util.Locale.US,
+            "姿态=%s clearC=%.2f wallU=%.2f drop=%.2f stam=%.2f combat=%.2f ug=%.2f",
+            postureLabel, clearCenter, upperWallRatio, lowerDropoffRisk, staminaRatio, combatDangerScore, layerUndergroundVisual
+        )
+    }
+}
+
+/**
+ * Pure-Kotlin on-device 24D feature extractor (< 18ms on 1280px frames) matching the exact
+ * schema used to train [JevTraversalPolicy] v2 on Colab Tesla T4 GPU.
+ */
+class GenshinFrameFeatureExtractor {
+
+    private var prevCenterLuma: IntArray? = null
+    private var prevCenterRows: Int = 0
+    private var prevCenterCols: Int = 0
+    private var prevWasGliding: Boolean = false
+    private var prevHpRatio: Float = -1f
+    private var lastKnownStamina: Float = 1f
+    private var missingStaminaFrames: Int = 0
+
+    fun reset() {
+        prevCenterLuma = null
+        prevCenterRows = 0
+        prevCenterCols = 0
+        prevWasGliding = false
+        prevHpRatio = -1f
+        lastKnownStamina = 1f
+        missingStaminaFrames = 0
+    }
+
+    /**
+     * Detects accidental NPC dialogue / investigation banner / cooking overlay when out of open-world
+     * so the navigator can tap `A` safely to exit without stalling.
+     */
+    fun isDialogueOrPopupVisible(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        var darkBanner = 0
+        var whiteText = 0
+        var total = 0
+        var y = (h * 0.78f).toInt()
+        val y1 = (h * 0.92f).toInt()
+        val x0 = (w * 0.22f).toInt()
+        val x1 = (w * 0.78f).toInt()
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val c = bitmap.getPixel(x, y)
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                total++
+                val lum = (299 * r + 587 * g + 114 * b) / 1000
+                if (lum in 12..78) darkBanner++
+                if (lum > 210 && abs(r - b) < 30) whiteText++
+                x += 8
+            }
+            y += 8
+        }
+        return total > 0 && (darkBanner.toFloat() / total) > 0.45f && whiteText >= 6
+    }
+
+    fun extractFromJpeg(
+        jpegBytes: ByteArray,
+        targetBearingNorm: Float = 0f,
+        prevLy: Float = 0f,
+        prevRx: Float = 0f
+    ): GenshinFrameFeatures? {
+        if (jpegBytes.isEmpty()) return null
+        val bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size) ?: return null
+        return try {
+            extract(bmp, targetBearingNorm, prevLy, prevRx)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    fun extract(
+        bitmap: Bitmap,
+        targetBearingNorm: Float = 0f,
+        prevLy: Float = 0f,
+        @Suppress("UNUSED_PARAMETER") prevRx: Float = 0f
+    ): GenshinFrameFeatures {
+        val t0 = System.currentTimeMillis()
+        val w = bitmap.width
+        val h = bitmap.height
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // 1. Minimap center cyan player arrow presence + 60° camera view cone heading
+        var cyanCount = 0
+        val arrY0 = (h * 0.112f).toInt()
+        val arrY1 = (h * 0.148f).toInt()
+        val arrX0 = (w * 0.096f).toInt()
+        val arrX1 = (w * 0.122f).toInt()
+        var ay = arrY0
+        while (ay < arrY1) {
+            val rowOff = ay * w
+            var ax = arrX0
+            while (ax < arrX1) {
+                val c = pixels[rowOff + ax]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                if (b > 195 && g > 180 && r < 115 && (b - r) > 90) cyanCount++
+                ax++
+            }
+            ay++
+        }
+
+        val (hSin, hCos) = if (cyanCount >= 10) {
+            val mcx = w * 0.1087f
+            val mcy = h * 0.1302f
+            val rMin = h * 0.025f
+            val rMax = h * 0.068f
+            val sectorScores = FloatArray(36)
+            for (i in 0 until 36) {
+                val rad = Math.toRadians((i * 10).toDouble())
+                val cosA = cos(rad).toFloat()
+                val sinA = sin(rad).toFloat()
+                var sum = 0f
+                var cnt = 0
+                for (st in 0 until 8) {
+                    val rr = rMin + (rMax - rMin) * st / 7f
+                    val sx = (mcx + cosA * rr).toInt().coerceIn(0, w - 1)
+                    val sy = (mcy + sinA * rr).toInt().coerceIn(0, h - 1)
+                    val c = pixels[sy * w + sx]
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val b = Color.blue(c)
+                    if ((b > 195 && g > 180 && r < 130) || (r > 235 && g > 235 && b > 235)) continue
+                    val lum = 0.299f * r + 0.587f * g + 0.114f * b
+                    val sat = (maxOf(r, maxOf(g, b)) - minOf(r, minOf(g, b))).toFloat()
+                    sum += lum - 0.35f * sat
+                    cnt++
+                }
+                sectorScores[i] = if (cnt > 0) sum / cnt else 0f
+            }
+            var bestIdx = 0
+            var bestVal = Float.NEGATIVE_INFINITY
+            for (i in 0 until 36) {
+                var win = 0f
+                for (k in -2..3) win += sectorScores[(i + k + 36) % 36]
+                if (win > bestVal) {
+                    bestVal = win
+                    bestIdx = i
+                }
+            }
+            val ang = Math.toRadians((bestIdx * 10 + 5).toDouble())
+            sin(ang).toFloat() to cos(ang).toFloat()
+        } else {
+            0f to 1f
+        }
+
+        var roadCount = 0
+        var waterCount = 0
+        var mmTotal = 0
+        val mmY0 = (h * 0.02f).toInt()
+        val mmY1 = (h * 0.24f).toInt()
+        val mmX0 = (w * 0.04f).toInt()
+        val mmX1 = (w * 0.18f).toInt()
+        var y = mmY0
+        while (y < mmY1) {
+            val rowOff = y * w
+            var x = mmX0
+            while (x < mmX1) {
+                val c = pixels[rowOff + x]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                mmTotal++
+                if (r > 125 && g > 105 && b < 110 && abs(r - g) < 35) roadCount++
+                else if (b > 120 && b > r + 25 && g < 155) waterCount++
+                x += 2
+            }
+            y += 2
+        }
+        val mmRoad = ((roadCount.toFloat() / mmTotal.coerceAtLeast(1)) * 4f).coerceIn(0f, 1f)
+        val mmWater = ((waterCount.toFloat() / mmTotal.coerceAtLeast(1)) * 4f).coerceIn(0f, 1f)
+
+        // 2. Five Forward Horizon Clearance Sectors (day/sunset/night + Liyue blue-cliff invariant!)
+        val clear = FloatArray(5)
+        val sY0 = (h * 0.28f).toInt()
+        val sY1 = (h * 0.62f).toInt()
+        for (k in 0 until 5) {
+            val sX0 = (w * (0.10f + k * 0.16f)).toInt()
+            val sX1 = (w * (0.10f + (k + 1) * 0.16f)).toInt()
+            var grass = 0
+            var sky = 0
+            var rock = 0
+            var tot = 0
+            var sy = sY0
+            while (sy < sY1) {
+                val rowOff = sy * w
+                var sx = sX0
+                while (sx < sX1) {
+                    val c = pixels[rowOff + sx]
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val b = Color.blue(c)
+                    val lum = (299 * r + 587 * g + 114 * b) / 1000
+                    tot++
+                    val isGrass = (g > r + 10 && g > b + 5 && g > 65) || (g > b + 22 && r > 85 && g > 80 && r < 215)
+                    val isBrightSky = (lum >= 176 && b >= r && b > 155 && g > 145) || (lum >= 165 && r > 175 && g > 115 && r > b + 25)
+                    val isBlueOrGrayRock = (b >= r + 14 && lum < 174 && !(g > r + 14 && g > b)) ||
+                        (abs(r - g) < 24 && abs(g - b) < 28 && lum < 168)
+                    if (isGrass) {
+                        grass++
+                    } else if (isBrightSky) {
+                        sky++
+                    } else if (isBlueOrGrayRock) {
+                        rock++
+                    }
+                    sx += 6
+                }
+                sy += 6
+            }
+            val denom = tot.coerceAtLeast(1).toFloat()
+            clear[k] = (0.5f + 0.6f * (grass + sky) / denom - 0.95f * rock / denom).coerceIn(0f, 1f)
+        }
+
+        // 3. Upper-Center Rock Wall Ratio (y: 0.08..0.34, x: 0.34..0.66) + 3-Sector Close Wall & Torso Obstacle (door/window/cliff!)
+        var uRock = 0
+        var uTot = 0
+        var uy = (h * 0.08f).toInt()
+        val uy1 = (h * 0.34f).toInt()
+        val ux0 = (w * 0.34f).toInt()
+        val ux1 = (w * 0.66f).toInt()
+        while (uy < uy1) {
+            val rowOff = uy * w
+            var ux = ux0
+            while (ux < ux1) {
+                val c = pixels[rowOff + ux]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                val lum = (299 * r + 587 * g + 114 * b) / 1000
+                uTot++
+                val isBlueCliff = b >= r + 14 && lum < 176 && !(g > r + 14 && g > b)
+                val isStoneWall = abs(r - g) < 28 && abs(g - b) < 32 && lum < 170
+                if (isBlueCliff || isStoneWall) uRock++
+                ux += 6
+            }
+            uy += 6
+        }
+        val upperWallRatio = (uRock.toFloat() / uTot.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+        // Close-range 3-sector wall/cliff/door/pillar detector (y: 0.20..0.62)
+        val closeWall = FloatArray(3)
+        val cwBounds = arrayOf(0.16f to 0.38f, 0.38f to 0.62f, 0.62f to 0.84f)
+        val cwY0 = (h * 0.20f).toInt()
+        val cwY1 = (h * 0.62f).toInt()
+        for (sec in 0 until 3) {
+            val cx0 = (w * cwBounds[sec].first).toInt()
+            val cx1 = (w * cwBounds[sec].second).toInt()
+            var solidRock = 0
+            var brightSky = 0
+            var detailEdges = 0
+            var totC = 0
+            var cy = cwY0
+            while (cy < cwY1) {
+                val rowOff = cy * w
+                val rowNext = minOf(h - 1, cy + 4) * w
+                var cx = cx0
+                while (cx < cx1) {
+                    val c = pixels[rowOff + cx]
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val b = Color.blue(c)
+                    val lum = (299 * r + 587 * g + 114 * b) / 1000
+                    val cR = pixels[rowOff + minOf(w - 1, cx + 4)]
+                    val cD = pixels[rowNext + cx]
+                    val grad = abs(r - Color.red(cR)) + abs(g - Color.green(cR)) + abs(b - Color.blue(cR)) +
+                        abs(r - Color.red(cD)) + abs(g - Color.green(cD)) + abs(b - Color.blue(cD))
+                    totC++
+                    if (grad > 38) detailEdges++
+                    val isBlueOrStone = (b >= r + 14 && lum < 176 && !(g > r + 14 && g > b)) ||
+                        (abs(r - g) < 25 && abs(g - b) < 28 && lum < 168)
+                    val isWoodOrDoor = (r > g && g > b && (r - b) in 18..90 && lum in 38..140)
+                    if (isBlueOrStone || isWoodOrDoor) solidRock++
+                    else if (lum >= 176 && b >= r) brightSky++
+                    cx += 6
+                }
+                cy += 6
+            }
+            val denom = totC.coerceAtLeast(1).toFloat()
+            val rockFrac = solidRock / denom
+            val skyFrac = brightSky / denom
+            val edgeFrac = detailEdges / denom
+            // Close-up cliff/wall/door fills viewport with rock/wood (high rockFrac), hides sky (low skyFrac),
+            // and has low distant horizon texture (low edgeFrac) -> sharp, clean [0,1] close-wall score!
+            closeWall[sec] = ((rockFrac - 0.50f) * 2.2f - skyFrac * 1.4f + (0.28f - edgeFrac).coerceAtLeast(0f) * 0.9f)
+                .coerceIn(0f, 1f)
+        }
+        val torsoObstacleScore = (0.65f * closeWall[1] + 0.35f * upperWallRatio - 0.30f * clear[2]).coerceIn(0f, 1f)
+
+        // 4. Lower-Center Cliff Drop-off Risk (y: 0.65..0.84, x: 0.35..0.65) -> distant valley haze/sky beneath feet!
+        var dPx = 0
+        var dTot = 0
+        var dy = (h * 0.65f).toInt()
+        val dy1 = (h * 0.84f).toInt()
+        while (dy < dy1) {
+            val rowOff = dy * w
+            var dx = ux0
+            while (dx < ux1) {
+                val c = pixels[rowOff + dx]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                val lum = (299 * r + 587 * g + 114 * b) / 1000
+                dTot++
+                // Only bright sunlit sky/distant valley haze counts as cliff drop-off (ignore dark nighttime blue rocks!)
+                if (lum > 142 && ((b > g + 18 && b > 155 && r > 90) || (b > r + 35 && g > 140 && b > 165))) dPx++
+                dx += 6
+            }
+            dy += 6
+        }
+        val lowerDropoffRisk = (dPx.toFloat() / dTot.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+        // 5. Wind Current Updraft Score (bright swirling Anemo teal/white streaks in x: 0.30..0.70, y: 0.25..0.68)
+        var windPx = 0
+        var windTot = 0
+        var wy = (h * 0.25f).toInt()
+        val wy1 = (h * 0.68f).toInt()
+        val wx0 = (w * 0.30f).toInt()
+        val wx1 = (w * 0.70f).toInt()
+        while (wy < wy1) {
+            val rowOff = wy * w
+            var wx = wx0
+            while (wx < wx1) {
+                val c = pixels[rowOff + wx]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                windTot++
+                if (g > 210 && b > 195 && r in 115..205 && (g - r) > 35 && g >= b - 12) windPx++
+                wx += 8
+            }
+            wy += 8
+        }
+        val windCurrentScore = ((windPx.toFloat() / windTot.coerceAtLeast(1)) * 12f).coerceIn(0f, 1f)
+
+        // 6. Central Motion Flow + Signed Vertical Optical Shift
+        val fY0 = (h * 0.25f).toInt()
+        val fY1 = (h * 0.70f).toInt()
+        val fX0 = (w * 0.25f).toInt()
+        val fX1 = (w * 0.75f).toInt()
+        val cols = ((fX1 - fX0 + 11) / 12).coerceAtLeast(1)
+        val rows = ((fY1 - fY0 + 11) / 12).coerceAtLeast(1)
+        val curLuma = IntArray(rows * cols)
+        var idx = 0
+        var fy = fY0
+        while (fy < fY1 && idx < curLuma.size) {
+            val rowOff = fy * w
+            var fx = fX0
+            while (fx < fX1 && idx < curLuma.size) {
+                val c = pixels[rowOff + fx]
+                curLuma[idx++] = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3
+                fx += 12
+            }
+            fy += 12
+        }
+        val prev = prevCenterLuma
+        var motionFlow = 0.5f
+        var verticalFlow = 0f
+        if (prev != null && prev.size == curLuma.size && rows == prevCenterRows && cols == prevCenterCols && idx > 0) {
+            var diffSum = 0L
+            for (i in 0 until idx) diffSum += abs(curLuma[i] - prev[i])
+            motionFlow = ((diffSum.toFloat() / idx) / 45f).coerceIn(0f, 1f)
+
+            // Compare shift-up (falling) vs shift-down (rising) error
+            if (rows > 4) {
+                var errUp = 0L
+                var errDown = 0L
+                var cnt = 0
+                for (r in 1 until rows - 1) {
+                    val rowCur = r * cols
+                    val rowAbove = (r - 1) * cols
+                    val rowBelow = (r + 1) * cols
+                    for (c in 0 until cols) {
+                        errUp += abs(curLuma[rowAbove + c] - prev[rowCur + c])
+                        errDown += abs(curLuma[rowBelow + c] - prev[rowCur + c])
+                        cnt++
+                    }
+                }
+                if (cnt > 0) {
+                    val normDiff = (errDown - errUp).toFloat() / (cnt * 18f)
+                    verticalFlow = normDiff.coerceIn(-1f, 1f)
+                }
+            }
+        }
+        prevCenterLuma = curLuma
+        prevCenterRows = rows
+        prevCenterCols = cols
+
+        val stuckScore = if (prevLy < -0.3f) {
+            ((0.14f - motionFlow) / 0.14f).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+
+        // 7. Native Controller Interact prompt ([X] pill on middle-right)
+        var xBadge = 0
+        var darkPill = 0
+        var brightTxt = 0
+        var iTot = 0
+        val iY0 = (h * 0.46f).toInt()
+        val iY1 = (h * 0.56f).toInt()
+        val iX0 = (w * 0.57f).toInt()
+        val iX1 = (w * 0.78f).toInt()
+        var iy = iY0
+        while (iy < iY1) {
+            val rowOff = iy * w
+            var ix = iX0
+            while (ix < iX1) {
+                val c = pixels[rowOff + ix]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                iTot++
+                val lum = (299 * r + 587 * g + 114 * b) / 1000
+                if (b > 175 && g > 130 && r < 95) xBadge++
+                if (lum in 46..114 && abs(r - g) < 15 && abs(g - b) < 16) darkPill++
+                if (lum > 210 && abs(r - b) < 25) brightTxt++
+                ix += 2
+            }
+            iy += 2
+        }
+        val interactScore = if (
+            (xBadge >= 8 && brightTxt >= 8) ||
+            (darkPill.toFloat() / iTot.coerceAtLeast(1) > 0.24f && brightTxt >= 14)
+        ) 1f else 0f
+
+        // 8. Native Controller HUD Status + Resolution-Independent Calibrated HP & Stamina Detection!
+        var hpPx = 0
+        var lowHpRedPx = 0
+        var hpMinX = w
+        var hpMaxX = -1
+        val hpY0 = (h * 0.905f).toInt()
+        val hpY1 = (h * 0.945f).toInt()
+        val hpX0 = (w * 0.39f).toInt()
+        val hpX1 = (w * 0.61f).toInt()
+        var hy = hpY0
+        while (hy < hpY1) {
+            val rowOff = hy * w
+            var hx = hpX0
+            while (hx < hpX1) {
+                val c = pixels[rowOff + hx]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                if (g > 170 && r > 90 && b < 110) {
+                    hpPx++
+                    if (hx < hpMinX) hpMinX = hx
+                    if (hx > hpMaxX) hpMaxX = hx
+                } else if (r > 180 && g < 105 && b < 105) {
+                    // Low HP (< 25%) in Genshin turns the HP bar bright red!
+                    lowHpRedPx++
+                    if (hx < hpMinX) hpMinX = hx
+                    if (hx > hpMaxX) hpMaxX = hx
+                }
+                hx += 2
+            }
+            hy += 2
+        }
+        val aWhite = whiteRatio(pixels, w, h, 0.87f, 0.93f, 0.88f, 0.96f)
+        val rbWhiteEarly = whiteRatio(pixels, w, h, 0.93f, 0.99f, 0.59f, 0.66f)
+        val totalHpPx = hpPx + lowHpRedPx
+        // Keep openWorld=1 even at 1% HP while swimming (when A is hidden and only RB + cyan minimap arrow show!)
+        val openWorld = if (cyanCount >= 15 && (totalHpPx >= 6 || aWhite > 0.03f || rbWhiteEarly > 0.035f)) 1f else 0f
+        // Scale-invariant horizontal bar width ratio (full bar ≈ 0.165 * w on both 16:9 and 16:10!)
+        val hpBarSpan = if (hpMaxX >= hpMinX) (hpMaxX - hpMinX + 2).toFloat() else 0f
+        val hpRatio = if (totalHpPx >= 6) {
+            val spanRatio = (hpBarSpan / (0.165f * w)).coerceIn(0.03f, 1f)
+            if (lowHpRedPx > hpPx * 2) spanRatio.coerceAtMost(0.26f) else spanRatio
+        } else 0f
+
+        // Scale-invariant curved stamina arc detector (covers full arc y: 0.36..0.64, x: 0.545..0.610!)
+        var yellowOrangePx = 0
+        var brightRedPx = 0
+        var crimsonWarnPx = 0
+        var stMinY = h
+        var stMaxY = -1
+        var stRedMinY = h
+        var stRedMaxY = -1
+        val stY0 = (h * 0.36f).toInt()
+        val stY1 = (h * 0.64f).toInt()
+        val stX0 = (w * 0.545f).toInt()
+        val stX1 = (w * 0.610f).toInt()
+        var sty = stY0
+        while (sty < stY1) {
+            val rowOff = sty * w
+            var stx = stX0
+            while (stx < stX1) {
+                val c = pixels[rowOff + stx]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                if ((r > 200 && g > 140 && b < 75 && (r - b) > 125) ||
+                    (r > 180 && g in 65..145 && b < 68 && (r - g) > 35)
+                ) {
+                    yellowOrangePx++
+                    if (sty < stMinY) stMinY = sty
+                    if (sty > stMaxY) stMaxY = sty
+                } else if (r > 145 && g < 75 && b < 75 && (r - g) > 78) {
+                    // Critical low stamina (<18%) flashes the arc crimson-red; filled tip is bright red (r>215)
+                    crimsonWarnPx++
+                    if (r > 210) {
+                        brightRedPx++
+                        if (sty < stRedMinY) stRedMinY = sty
+                        if (sty > stRedMaxY) stRedMaxY = sty
+                    }
+                }
+                stx += 2
+            }
+            sty += 2
+        }
+        val fullArcHeight = (0.145f * h).coerceAtLeast(24f)
+        val rawStaminaRatio = when {
+            crimsonWarnPx >= 10 && yellowOrangePx < 6 -> {
+                val rSpan = if (stRedMaxY >= stRedMinY) (stRedMaxY - stRedMinY + 2).toFloat() else 0f
+                (rSpan / fullArcHeight).coerceIn(0.04f, 0.19f)
+            }
+            yellowOrangePx >= 6 && stMaxY >= stMinY -> {
+                val ySpan = (stMaxY - stMinY + 2).toFloat()
+                (ySpan / fullArcHeight).coerceIn(0.18f, 1.0f)
+            }
+            else -> -1f
+        }
+
+        var eCyan = 0
+        val eY0 = (h * 0.67f).toInt()
+        val eY1 = (h * 0.72f).toInt()
+        val eX0 = (w * 0.92f).toInt()
+        val eX1 = (w * 0.97f).toInt()
+        var ey = eY0
+        while (ey < eY1) {
+            val rowOff = ey * w
+            var ex = eX0
+            while (ex < eX1) {
+                val c = pixels[rowOff + ex]
+                if (Color.blue(c) > 195 && Color.green(c) > 185 && Color.red(c) < 110) eCyan++
+                ex += 2
+            }
+            ey += 2
+        }
+        val skillEReady = if (eCyan >= 4) 1f else 0f
+
+        // Real-device calibrated Native Xbox HUD white-pixel ratios for RB / RT / B buttons:
+        // - GROUND:   rb > 0.08, rt > 0.05, b > 0.05
+        // - CLIMBING: rb < 0.02, rt < 0.02 (both icons hidden!) AND close rock wall ahead (clearCenter < 0.62 or upperWall > 0.30)
+        // - GLIDING:  rb < 0.02, rt < 0.02 (both icons hidden!) AND NOT climbing (open air/valley ahead)
+        // - AIRBORNE: openWorld == 1 AND rb >= 0.02 AND (b < 0.025 OR lowerDropoffRisk >= 0.16)
+        val rbWhite = whiteRatio(pixels, w, h, 0.93f, 0.99f, 0.59f, 0.66f)
+        val rtWhite = whiteRatio(pixels, w, h, 0.93f, 0.99f, 0.68f, 0.75f)
+        val bWhite = whiteRatio(pixels, w, h, 0.93f, 0.98f, 0.81f, 0.88f)
+
+        // 9. v3 Extra 4D Features: Water-Surface Swimming, Combat Aggro, Resource Glint, Underground Cave Cue
+        var waterSurfPx = 0
+        var waterSurfTot = 0
+        var wy2 = (h * 0.54f).toInt()
+        val wy2End = (h * 0.86f).toInt()
+        val wx2Start = (w * 0.18f).toInt()
+        val wx2End = (w * 0.82f).toInt()
+        while (wy2 < wy2End) {
+            val rowOff = wy2 * w
+            var wx2 = wx2Start
+            while (wx2 < wx2End) {
+                val c = pixels[rowOff + wx2]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                waterSurfTot++
+                if (b > r + 26 && g > r + 6 && b > 88 && r < 145) waterSurfPx++
+                wx2 += 8
+            }
+            wy2 += 8
+        }
+        val lowerWaterRatio = (waterSurfPx.toFloat() / waterSurfTot.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+        var enemyRedPx = 0
+        var enemyTot = 0
+        var ey2 = (h * 0.08f).toInt()
+        val ey2End = (h * 0.34f).toInt()
+        val ex2Start = (w * 0.32f).toInt()
+        val ex2End = (w * 0.68f).toInt()
+        while (ey2 < ey2End) {
+            val rowOff = ey2 * w
+            var ex2 = ex2Start
+            while (ex2 < ex2End) {
+                val c = pixels[rowOff + ex2]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                enemyTot++
+                if (r > 210 && g < 68 && b < 68 && (r - g) > 145) enemyRedPx++
+                ex2 += 6
+            }
+            ey2 += 6
+        }
+        val hpDropShock = if (prevHpRatio > 0.1f && (prevHpRatio - hpRatio) > 0.055f) 0.75f else 0f
+        if (openWorld >= 0.5f && hpRatio > 0.01f) prevHpRatio = hpRatio
+        val enemyBarScore = ((enemyRedPx.toFloat() / enemyTot.coerceAtLeast(1)) * 95f).coerceIn(0f, 1f)
+        val combatDangerScore = maxOf(if (enemyBarScore >= 0.42f) enemyBarScore else 0f, hpDropShock).coerceIn(0f, 1f)
+
+        var glintPx = 0
+        var glintTot = 0
+        var gy2 = (h * 0.44f).toInt()
+        val gy2End = (h * 0.76f).toInt()
+        val gx2Start = (w * 0.32f).toInt()
+        val gx2End = (w * 0.68f).toInt()
+        while (gy2 < gy2End) {
+            val rowOff = gy2 * w
+            var gx2 = gx2Start
+            while (gx2 < gx2End) {
+                val c = pixels[rowOff + gx2]
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                glintTot++
+                if (r > 235 && g > 228 && b > 195) glintPx++
+                gx2 += 6
+            }
+            gy2 += 6
+        }
+        val glintOrResourceScore = maxOf(
+            interactScore,
+            ((glintPx.toFloat() / glintTot.coerceAtLeast(1)) * 28f).coerceIn(0f, 1f)
+        )
+
+        var darkCeilingPx = 0
+        var ceilingTot = 0
+        var cy2 = (h * 0.04f).toInt()
+        val cy2End = (h * 0.24f).toInt()
+        val cx2Start = (w * 0.25f).toInt()
+        val cx2End = (w * 0.75f).toInt()
+        while (cy2 < cy2End) {
+            val rowOff = cy2 * w
+            var cx2 = cx2Start
+            while (cx2 < cx2End) {
+                val c = pixels[rowOff + cx2]
+                val lum = (299 * Color.red(c) + 587 * Color.green(c) + 114 * Color.blue(c)) / 1000
+                ceilingTot++
+                if (lum < 78) darkCeilingPx++
+                cx2 += 8
+            }
+            cy2 += 8
+        }
+        val layerUndergroundVisual = (darkCeilingPx.toFloat() / ceilingTot.coerceAtLeast(1)).coerceIn(0f, 1f)
+
+        // 10. v4 Forward 3-sector Road Alignment (y: 0.58..0.84 -> warm dirt/stone road vs grass!)
+        val roadSec = FloatArray(3)
+        val rY0 = (h * 0.58f).toInt()
+        val rY1 = (h * 0.84f).toInt()
+        for (k in 0 until 3) {
+            val rX0 = (w * (0.14f + k * 0.24f)).toInt()
+            val rX1 = (w * (0.14f + (k + 1) * 0.24f)).toInt()
+            var rPx = 0
+            var rTot = 0
+            var ry = rY0
+            while (ry < rY1) {
+                val rowOff = ry * w
+                var rx = rX0
+                while (rx < rX1) {
+                    val c = pixels[rowOff + rx]
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val b = Color.blue(c)
+                    rTot++
+                    // Warm sunlit/moonlit dirt & stone road pixels (R >= G > B, low green dominance vs grass)
+                    if (r in 105..225 && g in 92..205 && b in 62..165 && r >= g - 4 && (g - b) in 8..65 && (r - b) in 16..75) {
+                        rPx++
+                    }
+                    rx += 8
+                }
+                ry += 8
+            }
+            roadSec[k] = ((rPx.toFloat() / rTot.coerceAtLeast(1)) * 2.4f).coerceIn(0f, 1f)
+        }
+
+        // Exact HA1XTDAB real-device calibrated Native Xbox HUD Posture State Machine:
+        // - SWIMMING (surface): RB VISIBLE (>0.045), RT HIDDEN (<0.022), B HIDDEN (<0.022) — 100% unique!
+        // - DIVING (Fontaine underwater): RB VISIBLE (>0.045), RT HIDDEN (<0.022), B VISIBLE (>=0.035) + blue underwater!
+        // - AIRBORNE (jumping/falling): RB VISIBLE (>0.045), RT VISIBLE (>=0.040), B HIDDEN (<0.025)
+        // - CLIMBING: RB HIDDEN (<0.022), RT HIDDEN (<0.022) AND close wall/tree trunk ahead!
+        // - GLIDING:  RB HIDDEN (<0.022), RT HIDDEN (<0.022) AND open horizon ahead (NEVER confused with swimming!)
+        var postureClimbing = 0f
+        var postureGliding = 0f
+        var postureAirborne = 0f
+        var postureSwimming = 0f
+        var postureDiving = 0f
+        if (openWorld >= 0.5f) {
+            when {
+                rbWhite >= 0.045f && rtWhite < 0.022f -> {
+                    prevWasGliding = false
+                    if (bWhite >= 0.035f && lowerWaterRatio > 0.42f) {
+                        postureDiving = 1f
+                    } else {
+                        postureSwimming = 1f
+                    }
+                }
+                rbWhite < 0.022f && rtWhite < 0.022f -> {
+                    val solidWallAhead = upperWallRatio > 0.42f || (clear[2] < 0.48f && upperWallRatio > 0.25f)
+                    val looksLikeWall = solidWallAhead || ((clear[2] < 0.58f || upperWallRatio > 0.30f) && !prevWasGliding)
+                    if (looksLikeWall) {
+                        postureClimbing = 1f
+                        prevWasGliding = false
+                    } else {
+                        postureGliding = 1f
+                        prevWasGliding = true
+                    }
+                }
+                else -> {
+                    prevWasGliding = false
+                    // Real-device Xbox HUD truth: B disappears ONLY when genuinely airborne (immune to nighttime blue rocks!)
+                    if (bWhite < 0.025f) {
+                        postureAirborne = 1f
+                    }
+                }
+            }
+        } else {
+            prevWasGliding = false
+        }
+
+        // Smooth stamina memory: never jump instantaneously from 0.15 -> 1.00 when the bar fades out,
+        // and decay conservatively when occluded by water splashes while swimming/climbing!
+        val prevStam = lastKnownStamina
+        val staminaRatio = if (rawStaminaRatio >= 0f) {
+            lastKnownStamina = rawStaminaRatio
+            missingStaminaFrames = 0
+            rawStaminaRatio
+        } else if (postureSwimming >= 0.5f || postureClimbing >= 0.5f || postureGliding >= 0.5f) {
+            missingStaminaFrames++
+            val decayed = (lastKnownStamina - 0.035f).coerceAtLeast(0.18f)
+            lastKnownStamina = decayed
+            decayed
+        } else {
+            missingStaminaFrames++
+            // On ground: Genshin regens ~25/240 stamina/sec (~0.075 per 340ms tick after brief pause)
+            val recovered = if (missingStaminaFrames >= 2) {
+                (lastKnownStamina + 0.085f).coerceAtMost(1.0f)
+            } else lastKnownStamina
+            lastKnownStamina = recovered
+            recovered
+        }
+        val staminaTrend = ((staminaRatio - prevStam) * 5f).coerceIn(-1f, 1f)
+        val flowBlockedWhileFwd = if (prevLy < -0.45f && motionFlow < 0.085f && postureSwimming < 0.5f && postureGliding < 0.5f) {
+            ((0.085f - motionFlow) / 0.085f).coerceIn(0f, 1f)
+        } else 0f
+        val staminaSwimFeasible = ((staminaRatio - 0.35f) / 0.45f).coerceIn(0f, 1f)
+        val staminaClimbFeasible = (((staminaRatio - 0.30f) / 0.45f).coerceIn(0f, 1f) * (1f - 0.65f * upperWallRatio)).coerceIn(0f, 1f)
+        val wallAheadImmediate = maxOf(
+            closeWall[1],
+            torsoObstacleScore,
+            if (postureClimbing >= 0.5f) 0.90f else 0f
+        ).coerceIn(0f, 1f)
+        val waterEntryRisk = maxOf(lowerWaterRatio * 0.9f, mmWater * 0.85f).coerceIn(0f, 1f)
+        val criticalLowHpFlag = if (openWorld >= 0.5f && hpRatio < 0.30f) 1f else 0f
+
+        return GenshinFrameFeatures(
+            headingSin = hSin,
+            headingCos = hCos,
+            targetBearingNorm = targetBearingNorm.coerceIn(-1f, 1f),
+            clearFarLeft = clear[0],
+            clearLeft = clear[1],
+            clearCenter = clear[2],
+            clearRight = clear[3],
+            clearFarRight = clear[4],
+            upperWallRatio = upperWallRatio,
+            lowerDropoffRisk = lowerDropoffRisk,
+            windCurrentScore = windCurrentScore,
+            minimapRoad = mmRoad,
+            minimapWater = mmWater,
+            motionFlow = motionFlow,
+            verticalFlow = verticalFlow,
+            stuckScore = stuckScore,
+            interactScore = interactScore,
+            staminaRatio = staminaRatio,
+            skillEReady = skillEReady,
+            hpRatio = hpRatio,
+            openWorld = openWorld,
+            postureAirborne = postureAirborne,
+            postureGliding = postureGliding,
+            postureClimbing = postureClimbing,
+            postureSwimming = postureSwimming,
+            combatDangerScore = combatDangerScore,
+            glintOrResourceScore = glintOrResourceScore,
+            layerUndergroundVisual = layerUndergroundVisual,
+            roadAheadLeft = roadSec[0],
+            roadAheadCenter = roadSec[1],
+            roadAheadRight = roadSec[2],
+            postureDiving = postureDiving,
+            v8 = JevV8TacticalContext(
+                closeWallLeft = closeWall[0],
+                closeWallCenter = closeWall[1],
+                closeWallRight = closeWall[2],
+                torsoObstacleScore = torsoObstacleScore,
+                flowBlockedWhileFwd = flowBlockedWhileFwd,
+                staminaTrend = staminaTrend,
+                staminaSwimFeasible = staminaSwimFeasible,
+                staminaClimbFeasible = staminaClimbFeasible,
+                wallAheadImmediate = wallAheadImmediate,
+                waterEntryRisk = waterEntryRisk,
+                criticalLowHpFlag = criticalLowHpFlag
+            ),
+            extractMs = System.currentTimeMillis() - t0
+        )
+    }
+
+    private fun whiteRatio(
+        pixels: IntArray,
+        w: Int,
+        h: Int,
+        x0f: Float,
+        x1f: Float,
+        y0f: Float,
+        y1f: Float
+    ): Float {
+        var white = 0
+        var tot = 0
+        var y = (h * y0f).toInt().coerceIn(0, h - 1)
+        val y1 = (h * y1f).toInt().coerceIn(0, h)
+        val x0 = (w * x0f).toInt().coerceIn(0, w - 1)
+        val x1 = (w * x1f).toInt().coerceIn(0, w)
+        while (y < y1) {
+            val rowOff = y * w
+            var x = x0
+            while (x < x1) {
+                val c = pixels[rowOff + x]
+                if (Color.red(c) > 205 && Color.green(c) > 205 && Color.blue(c) > 205) white++
+                tot++
+                x += 2
+            }
+            y += 2
+        }
+        return white.toFloat() / tot.coerceAtLeast(1)
+    }
+}

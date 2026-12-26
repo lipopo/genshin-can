@@ -163,16 +163,32 @@
   let hologramAnimatedNodes = [];
   let loadSeq = 0;
 
-  // Procedural MMD Rig & Animation State
+  // Procedural MMD Rig & Silky Spring-Chain Animation State
   let rigState = null;
   let currentPoseName = 'idle'; // 'idle' | 'wave' | 'combat' | 'showcase'
+  let poseTransitionAge = 99;
   let isSpeaking = false;
   let speakTime = 0;
+
+  // Track user camera-orbit velocity so dragging/spinning gently ruffles hair & cloth
+  let prevCamAzimuth = 0;
+  let camSpinImpulse = 0;
 
   const DEG = Math.PI / 180;
   const tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   const tmpQuat = new THREE.Quaternion();
   const targetQuat = new THREE.Quaternion();
+  const tmpVecA = new THREE.Vector3();
+  const tmpVecB = new THREE.Vector3();
+  const tmpVecC = new THREE.Vector3();
+
+  function expBlend(speed, dt) {
+    return 1 - Math.exp(-speed * dt);
+  }
+
+  function clampVal(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
 
   function setLoading(visible, msg) {
     if (msg) loadingText.textContent = msg;
@@ -268,9 +284,164 @@
     });
   }
 
+  // Core structural & facial bones excluded from dynamic hair/cloth spring chains
+  const CORE_EXCLUDED_EXACT = new Set([
+    '全ての親', 'センター', 'センター2', 'グルーブ', 'グルーブ2', '腰',
+    '上半身', '上半身2', '上半身3', '下半身', '首', '頭',
+    '左肩', '左肩P', '左肩C', '左腕', '左ひじ', '左手首',
+    '右肩', '右肩P', '右肩C', '右腕', '右ひじ', '右手首',
+    '左足', '左ひざ', '左足首', '左つま先', '左足D', '左ひざD', '左足首D', '左足先EX',
+    '右足', '右ひざ', '右足首', '右つま先', '右足D', '右ひざD', '右足首D', '右足先EX',
+    '左目', '右目', '両目'
+  ]);
+  const EXCLUDED_SUBSTR_RE = /(親指|人指|中指|薬指|小指|腕捩|手捩|捩|足IK|つま先IK|足ＩＫ|つま先ＩＫ|手先|目|眉|歯|齿|口|舌|顎|あご|瞳|顔|ダミー|dummy)/i;
+  const RIGID_ACCESSORY_RE = /^(帽|帽子|hat|眼鏡|メガネ|glasses|SZY親|神之眼)$/i;
+
+  function isExcludedDynamicBone(name) {
+    if (!name) return true;
+    if (CORE_EXCLUDED_EXACT.has(name)) return true;
+    return EXCLUDED_SUBSTR_RE.test(name);
+  }
+
+  function isRigidAccessoryBone(name) {
+    return !!name && RIGID_ACCESSORY_RE.test(name.trim());
+  }
+
+  function classifyAnchorType(anchorName) {
+    if (anchorName === '頭' || anchorName === '首') return 'head';
+    if (anchorName === '下半身' || anchorName === '腰') return 'lower';
+    if (anchorName === '左腕' || anchorName === '右腕' || anchorName === '左ひじ' || anchorName === '右ひじ') return 'arm';
+    return 'upper';
+  }
+
   /**
-   * Binds standard MMD skeleton bones and facial morph targets for real-time procedural animation
-   * and voice lip-sync across all official HoYoverse PMX character models.
+   * Topology-based dynamic bone chain discovery:
+   * Automatically finds hair, twin-tails, bangs, ahoge, hat ribbons, tassels, skirts,
+   * coat-tails, capes, and sleeves across all HoYoverse PMX naming conventions
+   * (Chinese, Japanese, English, or Pinyin abbreviations like CF/FB/PF/Q/HB/DM).
+   */
+  function discoverDynamicChains(mesh, bonesMap) {
+    const skeletonBones = mesh.skeleton.bones;
+    const boneSet = new Set(skeletonBones);
+    const childrenMap = new Map();
+    for (const b of skeletonBones) {
+      childrenMap.set(b, []);
+    }
+    for (const b of skeletonBones) {
+      if (b.parent && boneSet.has(b.parent)) {
+        childrenMap.get(b.parent).push(b);
+      }
+    }
+
+    mesh.updateMatrixWorld(true);
+    const anchorNames = ['頭', '首', '上半身', '上半身2', '上半身3', '下半身', '左腕', '右腕', '左ひじ', '右ひじ'];
+    const visited = new Set();
+    const chains = [];
+
+    function extractBranches(startBone, anchorBone, anchorType, anchorWorldPos) {
+      // Walk linear segments; if a node branches into multiple valid children, spawn sub-chains
+      const segs = [];
+      let cur = startBone;
+      while (cur && !visited.has(cur)) {
+        const nm = (cur.name || '').trim();
+        if (isExcludedDynamicBone(nm) || isRigidAccessoryBone(nm)) break;
+        visited.add(cur);
+        segs.push(cur);
+        const kids = (childrenMap.get(cur) || []).filter((c) => {
+          const cn = (c.name || '').trim();
+          return !visited.has(c) && !isExcludedDynamicBone(cn) && !isRigidAccessoryBone(cn);
+        });
+        if (kids.length === 1) {
+          cur = kids[0];
+        } else if (kids.length > 1) {
+          // Continue main chain along first child, branch others
+          for (let k = 1; k < kids.length; k++) {
+            extractBranches(kids[k], anchorBone, anchorType, anchorWorldPos);
+          }
+          cur = kids[0];
+        } else {
+          break;
+        }
+      }
+
+      if (segs.length < 2) return;
+
+      const rootWorld = segs[0].getWorldPosition(tmpVecA);
+      const tipWorld = segs[segs.length - 1].getWorldPosition(tmpVecB);
+      // Convert delta into model-local orientation (root wrapper scale-independent)
+      const relX = rootWorld.x - anchorWorldPos.x;
+      const relZ = rootWorld.z - anchorWorldPos.z;
+      const tipRelZ = tipWorld.z - anchorWorldPos.z;
+      const avgZ = (relZ + tipRelZ) * 0.5;
+      const chainSpan = rootWorld.distanceTo(tipWorld);
+
+      // In MMD coordinates (after standard loader): -Z is front (face), +Z is back (hair/coat-tails)
+      let zone = 'general';
+      if (anchorType === 'head') {
+        if (avgZ < -0.04) zone = 'front_bang';
+        else if (avgZ <= 0.08) zone = 'side_hair';
+        else zone = 'back_hair';
+      } else if (anchorType === 'lower') {
+        zone = avgZ > 0.02 ? 'back_skirt' : 'front_skirt';
+      } else if (anchorType === 'arm') {
+        zone = 'sleeve';
+      } else {
+        zone = avgZ > 0.03 ? 'back_cape' : 'front_ribbon';
+      }
+
+      const len = segs.length;
+      // Spatial phase coherence so adjacent skirt/hair strips ripple together smoothly
+      const spatialPhase = relX * 5.2 + avgZ * 3.1;
+      const segObjects = segs.map((b, idx) => ({
+        bone: b,
+        rest: b.quaternion.clone(),
+        idx,
+        norm: len > 1 ? idx / (len - 1) : 1,
+        ax: 0,
+        az: 0,
+        vx: 0,
+        vz: 0
+      }));
+
+      chains.push({
+        anchorBone,
+        anchorType,
+        zone,
+        sideSign: relX >= 0 ? 1 : -1,
+        phase: spatialPhase,
+        span: chainSpan,
+        segments: segObjects
+      });
+    }
+
+    function scanAnchor(anchorBone, anchorType) {
+      const anchorWorldPos = anchorBone.getWorldPosition(tmpVecC).clone();
+      const stack = [...(childrenMap.get(anchorBone) || [])];
+      while (stack.length > 0) {
+        const child = stack.shift();
+        const nm = (child.name || '').trim();
+        if (!nm || isExcludedDynamicBone(nm)) continue;
+        if (isRigidAccessoryBone(nm)) {
+          // Do not swing rigid hats/glasses, but DO discover flexible ribbons/tassels attached to them
+          const grandKids = childrenMap.get(child) || [];
+          for (const gk of grandKids) stack.push(gk);
+          continue;
+        }
+        extractBranches(child, anchorBone, anchorType, anchorWorldPos);
+      }
+    }
+
+    for (const aName of anchorNames) {
+      const ab = bonesMap[aName];
+      if (ab) scanAnchor(ab, classifyAnchorType(aName));
+    }
+
+    return chains;
+  }
+
+  /**
+   * Binds standard MMD skeleton bones, finger bones, eye bones, topology-discovered dynamic
+   * hair/cloth spring chains, and facial morph targets for silky procedural animation & lip-sync.
    */
   function setupProceduralRig(mesh) {
     if (!mesh || !mesh.skeleton || !mesh.skeleton.bones || mesh.skeleton.bones.length === 0) {
@@ -279,7 +450,6 @@
     const bones = {};
     const restQuat = {};
     const restPos = {};
-    const secondaryBones = [];
 
     mesh.skeleton.bones.forEach((b) => {
       const n = (b.name || '').trim();
@@ -289,13 +459,11 @@
         restQuat[n] = b.quaternion.clone();
         restPos[n] = b.position.clone();
       }
-      // Detect hair / ribbon / skirt / cape secondary motion bones
-      if (/(髪|ヘア|hair|ribbon|リボン|裙|skirt|飘|带|尾|tail|袖|sleeve)/i.test(n)) {
-        if (secondaryBones.length < 24) {
-          secondaryBones.push({ bone: b, rest: b.quaternion.clone(), phase: secondaryBones.length * 0.73 });
-        }
-      }
     });
+
+    const dynamicChains = discoverDynamicChains(mesh, bones);
+    let dynamicBoneCount = 0;
+    for (const c of dynamicChains) dynamicBoneCount += c.segments.length;
 
     const morphDict = mesh.morphTargetDictionary || {};
     const morphInfluences = mesh.morphTargetInfluences || null;
@@ -312,17 +480,24 @@
       return -1;
     }
 
+    const headBone = bones['頭'] || null;
+    const centerBone = bones['センター'] || null;
+    const initHeadPos = headBone ? headBone.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3();
+    const initCenterPos = centerBone ? centerBone.getWorldPosition(new THREE.Vector3()) : new THREE.Vector3();
+
     rigState = {
       mesh,
       bones,
       restQuat,
       restPos,
-      secondaryBones,
+      dynamicChains,
+      dynamicBoneCount,
       morphInfluences,
       morphs: {
         blink: findMorph(['まばたき', '眨眼', 'blink']),
         smile: findMorph(['笑い', 'にっこり', '喜び', '笑']),
         wink: findMorph(['ウィンク', 'ウィンク２', 'wink']),
+        browUp: findMorph(['にこり', '上', '真面目']),
         a: findMorph(['あ', 'あ2', 'A']),
         i: findMorph(['い', 'I']),
         u: findMorph(['う', 'U']),
@@ -330,8 +505,18 @@
         o: findMorph(['お', 'O'])
       },
       time: 0,
-      blinkTimer: 2.2,
+      blinkTimer: 2.1,
       blinkProgress: -1,
+      doubleBlinkPending: false,
+      saccadeTimer: 1.6,
+      eyeTargetX: 0,
+      eyeTargetY: 0,
+      eyeCurX: 0,
+      eyeCurY: 0,
+      prevHeadWorld: initHeadPos,
+      prevHeadVel: new THREE.Vector3(),
+      prevCenterWorld: initCenterPos,
+      prevCenterVel: new THREE.Vector3(),
       boneCount: mesh.skeleton.bones.length
     };
 
@@ -383,234 +568,541 @@
     rigState.morphInfluences[idx] = cur + (value - cur) * blend;
   }
 
+  /**
+   * Naturally articulates all 5 fingers on left or right hand so hands never look stiff/flat.
+   * style: 'relaxed' | 'open' | 'fist' | 'graceful'
+   */
+  function applyHandFingers(sidePrefix, sign, style, t, blend) {
+    const breathe = Math.sin(t * 1.9 + (sign > 0 ? 0.3 : 1.1)) * 2.2;
+    let curls; // [index, middle, ring, pinky] base curl degrees
+    let thumbCurl = 12;
+    if (style === 'open') {
+      curls = [4 + breathe * 0.5, 5 + breathe * 0.5, 7 + breathe * 0.5, 10 + breathe * 0.5];
+      thumbCurl = 4;
+    } else if (style === 'fist') {
+      curls = [52, 56, 58, 60];
+      thumbCurl = 34;
+    } else if (style === 'graceful') {
+      curls = [10 + breathe, 18 + breathe, 24 + breathe, 30 + breathe];
+      thumbCurl = 14;
+    } else {
+      // 'relaxed' natural anime hand curl (staggered index -> pinky)
+      curls = [14 + breathe, 19 + breathe, 24 + breathe, 29 + breathe];
+      thumbCurl = 14;
+    }
+
+    const fingerNames = ['人指', '中指', '薬指', '小指'];
+    const segSuffixes = ['１', '２', '３'];
+    const segWeights = [1.0, 0.85, 0.65];
+
+    for (let f = 0; f < 4; f++) {
+      const baseDeg = curls[f];
+      for (let s = 0; s < 3; s++) {
+        const boneName = sidePrefix + fingerNames[f] + segSuffixes[s];
+        setBoneDeltaEuler(boneName, 0, 0, sign * baseDeg * segWeights[s], blend);
+      }
+    }
+    setBoneDeltaEuler(sidePrefix + '親指１', thumbCurl * 0.45, -sign * thumbCurl * 0.35, sign * thumbCurl * 0.55, blend);
+    setBoneDeltaEuler(sidePrefix + '親指２', thumbCurl * 0.35, 0, sign * thumbCurl * 0.5, blend);
+  }
+
+  /**
+   * 2nd-order Spring-Damper + Traveling Teyvat Breeze + Inertial Follow-Through
+   * for hair, twin-tails, bangs, ribbons, tassels, skirts, coat-tails, capes & sleeves.
+   */
+  function updateDynamicChains(dt, t, windScale, poseBurst) {
+    const chains = rigState.dynamicChains;
+    if (!chains || chains.length === 0) return;
+
+    // Measure world-space head & body acceleration for true inertial follow-through
+    rigState.mesh.updateMatrixWorld(true);
+    const headBone = rigState.bones['頭'];
+    const centerBone = rigState.bones['センター'];
+    const safeDt = Math.max(dt, 0.004);
+
+    let headAccX = 0, headAccY = 0, headAccZ = 0;
+    if (headBone) {
+      headBone.getWorldPosition(tmpVecA);
+      const vx = (tmpVecA.x - rigState.prevHeadWorld.x) / safeDt;
+      const vy = (tmpVecA.y - rigState.prevHeadWorld.y) / safeDt;
+      const vz = (tmpVecA.z - rigState.prevHeadWorld.z) / safeDt;
+      headAccX = clampVal((vx - rigState.prevHeadVel.x) * 0.22, -6, 6);
+      headAccY = clampVal((vy - rigState.prevHeadVel.y) * 0.22, -6, 6);
+      headAccZ = clampVal((vz - rigState.prevHeadVel.z) * 0.22, -6, 6);
+      rigState.prevHeadWorld.copy(tmpVecA);
+      rigState.prevHeadVel.set(vx, vy, vz);
+    }
+
+    let bodyAccX = 0, bodyAccY = 0, bodyAccZ = 0;
+    if (centerBone) {
+      centerBone.getWorldPosition(tmpVecB);
+      const vx = (tmpVecB.x - rigState.prevCenterWorld.x) / safeDt;
+      const vy = (tmpVecB.y - rigState.prevCenterWorld.y) / safeDt;
+      const vz = (tmpVecB.z - rigState.prevCenterWorld.z) / safeDt;
+      bodyAccX = clampVal((vx - rigState.prevCenterVel.x) * 0.22, -6, 6);
+      bodyAccY = clampVal((vy - rigState.prevCenterVel.y) * 0.22, -6, 6);
+      bodyAccZ = clampVal((vz - rigState.prevCenterVel.z) * 0.22, -6, 6);
+      rigState.prevCenterWorld.copy(tmpVecB);
+      rigState.prevCenterVel.set(vx, vy, vz);
+    }
+
+    // Living Teyvat breeze: multi-harmonic gust envelope + gently meandering direction
+    const gust = 0.78 + 0.36 * Math.sin(t * 0.72) + 0.22 * Math.sin(t * 1.63 + 1.2) + poseBurst * 0.55;
+    const breezeAmp = windScale * gust;
+    const windAngle = 0.35 + Math.sin(t * 0.41) * 0.55;
+    const windDirX = Math.sin(windAngle);
+    const windDirZ = Math.cos(windAngle);
+
+    // Sub-step physics if dt is large so spring-damper stays rock-solid silky at any frame rate
+    const subSteps = dt > 0.022 ? 2 : 1;
+    const h = dt / subSteps;
+
+    for (let c = 0; c < chains.length; c++) {
+      const ch = chains[c];
+      const segs = ch.segments;
+      const len = segs.length;
+      // Scale per-segment bend by 1/sqrt(len) so 16-segment twin-tails form lush S-curves without kinking
+      const lenNorm = 1.0 / Math.sqrt(Math.max(len, 2) * 0.45);
+      const isHead = ch.anchorType === 'head';
+      const axIn = isHead ? headAccX : bodyAccX;
+      const ayIn = isHead ? headAccY : bodyAccY;
+      const azIn = isHead ? headAccZ : bodyAccZ;
+
+      // Zone-specific tuning (amplitude in radians, outward bias, anti-clipping clamps)
+      let baseAmpDeg = 7.5;
+      let freq = 2.35;
+      let biasXDeg = 0;
+      let biasZDeg = 0;
+      let minXDeg = -10, maxXDeg = 12, maxZDeg = 11;
+      let stiffnessBase = 28;
+      let dampingBase = 5.4;
+
+      if (ch.zone === 'front_bang') {
+        baseAmpDeg = 3.8;
+        freq = 2.9;
+        // +X tilts downward bone toward -Z (forward, away from forehead)
+        biasXDeg = 1.4;
+        minXDeg = -2.5; maxXDeg = 7.0; maxZDeg = 5.5;
+        stiffnessBase = 38; dampingBase = 6.8;
+      } else if (ch.zone === 'side_hair') {
+        baseAmpDeg = 6.2;
+        freq = 2.55;
+        biasZDeg = ch.sideSign * 1.6; // gently clear cheeks/shoulders
+        minXDeg = -8.0; maxXDeg = 6.5; maxZDeg = 9.5;
+        stiffnessBase = 32; dampingBase = 5.8;
+      } else if (ch.zone === 'back_hair') {
+        baseAmpDeg = 10.5;
+        freq = 2.15;
+        // -X tilts downward bone toward +Z (backward, flowing freely away from body/hands)
+        biasXDeg = -2.4;
+        minXDeg = -15.0; maxXDeg = 3.0; maxZDeg = 13.0;
+        stiffnessBase = 24; dampingBase = 4.6;
+      } else if (ch.zone === 'back_skirt') {
+        baseAmpDeg = 8.8;
+        freq = 2.0;
+        // -X flares back coat-tails/skirts smoothly toward +Z (never clipping legs)
+        biasXDeg = -2.2;
+        minXDeg = -13.0; maxXDeg = 2.5; maxZDeg = 10.0;
+        stiffnessBase = 26; dampingBase = 5.0;
+      } else if (ch.zone === 'front_skirt') {
+        baseAmpDeg = 5.2;
+        freq = 2.25;
+        // +X flares front skirt/apron gently toward -Z (clearing front thighs)
+        biasXDeg = 1.8;
+        minXDeg = -2.0; maxXDeg = 9.0; maxZDeg = 7.0;
+        stiffnessBase = 32; dampingBase = 5.8;
+      } else if (ch.zone === 'sleeve' || ch.zone === 'front_ribbon' || ch.zone === 'back_cape') {
+        baseAmpDeg = 9.2;
+        freq = 2.45;
+        biasXDeg = ch.zone === 'back_cape' ? -2.5 : 0.8;
+        minXDeg = -13.0; maxXDeg = 9.0; maxZDeg = 12.0;
+        stiffnessBase = 25; dampingBase = 4.8;
+      }
+
+      for (let step = 0; step < subSteps; step++) {
+        for (let s = 0; s < len; s++) {
+          const seg = segs[s];
+          // Progressive amplitude taper: firmer at root (0.42), silkier & freer toward tips (1.28)
+          const depthGain = (0.42 + 0.86 * seg.norm) * lenNorm;
+          const travelPhase = t * freq - s * 0.46 + ch.phase;
+          const secondaryHarmonic = Math.sin(t * (freq * 1.67) - s * 0.78 + ch.phase * 1.3) * 0.35;
+
+          const waveMain = Math.sin(travelPhase) + secondaryHarmonic;
+          const waveCross = Math.cos(travelPhase * 0.84 + 0.7) + Math.sin(travelPhase * 1.45) * 0.3;
+
+          const ampRad = baseAmpDeg * DEG * breezeAmp * depthGain;
+          // Combine directional wind + traveling wave + gentle outward bias
+          let targetX = biasXDeg * DEG * lenNorm + ampRad * (0.42 * windDirZ + 0.72 * waveMain);
+          let targetZ = biasZDeg * DEG * lenNorm + ampRad * (0.48 * windDirX + 0.78 * waveCross)
+            + camSpinImpulse * 0.08 * depthGain;
+
+          // Inherit delayed follow-through from parent segment for whip / S-curve silkiness
+          if (s > 0) {
+            const prev = segs[s - 1];
+            targetX += prev.ax * 0.24 - prev.vx * 0.028;
+            targetZ += prev.az * 0.24 - prev.vz * 0.028;
+          }
+
+          // Clamp target safely against body clipping
+          targetX = clampVal(targetX, minXDeg * DEG, maxXDeg * DEG);
+          targetZ = clampVal(targetZ, -maxZDeg * DEG, maxZDeg * DEG);
+
+          // Inertial impulse from head/torso movement (opposite to acceleration)
+          const inertiaScale = (0.35 + 0.65 * seg.norm) * lenNorm * 0.9;
+          const inertiaX = (-azIn * 0.9 - ayIn * 0.35) * inertiaScale;
+          const inertiaZ = (axIn * 1.05 + camSpinImpulse * 0.55) * inertiaScale;
+
+          const k = stiffnessBase * (1.0 - 0.32 * seg.norm);
+          const cDamp = dampingBase * (1.0 - 0.18 * seg.norm);
+
+          const accX = k * (targetX - seg.ax) - cDamp * seg.vx + inertiaX;
+          const accZ = k * (targetZ - seg.az) - cDamp * seg.vz + inertiaZ;
+
+          seg.vx += accX * h;
+          seg.vz += accZ * h;
+          seg.ax = clampVal(seg.ax + seg.vx * h, minXDeg * DEG * 1.15, maxXDeg * DEG * 1.15);
+          seg.az = clampVal(seg.az + seg.vz * h, -maxZDeg * DEG * 1.15, maxZDeg * DEG * 1.15);
+        }
+      }
+
+      // Apply final silky spring rotations to the Three.js bones
+      for (let s = 0; s < len; s++) {
+        const seg = segs[s];
+        tmpEuler.set(seg.ax, seg.az * 0.22, seg.az, 'YXZ');
+        tmpQuat.setFromEuler(tmpEuler);
+        seg.bone.quaternion.copy(seg.rest).multiply(tmpQuat);
+      }
+    }
+  }
+
   function updateProceduralRig(dt) {
     if (!rigState) return;
     if (animPlaying) {
       rigState.time += dt;
+      poseTransitionAge += dt;
     }
     const t = rigState.time;
-    const blend = Math.min(1, dt * 8.5);
-    const breath = Math.sin(t * 2.1);
-    const sway = Math.sin(t * 1.05);
 
-    // Default relaxed targets (in degrees relative to rest A-pose)
-    let centerDx = sway * 0.14;
-    let centerDy = breath * 0.06;
-    let centerDz = 0;
+    // Frame-rate independent exponential smoothing (silky at 60/90/120fps)
+    const coreBlend = expBlend(7.5, dt);
+    const limbBlend = expBlend(9.0, dt);
+    const fingerBlend = expBlend(11.0, dt);
+    const morphBlend = expBlend(10.0, dt);
 
-    let upperRx = breath * 1.6;
-    let upperRy = sway * 2.2;
-    let upperRz = sway * 1.4;
+    // Smooth transition energy burst (triggers natural hair/cloth swirl on pose switches)
+    const poseBurst = poseTransitionAge < 0.75 ? Math.sin((poseTransitionAge / 0.75) * Math.PI) : 0;
 
-    let upper2Rx = breath * 1.8;
-    let upper2Ry = sway * 1.8;
-    let upper2Rz = 0;
+    // Organic asymmetric breathing (smooth inhale + softer exhale linger)
+    const breathPhase = t * 1.85;
+    const breath = Math.sin(breathPhase) * 0.78 + Math.sin(breathPhase * 2.0 - 0.6) * 0.22;
 
-    let lowerRx = 0;
-    let lowerRy = -sway * 1.5;
-    let lowerRz = -sway * 1.2;
+    // Phase-delayed contrapposto body wave (hips -> lower -> upper -> chest -> neck -> head)
+    const swayHip = Math.sin(t * 0.92);
+    const swayTorso = Math.sin(t * 0.92 - 0.35);
+    const swayChest = Math.sin(t * 0.92 - 0.65);
+    const swayNeck = Math.sin(t * 0.92 - 0.95);
+    const swayHead = Math.sin(t * 0.68 - 1.15);
+    const curiosityTilt = Math.sin(t * 0.43) * Math.cos(t * 0.29);
 
-    let neckRx = -breath * 1.0;
-    let neckRy = Math.sin(t * 0.72) * 4.5;
-    let neckRz = Math.sin(t * 0.55) * 2.2;
+    // Default lively 'idle' targets (degrees relative to rest A-pose)
+    let centerDx = swayHip * 0.22;
+    let centerDy = breath * 0.085 + Math.cos(t * 1.84) * 0.025;
+    let centerDz = Math.sin(t * 0.62) * 0.05;
 
-    let headRx = Math.sin(t * 0.9) * 1.8;
-    let headRy = Math.sin(t * 0.65) * 3.5;
-    let headRz = Math.cos(t * 0.52) * 2.0;
+    let lowerRx = breath * 0.6;
+    let lowerRy = -swayHip * 3.0;
+    let lowerRz = -swayHip * 2.1;
 
-    // Arms lowered naturally from 45° A-pose to relaxed sides
-    // Note: in MMD coordinates, Left Arm (+X) lowers with negative Z rotation; Right Arm (-X) lowers with positive Z rotation
-    let lShoulderRz = -4;
-    let rShoulderRz = 4;
+    let upperRx = breath * 2.0;
+    let upperRy = swayTorso * 3.4;
+    let upperRz = swayTorso * 2.2;
 
-    let lArmRx = 5 + breath * 1.2;
-    let lArmRy = 4;
-    let lArmRz = -34 + sway * 1.8;
+    let upper2Rx = breath * 2.4;
+    let upper2Ry = swayChest * 2.6;
+    let upper2Rz = swayChest * 1.1;
 
-    let rArmRx = 5 + breath * 1.2;
-    let rArmRy = -4;
-    let rArmRz = 34 + sway * 1.8;
+    let neckRx = -breath * 1.2 + Math.sin(t * 0.54) * 1.6;
+    let neckRy = swayNeck * 5.2 + Math.sin(t * 0.37) * 3.0;
+    let neckRz = curiosityTilt * 3.4;
 
-    let lElbowRx = 10;
-    let lElbowRy = 14;
-    let lElbowRz = -6;
+    let headRx = Math.sin(t * 0.82 - 0.4) * 2.4 - breath * 0.6;
+    let headRy = swayHead * 4.6 + Math.sin(t * 0.31) * 2.8;
+    let headRz = curiosityTilt * 4.2 + Math.cos(t * 0.58) * 1.6;
 
-    let rElbowRx = 10;
-    let rElbowRy = -14;
-    let rElbowRz = 6;
+    // Naturally lowered shoulders & arms with overlapping elbow/wrist follow-through
+    // Note: In Three.js MMDLoader right-handed space (+Z = front, +X = left, -X = right):
+    // - Lowering arm: Left Rz < 0, Right Rz > 0
+    // - Bending arm/elbow forward (+Z): Left Ry < 0 & Rx < 0; Right Ry > 0 & Rx < 0
+    let lShoulderRz = -4.5 + breath * 1.1;
+    let rShoulderRz = 4.5 - breath * 1.1;
 
-    let lWristRx = 0, lWristRy = 0, lWristRz = 4;
-    let rWristRx = 0, rWristRy = 0, rWristRz = -4;
+    let lArmRx = -4 - breath * 1.4 - Math.sin(t * 0.92 - 0.5) * 2.2;
+    let lArmRy = -6 - swayTorso * 1.8;
+    let lArmRz = -36 + swayTorso * 2.2;
 
-    let lLegRx = 0, lLegRy = 3, lLegRz = -1.5;
-    let rLegRx = 0, rLegRy = -3, rLegRz = 1.5;
-    let lKneeRx = 0, rKneeRx = 0;
+    let rArmRx = -4 - breath * 1.4 + Math.sin(t * 0.92 - 0.5) * 2.2;
+    let rArmRy = 6 - swayTorso * 1.8;
+    let rArmRz = 36 + swayTorso * 2.2;
 
-    let smileTarget = 0.08;
+    let lElbowRx = -4 - Math.sin(t * 0.92 - 0.9) * 2.0;
+    let lElbowRy = -16 - breath * 1.5;
+    let lElbowRz = -4;
+
+    let rElbowRx = -4 + Math.sin(t * 0.92 - 0.9) * 2.0;
+    let rElbowRy = 16 + breath * 1.5;
+    let rElbowRz = 4;
+
+    let lWristRx = Math.sin(t * 0.92 - 1.3) * 3.0;
+    let lWristRy = -2;
+    let lWristRz = 5 + breath * 1.6;
+
+    let rWristRx = -Math.sin(t * 0.92 - 1.3) * 3.0;
+    let rWristRy = 2;
+    let rWristRz = -5 - breath * 1.6;
+
+    let lLegRx = swayHip * 1.2, lLegRy = 3.5, lLegRz = -1.8;
+    let rLegRx = -swayHip * 1.2, rLegRy = -3.5, rLegRz = 1.8;
+    let lKneeRx = Math.max(0, swayHip * 2.2);
+    let rKneeRx = Math.max(0, -swayHip * 2.2);
+
+    let lHandStyle = 'relaxed';
+    let rHandStyle = 'relaxed';
+    let smileTarget = 0.14 + Math.max(0, curiosityTilt) * 0.12;
     let winkTarget = 0.0;
+    let windScale = 1.05;
 
     if (currentPoseName === 'wave') {
-      // Friendly right-hand wave!
-      const waveOsc = Math.sin(t * 6.5);
-      centerDx = Math.sin(t * 1.4) * 0.22;
-      centerDy = Math.abs(Math.sin(t * 2.8)) * 0.1;
-      upperRy = -8;
-      upperRz = -4 + waveOsc * 1.5;
+      // Lively, silky right-hand greeting wave (palm & forearm forward toward viewer)
+      const waveFreq = 5.4;
+      const waveArm = Math.sin(t * waveFreq);
+      const waveWrist = Math.sin(t * waveFreq - 0.62); // natural wrist lag!
+      const bounce = Math.sin(t * 2.7);
+
+      centerDx = Math.sin(t * 1.4) * 0.26;
+      centerDy = Math.abs(bounce) * 0.12;
+      lowerRy = 6 + Math.sin(t * 1.4) * 3;
+      upperRy = -8 + Math.sin(t * 1.4 - 0.25) * 3;
+      upperRz = -4 + waveArm * 1.8;
       upper2Ry = -5;
+      upper2Rx = -2 + bounce * 1.2;
       neckRy = 7;
-      headRz = -8 + waveOsc * 2.5;
-      headRx = -3;
+      headRz = -8 + waveWrist * 3.0;
+      headRx = -3.5 + bounce * 1.4;
+      headRy = 4;
 
-      // Raise right arm up and wave forearm/hand
-      rShoulderRz = -16;
-      rArmRx = -24;
-      rArmRy = -22;
-      rArmRz = -62;
-      rElbowRx = -18;
-      rElbowRy = -72 + waveOsc * 24;
-      rElbowRz = -12 + waveOsc * 14;
-      rWristRz = waveOsc * 16;
+      // Raise right arm to shoulder height, bend elbow upright with palm facing viewer, and wave!
+      rShoulderRz = -10 + waveArm * 1.5;
+      rArmRx = -52 + waveArm * 2.0; // supinate upper arm so palm faces forward (+Z)
+      rArmRy = 22;
+      rArmRz = -32 + waveArm * 3.0;
+      rElbowRx = -26;
+      rElbowRy = 42;
+      rElbowRz = -74 + waveArm * 16; // bend forearm upright & swing side-to-side
+      rWristRx = -8;
+      rWristRy = 8;
+      rWristRz = waveWrist * 18;
 
-      // Left arm relaxed with slight expressive bend
-      lArmRx = 10;
-      lArmRz = -32;
-      lElbowRy = 22;
-      lElbowRx = 14;
+      // Left arm poised gently forward-relaxed
+      lShoulderRz = -5;
+      lArmRx = -8 - bounce * 1.8;
+      lArmRy = -10;
+      lArmRz = -32 + Math.sin(t * 1.4) * 3;
+      lElbowRx = -6;
+      lElbowRy = -24;
+      lElbowRz = -4;
+      lWristRz = 8;
 
-      smileTarget = 0.72;
+      lHandStyle = 'graceful';
+      rHandStyle = 'open';
+      smileTarget = 0.78;
+      windScale = 1.3;
     } else if (currentPoseName === 'combat') {
-      // Dynamic combat ready stance
-      const pulse = Math.sin(t * 3.6);
-      centerDy = -0.55 + pulse * 0.1;
-      centerDx = -0.15;
-      lowerRy = 18;
-      upperRx = 8 + pulse * 1.8;
-      upperRy = -14;
-      upper2Rx = 5;
-      upper2Ry = -10;
-      neckRy = 16;
-      headRx = -6;
-      headRy = 8;
+      // Grounded battle-ready stance with crisp asymmetric forward guard (no hand overlap)
+      const pulse = Math.sin(t * 3.2);
+      const pulseLag = Math.sin(t * 3.2 - 0.45);
+      centerDy = -0.58 + pulse * 0.12;
+      centerDx = -0.18 + Math.sin(t * 1.6) * 0.08;
+      lowerRy = 19;
+      upperRx = 9 + pulse * 2.0;
+      upperRy = -15;
+      upper2Rx = 6 + pulseLag * 1.5;
+      upper2Ry = -11;
+      neckRy = 17;
+      headRx = -7 - pulseLag * 1.2;
+      headRy = 9;
+      headRz = -2.5;
 
-      // Poised guard arms
+      // Left arm raised forward-high at chest guard; right arm poised slightly lower & wider
       lShoulderRz = -6;
-      lArmRx = -28 + pulse * 2.5;
-      lArmRy = 22;
-      lArmRz = -22;
-      lElbowRx = 26;
-      lElbowRy = 42;
-      lElbowRz = -12;
+      lArmRx = -24 + pulse * 2.5;
+      lArmRy = -28;
+      lArmRz = -10;
+      lElbowRx = -12;
+      lElbowRy = -62 - pulseLag * 3.0;
+      lElbowRz = 12;
+      lWristRx = 6;
 
-      rShoulderRz = 8;
-      rArmRx = -18 - pulse * 2.5;
-      rArmRy = -18;
-      rArmRz = 26;
-      rElbowRx = 24;
-      rElbowRy = -48;
-      rElbowRz = 16;
+      rShoulderRz = 6;
+      rArmRx = -14 - pulse * 2.5;
+      rArmRy = 18;
+      rArmRz = 18;
+      rElbowRx = -10;
+      rElbowRy = 50 + pulseLag * 3.0;
+      rElbowRz = -10;
+      rWristRx = 6;
 
-      // Athletic knee bend
-      lLegRx = -14;
-      lLegRz = -6;
-      lKneeRx = 24;
-      rLegRx = 10;
-      rLegRz = 6;
-      rKneeRx = 18;
+      lLegRx = -15;
+      lLegRz = -6.5;
+      lKneeRx = 25;
+      rLegRx = 11;
+      rLegRz = 6.5;
+      rKneeRx = 19;
 
+      lHandStyle = 'fist';
+      rHandStyle = 'fist';
       smileTarget = 0.0;
+      windScale = 1.75;
     } else if (currentPoseName === 'showcase') {
-      // Graceful expressive showcase pose
-      const grace = Math.sin(t * 1.6);
-      centerDx = grace * 0.28;
-      centerDy = Math.sin(t * 3.2) * 0.08;
-      upperRy = grace * 10;
-      upperRz = grace * 5;
-      neckRy = -grace * 6;
-      headRz = 7 * Math.sin(t * 1.2);
-      headRx = -3 + breath * 1.5;
+      // Graceful figure-8 expressive showcase with natural forward-curving arms & playful wink
+      const g1 = Math.sin(t * 1.25);
+      const g2 = Math.sin(t * 1.25 - 0.45);
+      const g3 = Math.sin(t * 1.25 - 0.9);
+      centerDx = g1 * 0.34;
+      centerDy = Math.sin(t * 2.5) * 0.095;
+      lowerRy = -g1 * 7;
+      lowerRz = -g1 * 3.5;
+      upperRy = g2 * 11;
+      upperRz = g2 * 5.2;
+      upper2Ry = g2 * 6;
+      neckRy = -g3 * 7;
+      headRz = 7.5 * Math.sin(t * 1.05 - 0.6);
+      headRx = -3 + breath * 1.8;
+      headRy = -g3 * 5;
 
-      // Graceful asymmetric arm sweep
-      lArmRx = -12 + grace * 8;
-      lArmRy = 16;
-      lArmRz = -18 + grace * 10;
-      lElbowRy = 34;
-      lElbowRx = 16;
-      lWristRz = 12;
+      // Left arm gracefully lifted forward-out; right arm poised lower-front
+      lShoulderRz = -6 + g2 * 3;
+      lArmRx = -14 + g2 * 7;
+      lArmRy = -20;
+      lArmRz = -18 + g2 * 9;
+      lElbowRx = -8;
+      lElbowRy = -42 - g3 * 8;
+      lElbowRz = 6;
+      lWristRx = g3 * 8;
+      lWristRz = 12 + g3 * 8;
 
-      rArmRx = 8 - grace * 6;
-      rArmRy = -12;
-      rArmRz = 28 - grace * 8;
-      rElbowRy = -28;
-      rElbowRx = 18;
+      rShoulderRz = 5 - g2 * 2.5;
+      rArmRx = -8 - g2 * 5;
+      rArmRy = 14;
+      rArmRz = 28 - g2 * 7;
+      rElbowRx = -6;
+      rElbowRy = 30 + g3 * 6;
+      rElbowRz = -4;
+      rWristRz = -8 - g3 * 6;
 
-      smileTarget = 0.45;
-      winkTarget = Math.sin(t * 0.85) > 0.82 ? 0.85 : 0.0;
+      lLegRx = g1 * 3;
+      rLegRx = -g1 * 3;
+      lKneeRx = Math.max(0, g1 * 4);
+      rKneeRx = Math.max(0, -g1 * 4);
+
+      lHandStyle = 'graceful';
+      rHandStyle = 'graceful';
+      smileTarget = 0.52;
+      winkTarget = Math.sin(t * 0.78) > 0.84 ? 0.88 : 0.0;
+      windScale = 1.4;
     }
 
-    // Add expressive head nod & subtle hand gesture while speaking
+    // Expressive head nod & subtle torso rhythm while speaking
     if (isSpeaking) {
       speakTime += dt;
-      headRx += Math.sin(speakTime * 5.2) * 3.2;
-      headRy += Math.sin(speakTime * 2.7) * 3.0;
-      upper2Rx += Math.sin(speakTime * 3.5) * 1.2;
-      smileTarget = Math.max(smileTarget, 0.28);
+      headRx += Math.sin(speakTime * 4.8) * 3.4 + Math.sin(speakTime * 2.3) * 1.6;
+      headRy += Math.sin(speakTime * 2.4) * 3.8;
+      headRz += Math.sin(speakTime * 1.9) * 2.2;
+      upper2Rx += Math.sin(speakTime * 3.1) * 1.4;
+      smileTarget = Math.max(smileTarget, 0.34);
     } else {
       speakTime = 0;
     }
 
-    // Apply core skeleton poses
-    setBoneDeltaPos('センター', centerDx, centerDy, centerDz, blend);
-    setBoneDeltaEuler('下半身', lowerRx, lowerRy, lowerRz, blend);
-    setBoneDeltaEuler('上半身', upperRx, upperRy, upperRz, blend);
-    setBoneDeltaEuler('上半身2', upper2Rx, upper2Ry, upper2Rz, blend);
-    setBoneDeltaEuler('首', neckRx, neckRy, neckRz, blend);
-    setBoneDeltaEuler('頭', headRx, headRy, headRz, blend);
+    // Apply core skeleton poses smoothly
+    setBoneDeltaPos('センター', centerDx, centerDy, centerDz, coreBlend);
+    setBoneDeltaEuler('下半身', lowerRx, lowerRy, lowerRz, coreBlend);
+    setBoneDeltaEuler('上半身', upperRx, upperRy, upperRz, coreBlend);
+    setBoneDeltaEuler('上半身2', upper2Rx, upper2Ry, upper2Rz, coreBlend);
+    setBoneDeltaEuler('首', neckRx, neckRy, neckRz, coreBlend);
+    setBoneDeltaEuler('頭', headRx, headRy, headRz, coreBlend);
 
-    setBoneDeltaEuler('左肩', 0, 0, lShoulderRz, blend);
-    setBoneDeltaEuler('右肩', 0, 0, rShoulderRz, blend);
-    setBoneDeltaEuler('左腕', lArmRx, lArmRy, lArmRz, blend);
-    setBoneDeltaEuler('右腕', rArmRx, rArmRy, rArmRz, blend);
-    setBoneDeltaEuler('左ひじ', lElbowRx, lElbowRy, lElbowRz, blend);
-    setBoneDeltaEuler('右ひじ', rElbowRx, rElbowRy, rElbowRz, blend);
-    setBoneDeltaEuler('左手首', lWristRx, lWristRy, lWristRz, blend);
-    setBoneDeltaEuler('右手首', rWristRx, rWristRy, rWristRz, blend);
+    setBoneDeltaEuler('左肩', 0, 0, lShoulderRz, limbBlend);
+    setBoneDeltaEuler('右肩', 0, 0, rShoulderRz, limbBlend);
+    setBoneDeltaEuler('左腕', lArmRx, lArmRy, lArmRz, limbBlend);
+    setBoneDeltaEuler('右腕', rArmRx, rArmRy, rArmRz, limbBlend);
+    setBoneDeltaEuler('左ひじ', lElbowRx, lElbowRy, lElbowRz, limbBlend);
+    setBoneDeltaEuler('右ひじ', rElbowRx, rElbowRy, rElbowRz, limbBlend);
+    setBoneDeltaEuler('左手首', lWristRx, lWristRy, lWristRz, limbBlend);
+    setBoneDeltaEuler('右手首', rWristRx, rWristRy, rWristRz, limbBlend);
 
-    setBoneDeltaEuler('左足', lLegRx, lLegRy, lLegRz, blend);
-    setBoneDeltaEuler('右足', rLegRx, rLegRy, rLegRz, blend);
-    setBoneDeltaEuler('左ひざ', lKneeRx, 0, 0, blend);
-    setBoneDeltaEuler('右ひざ', rKneeRx, 0, 0, blend);
+    setBoneDeltaEuler('左足', lLegRx, lLegRy, lLegRz, coreBlend);
+    setBoneDeltaEuler('右足', rLegRx, rLegRy, rLegRz, coreBlend);
+    setBoneDeltaEuler('左ひざ', lKneeRx, 0, 0, coreBlend);
+    setBoneDeltaEuler('右ひざ', rKneeRx, 0, 0, coreBlend);
 
-    // Subtle secondary hair / ribbon / skirt sway
-    for (let i = 0; i < rigState.secondaryBones.length; i++) {
-      const sb = rigState.secondaryBones[i];
-      const wave = Math.sin(t * 2.2 + sb.phase) * 3.2;
-      const swayZ = Math.cos(t * 1.7 + sb.phase) * 2.0;
-      tmpEuler.set(wave * DEG, 0, swayZ * DEG, 'YXZ');
-      tmpQuat.setFromEuler(tmpEuler);
-      targetQuat.copy(sb.rest).multiply(tmpQuat);
-      sb.bone.quaternion.slerp(targetQuat, blend * 0.5);
+    // Articulate fingers naturally on both hands
+    applyHandFingers('左', -1, lHandStyle, t, fingerBlend);
+    applyHandFingers('右', 1, rHandStyle, t, fingerBlend);
+
+    // Natural eye saccades (subtle lively gaze shifts counter-tracking head turns)
+    rigState.saccadeTimer -= dt;
+    if (rigState.saccadeTimer <= 0) {
+      rigState.saccadeTimer = 1.6 + Math.random() * 2.6;
+      if (Math.random() < 0.45) {
+        // Return gaze softly to viewer
+        rigState.eyeTargetX = 0;
+        rigState.eyeTargetY = 0;
+      } else {
+        rigState.eyeTargetX = (Math.random() - 0.5) * 7.5;
+        rigState.eyeTargetY = (Math.random() - 0.5) * 4.2;
+      }
     }
+    const eyeBlend = expBlend(16.0, dt);
+    const gazeCompY = clampVal(-headRy * 0.25 + rigState.eyeTargetX, -7.5, 7.5);
+    const gazeCompX = clampVal(-headRx * 0.2 + rigState.eyeTargetY, -4.5, 4.5);
+    rigState.eyeCurX += (gazeCompX - rigState.eyeCurX) * eyeBlend;
+    rigState.eyeCurY += (gazeCompY - rigState.eyeCurY) * eyeBlend;
+    setBoneDeltaEuler('左目', rigState.eyeCurX, rigState.eyeCurY, 0, 1.0);
+    setBoneDeltaEuler('右目', rigState.eyeCurX, rigState.eyeCurY, 0, 1.0);
 
-    // Auto eye blinking every 2.8 - 5.0 seconds
+    // Run 2nd-order spring-damper physics on all hair, twin-tails, ribbons, skirts & sleeves
+    updateDynamicChains(dt, t, windScale, poseBurst);
+
+    // Natural eye blinking with occasional double-blink
     rigState.blinkTimer -= dt;
     if (rigState.blinkTimer <= 0 && rigState.blinkProgress < 0) {
       rigState.blinkProgress = 0;
-      rigState.blinkTimer = 2.8 + Math.random() * 2.4;
+      if (rigState.doubleBlinkPending) {
+        rigState.doubleBlinkPending = false;
+        rigState.blinkTimer = 2.6 + Math.random() * 2.8;
+      } else if (Math.random() < 0.22) {
+        rigState.doubleBlinkPending = true;
+        rigState.blinkTimer = 0.24;
+      } else {
+        rigState.blinkTimer = 2.4 + Math.random() * 2.8;
+      }
     }
     let blinkWeight = 0;
     if (rigState.blinkProgress >= 0) {
-      rigState.blinkProgress += dt * 7.5;
+      rigState.blinkProgress += dt * 9.2;
       if (rigState.blinkProgress >= Math.PI) {
         rigState.blinkProgress = -1;
         blinkWeight = 0;
       } else {
-        blinkWeight = Math.sin(rigState.blinkProgress);
+        // Fast close, silky open curve
+        const s = Math.sin(rigState.blinkProgress);
+        blinkWeight = s * s;
       }
     }
 
-    setMorphWeight(rigState.morphs.blink, winkTarget > 0.1 ? 0 : blinkWeight, 0.55);
-    setMorphWeight(rigState.morphs.smile, smileTarget, blend);
-    setMorphWeight(rigState.morphs.wink, winkTarget, blend);
+    setMorphWeight(rigState.morphs.blink, winkTarget > 0.1 ? 0 : blinkWeight, expBlend(24, dt));
+    setMorphWeight(rigState.morphs.smile, smileTarget, morphBlend);
+    setMorphWeight(rigState.morphs.wink, winkTarget, morphBlend);
 
     // Real-time lip-sync mouth animation when voice is playing
     if (isSpeaking) {
@@ -618,17 +1110,19 @@
       const aW = Math.max(0, Math.sin(speakTime * 9.0)) * env * 0.78;
       const oW = Math.max(0, Math.sin(speakTime * 7.2 + 1.8)) * env * 0.52;
       const iW = Math.max(0, Math.sin(speakTime * 13.0 + 3.1)) * env * 0.35;
-      setMorphWeight(rigState.morphs.a, aW, 0.45);
-      setMorphWeight(rigState.morphs.o, oW, 0.45);
-      setMorphWeight(rigState.morphs.i, iW, 0.45);
-      setMorphWeight(rigState.morphs.e, 0, 0.35);
-      setMorphWeight(rigState.morphs.u, 0, 0.35);
+      const lipBlend = expBlend(22, dt);
+      setMorphWeight(rigState.morphs.a, aW, lipBlend);
+      setMorphWeight(rigState.morphs.o, oW, lipBlend);
+      setMorphWeight(rigState.morphs.i, iW, lipBlend);
+      setMorphWeight(rigState.morphs.e, 0, lipBlend);
+      setMorphWeight(rigState.morphs.u, 0, lipBlend);
     } else {
-      setMorphWeight(rigState.morphs.a, 0, 0.35);
-      setMorphWeight(rigState.morphs.i, 0, 0.35);
-      setMorphWeight(rigState.morphs.u, 0, 0.35);
-      setMorphWeight(rigState.morphs.e, 0, 0.35);
-      setMorphWeight(rigState.morphs.o, 0, 0.35);
+      const closeBlend = expBlend(14, dt);
+      setMorphWeight(rigState.morphs.a, 0, closeBlend);
+      setMorphWeight(rigState.morphs.i, 0, closeBlend);
+      setMorphWeight(rigState.morphs.u, 0, closeBlend);
+      setMorphWeight(rigState.morphs.e, 0, closeBlend);
+      setMorphWeight(rigState.morphs.o, 0, closeBlend);
     }
   }
 
@@ -686,6 +1180,11 @@
     controls.update();
 
     const boneCount = isPMX ? setupProceduralRig(root) : 0;
+    const dynamicChainsCount = rigState ? rigState.dynamicChains.length : 0;
+    const dynamicBonesCount = rigState ? rigState.dynamicBoneCount : 0;
+    if (isPMX && rigState) {
+      console.log('Rig ready: bones=' + boneCount + ', dynamicChains=' + dynamicChainsCount + ', dynamicBones=' + dynamicBonesCount);
+    }
     const animList = isPMX && boneCount > 0
       ? ['自然待机', '热情挥手', '战斗准备', '优雅展示']
       : clips.map((c, idx) => c.name || ('Clip ' + (idx + 1)));
@@ -695,6 +1194,8 @@
       triangles: Math.round(triangleCount),
       materials: matSet.size,
       bones: boneCount,
+      dynamicChains: dynamicChainsCount,
+      dynamicBones: dynamicBonesCount,
       animations: animList
     };
   }
@@ -947,10 +1448,15 @@
     },
 
     setPose(poseNameOrIndex) {
+      let nextPose = currentPoseName;
       if (typeof poseNameOrIndex === 'number') {
-        currentPoseName = POSE_KEYS[poseNameOrIndex % POSE_KEYS.length] || 'idle';
+        nextPose = POSE_KEYS[poseNameOrIndex % POSE_KEYS.length] || 'idle';
       } else if (POSE_KEYS.includes(poseNameOrIndex)) {
-        currentPoseName = poseNameOrIndex;
+        nextPose = poseNameOrIndex;
+      }
+      if (nextPose !== currentPoseName) {
+        currentPoseName = nextPose;
+        poseTransitionAge = 0;
       }
       animPlaying = true;
     },
@@ -998,7 +1504,11 @@
 
     playAnimation(index) {
       if (rigState) {
-        currentPoseName = POSE_KEYS[index % POSE_KEYS.length] || 'idle';
+        const nextPose = POSE_KEYS[index % POSE_KEYS.length] || 'idle';
+        if (nextPose !== currentPoseName) {
+          currentPoseName = nextPose;
+          poseTransitionAge = 0;
+        }
         animPlaying = true;
         return;
       }
@@ -1032,6 +1542,16 @@
     syncViewportSize();
     const dt = Math.min(clock.getDelta(), 0.05);
     controls.update();
+
+    // Measure camera orbit velocity so swiping/rotating gently ruffles hair & cloth
+    const az = controls.getAzimuthalAngle ? controls.getAzimuthalAngle() : 0;
+    let dAz = az - prevCamAzimuth;
+    if (dAz > Math.PI) dAz -= Math.PI * 2;
+    if (dAz < -Math.PI) dAz += Math.PI * 2;
+    prevCamAzimuth = az;
+    const rawSpin = dt > 0.002 ? clampVal(dAz / dt, -5, 5) : 0;
+    camSpinImpulse += (rawSpin - camSpinImpulse) * expBlend(8.0, dt);
+
     if (rigState) updateProceduralRig(dt);
     if (mixer && animPlaying) mixer.update(dt);
     particles.rotation.y += dt * 0.14;

@@ -136,6 +136,8 @@ private data class ViewerLoadedStats(
     val triangles: Int = 0,
     val materials: Int = 0,
     val bones: Int = 0,
+    val dynamicChains: Int = 0,
+    val dynamicBones: Int = 0,
     val animations: List<String> = emptyList()
 )
 
@@ -402,10 +404,13 @@ fun Model3DViewerDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         val subtitle = buildString {
-                            append(activeBound?.let { "${it.sourceLabel} (${it.format.uppercase()})" } ?: "全息 3D 立牌预览")
-                            loadedStats?.let { s ->
-                                if (s.triangles > 0) append(" · ${formatCount(s.triangles)} 面")
-                                if (s.bones > 0) append(" · ${s.bones} 骨骼")
+                            val s = loadedStats
+                            if (s != null && s.triangles > 0) {
+                                append("${formatCount(s.triangles)}面")
+                                if (s.bones > 0) append(" · ${s.bones}骨")
+                                if (s.dynamicBones > 0) append(" · ${s.dynamicBones}动骨")
+                            } else {
+                                append(activeBound?.let { "${it.sourceLabel} (${it.format.uppercase()})" } ?: "全息 3D 立牌预览")
                             }
                         }
                         Text(

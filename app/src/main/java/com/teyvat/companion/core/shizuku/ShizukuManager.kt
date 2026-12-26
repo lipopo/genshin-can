@@ -90,6 +90,21 @@ interface ShizukuExecutor {
     suspend fun readTextFile(path: String, maxBytes: Int = 256 * 1024): String
     suspend fun listDir(path: String): List<RemoteFileEntry>
     suspend fun copyFile(srcPath: String, dstPath: String): Boolean
+    suspend fun gamepadConnect(): Boolean = false
+    suspend fun gamepadDisconnect() {}
+    suspend fun gamepadIsConnected(): Boolean = false
+    suspend fun gamepadSetState(
+        lx: Float = 0f,
+        ly: Float = 0f,
+        rx: Float = 0f,
+        ry: Float = 0f,
+        lt: Float = 0f,
+        rt: Float = 0f,
+        dpad: Int = UhidVirtualGamepad.DPAD_CENTER,
+        buttonsMask: Int = 0
+    ): Boolean = false
+    suspend fun gamepadReset(): Boolean = false
+    suspend fun captureScreenBase64Jpeg(maxWidth: Int = 960, quality: Int = 78): String = ""
 }
 
 class ShizukuManager(private val context: Context) : ShizukuExecutor {
@@ -303,6 +318,46 @@ class ShizukuManager(private val context: Context) : ShizukuExecutor {
     override suspend fun copyFile(srcPath: String, dstPath: String): Boolean = withContext(Dispatchers.IO) {
         val svc = ensureService() ?: return@withContext false
         runCatching { svc.copyFile(srcPath, dstPath) }.getOrDefault(false)
+    }
+
+    override suspend fun gamepadConnect(): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureService() ?: return@withContext false
+        runCatching { svc.gamepadConnect() }.getOrDefault(false)
+    }
+
+    override suspend fun gamepadDisconnect() = withContext(Dispatchers.IO) {
+        val svc = ensureService() ?: return@withContext
+        runCatching { svc.gamepadDisconnect() }
+        Unit
+    }
+
+    override suspend fun gamepadIsConnected(): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureService() ?: return@withContext false
+        runCatching { svc.gamepadIsConnected() }.getOrDefault(false)
+    }
+
+    override suspend fun gamepadSetState(
+        lx: Float,
+        ly: Float,
+        rx: Float,
+        ry: Float,
+        lt: Float,
+        rt: Float,
+        dpad: Int,
+        buttonsMask: Int
+    ): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureService() ?: return@withContext false
+        runCatching { svc.gamepadSetState(lx, ly, rx, ry, lt, rt, dpad, buttonsMask) }.getOrDefault(false)
+    }
+
+    override suspend fun gamepadReset(): Boolean = withContext(Dispatchers.IO) {
+        val svc = ensureService() ?: return@withContext false
+        runCatching { svc.gamepadReset() }.getOrDefault(false)
+    }
+
+    override suspend fun captureScreenBase64Jpeg(maxWidth: Int, quality: Int): String = withContext(Dispatchers.IO) {
+        val svc = ensureService() ?: return@withContext ""
+        runCatching { svc.captureScreenBase64Jpeg(maxWidth, quality).orEmpty() }.getOrDefault("")
     }
 
     fun shutdown() {

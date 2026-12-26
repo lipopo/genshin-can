@@ -1,0 +1,554 @@
+package com.teyvat.companion.core.shizuku
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.teyvat.companion.MainActivity
+import com.teyvat.companion.TeyvatApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/**
+ * System-level Floating Ball & Quick Command Panel (`SYSTEM_ALERT_WINDOW`) that stays on top of
+ * Genshin Impact so the player can launch Daily Routines, Smart Navigation, Autonomous Combat,
+ * Auto-Loot/Dialog, Touch->Gamepad Switching, or Emergency Stop in one tap without switching apps.
+ */
+class FloatingAgentOverlayService : Service() {
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var params: WindowManager.LayoutParams
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var ballView: TextView
+    private lateinit var panelView: LinearLayout
+
+    // Live panel widgets updated from AgentWorkflowBrain.snapshot
+    private lateinit var tvStateBadge: TextView
+    private lateinit var tvSpecialist: TextView
+    private lateinit var tvStatusLine: TextView
+    private lateinit var tvTelemetry: TextView
+    private lateinit var tvStats: TextView
+    private lateinit var tvLogs: TextView
+    private lateinit var btnToggleCombat: TextView
+    private lateinit var btnToggleLoot: TextView
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var expanded = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        _isRunning.value = true
+        startForegroundCompat()
+
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            },
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(18)
+            y = dp(160)
+        }
+
+        rootContainer = FrameLayout(this)
+        ballView = buildBallView()
+        panelView = buildPanelView()
+        panelView.visibility = View.GONE
+
+        rootContainer.addView(ballView)
+        rootContainer.addView(panelView)
+        windowManager.addView(rootContainer, params)
+
+        observeBrainState()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_EXPAND -> setExpanded(true)
+            ACTION_COLLAPSE -> setExpanded(false)
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        _isRunning.value = false
+        uiScope.cancel()
+        runCatching {
+            if (::rootContainer.isInitialized) {
+                windowManager.removeView(rootContainer)
+            }
+        }
+        super.onDestroy()
+    }
+
+    private fun brain(): AgentWorkflowBrain =
+        (application as TeyvatApp).container.agentWorkflowBrain
+
+    private fun observeBrainState() {
+        uiScope.launch {
+            brain().snapshot.collect { snap ->
+                updateBallAppearance(snap)
+                updatePanelWidgets(snap)
+            }
+        }
+    }
+
+    private fun setExpanded(expand: Boolean) {
+        expanded = expand
+        ballView.visibility = if (expand) View.GONE else View.VISIBLE
+        panelView.visibility = if (expand) View.VISIBLE else View.GONE
+        // Keep panel comfortably inside visible screen bounds
+        val dm = resources.displayMetrics
+        if (expand) {
+            val panelW = dp(336)
+            val panelH = dp(410)
+            params.x = params.x.coerceIn(dp(12), (dm.widthPixels - panelW - dp(12)).coerceAtLeast(dp(12)))
+            params.y = params.y.coerceIn(dp(24), (dm.heightPixels - panelH - dp(24)).coerceAtLeast(dp(24)))
+        }
+        runCatching { windowManager.updateViewLayout(rootContainer, params) }
+    }
+
+    private fun buildBallView(): TextView {
+        val size = dp(56)
+        return TextView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(size, size)
+            gravity = Gravity.CENTER
+            text = "JEV"
+            setTextColor(Color.parseColor("#F5DFB0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = circleDrawable("#E8141A29", "#E6C27A", dp(2))
+            elevation = dp(8).toFloat()
+
+            var downRawX = 0f
+            var downRawY = 0f
+            var startX = 0
+            var startY = 0
+            var moved = false
+
+            setOnTouchListener { _, ev ->
+                when (ev.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        startX = params.x
+                        startY = params.y
+                        moved = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (ev.rawX - downRawX).toInt()
+                        val dy = (ev.rawY - downRawY).toInt()
+                        if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                        params.x = startX + dx
+                        params.y = startY + dy
+                        runCatching { windowManager.updateViewLayout(rootContainer, params) }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (!moved) {
+                            setExpanded(true)
+                        } else {
+                            // Snap ball neatly to left or right edge
+                            val dm = resources.displayMetrics
+                            params.x = if (params.x + size / 2 < dm.widthPixels / 2) {
+                                dp(12)
+                            } else {
+                                (dm.widthPixels - size - dp(12)).coerceAtLeast(dp(12))
+                            }
+                            params.y = params.y.coerceIn(dp(36), (dm.heightPixels - size - dp(36)).coerceAtLeast(dp(36)))
+                            runCatching { windowManager.updateViewLayout(rootContainer, params) }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun buildPanelView(): LinearLayout {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(dp(336), FrameLayout.LayoutParams.WRAP_CONTENT)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundRectDrawable("#EC121724", "#D4B06A", dp(1), dp(16))
+            elevation = dp(12).toFloat()
+        }
+
+        // 1. Draggable Header Bar
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val title = TextView(this).apply {
+            text = "✦ Teyvat Agent"
+            setTextColor(Color.parseColor("#F4DC9F"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvStateBadge = TextView(this).apply {
+            text = "待机"
+            setTextColor(Color.parseColor("#D9E8FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            background = roundRectDrawable("#263A5E", "#5C8AE6", dp(1), dp(8))
+        }
+        val btnMin = makeIconPill("收起", "#252D40", "#DCE4F5") { setExpanded(false) }
+        val btnClose = makeIconPill("✕", "#3B1F26", "#FF98A0") {
+            brain().stop("关闭悬浮球")
+            stopSelf()
+        }
+        header.addView(title)
+        header.addView(tvStateBadge)
+        header.addView(hSpace(dp(5)))
+        header.addView(btnMin)
+        header.addView(hSpace(dp(4)))
+        header.addView(btnClose)
+        attachDragHandle(header)
+        panel.addView(header)
+        panel.addView(vSpace(dp(6)))
+
+        // 2. Live Brain / Specialist Telemetry Box
+        val infoBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            background = roundRectDrawable("#991B2336", "#334366", dp(1), dp(10))
+        }
+        tvSpecialist = TextView(this).apply {
+            text = "大脑：待机"
+            setTextColor(Color.parseColor("#7BE0B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        tvStatusLine = TextView(this).apply {
+            text = "点击下方按钮在游戏内一键接管"
+            setTextColor(Color.parseColor("#E8EEF8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 2
+        }
+        tvTelemetry = TextView(this).apply {
+            text = "GPS: -- | 3D视觉: --"
+            setTextColor(Color.parseColor("#9FB4D6"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 2
+        }
+        tvStats = TextView(this).apply {
+            text = "步数:0 | 战斗:0 | 拾取:0 | 自愈:0"
+            setTextColor(Color.parseColor("#E6C27A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        }
+        infoBox.addView(tvSpecialist)
+        infoBox.addView(tvStatusLine)
+        infoBox.addView(tvTelemetry)
+        infoBox.addView(tvStats)
+        panel.addView(infoBox)
+        panel.addView(vSpace(dp(7)))
+
+        // 3. Quick Action 2x3 Button Grid
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(makeActionBtn("✦ 一键日常", "#B8862D", "#121520") {
+            brain().startMission(AgentMissionType.DAILY_FULL_ROUTINE)
+        })
+        row1.addView(hSpace(dp(6)))
+        row1.addView(makeActionBtn("🗺 智能跑图", "#1E4B6E", "#E8F4FF") {
+            brain().startMission(AgentMissionType.SMART_NAVIGATE)
+        })
+        row1.addView(hSpace(dp(6)))
+        row1.addView(makeActionBtn("⚔ 自主战斗", "#6E2331", "#FFE8EC") {
+            brain().startMission(AgentMissionType.COMBAT_SPECIALIST)
+        })
+        panel.addView(row1)
+        panel.addView(vSpace(dp(6)))
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(makeActionBtn("✋ 拾取对话", "#245447", "#E6FFF6") {
+            brain().startMission(AgentMissionType.LOOT_AND_DIALOG)
+        })
+        row2.addView(hSpace(dp(6)))
+        row2.addView(makeActionBtn("🎮 切手柄", "#3A3268", "#EFEAFF") {
+            brain().startMission(AgentMissionType.SWITCH_TO_GAMEPAD)
+        })
+        row2.addView(hSpace(dp(6)))
+        row2.addView(makeActionBtn("■ 急停", "#B82936", "#FFFFFF") {
+            brain().stop("悬浮球一键急停")
+        })
+        panel.addView(row2)
+        panel.addView(vSpace(dp(6)))
+
+        // 4. Feature Toggle Strip
+        val toggleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnToggleCombat = makeToggleChip("✓ 遇怪自动战斗") {
+            val cur = brain().snapshot.value.autoCombatEnabled
+            brain().setAutoCombatEnabled(!cur)
+        }
+        btnToggleLoot = makeToggleChip("✓ 自动拾取[X]") {
+            val cur = brain().snapshot.value.autoLootEnabled
+            brain().setAutoLootEnabled(!cur)
+        }
+        toggleRow.addView(btnToggleCombat, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        toggleRow.addView(hSpace(dp(6)))
+        toggleRow.addView(btnToggleLoot, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(toggleRow)
+        panel.addView(vSpace(dp(6)))
+
+        // 5. Compact Live Log Box
+        val logScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76))
+            background = roundRectDrawable("#800C101B", "#26324B", dp(1), dp(8))
+            setPadding(dp(7), dp(5), dp(7), dp(5))
+        }
+        tvLogs = TextView(this).apply {
+            text = "等待任务指令..."
+            setTextColor(Color.parseColor("#B5C4DC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.MONOSPACE
+        }
+        logScroll.addView(tvLogs)
+        panel.addView(logScroll)
+
+        return panel
+    }
+
+    private fun updateBallAppearance(snap: AgentBrainSnapshot) {
+        val (label, strokeHex, textHex) = when {
+            !snap.running -> Triple("JEV", "#E6C27A", "#F5DFB0")
+            snap.specialist == ActiveSpecialist.COMBAT -> Triple("战斗", "#FF5C6C", "#FFD6DA")
+            snap.specialist == ActiveSpecialist.UI_INTERACTION -> Triple("UI", "#FFB84D", "#FFE8C2")
+            snap.specialist == ActiveSpecialist.TRAVERSAL_JEV -> Triple("跑图", "#38D39F", "#C8FFEE")
+            else -> Triple("运行", "#5CA8FF", "#DCEBFF")
+        }
+        ballView.text = label
+        ballView.setTextColor(Color.parseColor(textHex))
+        ballView.background = circleDrawable("#EB141A29", strokeHex, dp(2))
+    }
+
+    private fun updatePanelWidgets(snap: AgentBrainSnapshot) {
+        tvStateBadge.text = snap.screenState.labelZh
+        tvSpecialist.text = "当前：${snap.specialist.labelZh} · ${snap.currentStepTitle}"
+        tvStatusLine.text = snap.statusLine
+        val tele = buildString {
+            append("GPS: ").append(snap.gpsText)
+            if (snap.vision3dText != "--") append("\n3D: ").append(snap.vision3dText)
+            if (snap.jevTelemetry != "--") append("\n策略: ").append(snap.jevTelemetry)
+        }
+        tvTelemetry.text = tele
+        tvStats.text = "步:${snap.ticksExecuted} | 战:${snap.combatEncounters} | 拾:${snap.lootInteractions} | 愈:${snap.uiRecoveries} | 手柄:${if (snap.gamepadConnected) "连" else "未"}"
+
+        btnToggleCombat.text = if (snap.autoCombatEnabled) "✓ 遇怪自动战" else "✕ 仅避怪不打"
+        btnToggleCombat.background = roundRectDrawable(
+            if (snap.autoCombatEnabled) "#24473A" else "#2A2E3B",
+            if (snap.autoCombatEnabled) "#4BD6A0" else "#4C556A",
+            dp(1),
+            dp(8)
+        )
+        btnToggleLoot.text = if (snap.autoLootEnabled) "✓ 自动拾取[X]" else "✕ 关闭拾取"
+        btnToggleLoot.background = roundRectDrawable(
+            if (snap.autoLootEnabled) "#24473A" else "#2A2E3B",
+            if (snap.autoLootEnabled) "#4BD6A0" else "#4C556A",
+            dp(1),
+            dp(8)
+        )
+        tvLogs.text = if (snap.recentLogs.isEmpty()) "等待任务指令..." else snap.recentLogs.take(5).joinToString("\n")
+    }
+
+    private fun attachDragHandle(handle: View) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        handle.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    startX = params.x
+                    startY = params.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = startX + (ev.rawX - downX).toInt()
+                    params.y = startY + (ev.rawY - downY).toInt()
+                    runCatching { windowManager.updateViewLayout(rootContainer, params) }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun makeActionBtn(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(fgHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            background = roundRectDrawable(bgHex, "#55FFFFFF", dp(1), dp(9))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeIconPill(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(fgHex))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = roundRectDrawable(bgHex, "#44FFFFFF", dp(1), dp(8))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeToggleChip(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E3F5ED"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            background = roundRectDrawable("#24473A", "#4BD6A0", dp(1), dp(8))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun circleDrawable(fillHex: String, strokeHex: String, strokePx: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Color.parseColor(fillHex))
+        setStroke(strokePx, Color.parseColor(strokeHex))
+    }
+
+    private fun roundRectDrawable(fillHex: String, strokeHex: String, strokePx: Int, radiusPx: Int) =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx.toFloat()
+            setColor(Color.parseColor(fillHex))
+            setStroke(strokePx, Color.parseColor(strokeHex))
+        }
+
+    private fun hSpace(px: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(px, 1) }
+    private fun vSpace(px: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, px) }
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun startForegroundCompat() {
+        val channelId = "teyvat_floating_agent"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(channelId) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, "Teyvat Agent 悬浮球", NotificationManager.IMPORTANCE_LOW)
+                )
+            }
+        }
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notif = builder
+            .setContentTitle("Teyvat Agent 悬浮球运行中")
+            .setContentText("可在原神内一键启动日常、跑图、自主战斗与拾取")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .build()
+        startForeground(1042, notif)
+    }
+
+    companion object {
+        const val ACTION_START = "com.teyvat.companion.action.OVERLAY_START"
+        const val ACTION_STOP = "com.teyvat.companion.action.OVERLAY_STOP"
+        const val ACTION_EXPAND = "com.teyvat.companion.action.OVERLAY_EXPAND"
+        const val ACTION_COLLAPSE = "com.teyvat.companion.action.OVERLAY_COLLAPSE"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+        fun canDrawOverlays(context: Context): Boolean =
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+
+        fun buildOverlayPermissionIntent(context: Context): Intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        fun start(context: Context, expandInitially: Boolean = false): Boolean {
+            if (!canDrawOverlays(context)) return false
+            val intent = Intent(context, FloatingAgentOverlayService::class.java).apply {
+                action = if (expandInitially) ACTION_EXPAND else ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            return true
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, FloatingAgentOverlayService::class.java))
+        }
+    }
+}

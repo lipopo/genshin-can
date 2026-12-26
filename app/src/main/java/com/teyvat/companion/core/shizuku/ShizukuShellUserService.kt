@@ -1,7 +1,9 @@
 package com.teyvat.companion.core.shizuku
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Process
+import android.util.Base64
 import androidx.annotation.Keep
 import org.json.JSONArray
 import org.json.JSONObject
@@ -9,6 +11,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
@@ -26,7 +30,10 @@ class ShizukuShellUserService : IShizukuShellService.Stub {
     @Suppress("UNUSED_PARAMETER")
     constructor(context: Context)
 
+    private val virtualGamepad = UhidVirtualGamepad()
+
     override fun destroy() {
+        runCatching { virtualGamepad.disconnect() }
         exitProcess(0)
     }
 
@@ -157,6 +164,74 @@ class ShizukuShellUserService : IShizukuShellService.Stub {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    override fun gamepadConnect(): Boolean {
+        return runCatching { virtualGamepad.connect() }.getOrDefault(false)
+    }
+
+    override fun gamepadDisconnect() {
+        runCatching { virtualGamepad.disconnect() }
+    }
+
+    override fun gamepadIsConnected(): Boolean = virtualGamepad.isConnected
+
+    override fun gamepadSetState(
+        lx: Float,
+        ly: Float,
+        rx: Float,
+        ry: Float,
+        lt: Float,
+        rt: Float,
+        dpad: Int,
+        buttonsMask: Int
+    ): Boolean {
+        return runCatching {
+            virtualGamepad.setState(lx, ly, rx, ry, lt, rt, dpad, buttonsMask)
+        }.getOrDefault(false)
+    }
+
+    override fun gamepadReset(): Boolean {
+        return runCatching { virtualGamepad.reset() }.getOrDefault(false)
+    }
+
+    override fun captureScreenBase64Jpeg(maxWidth: Int, quality: Int): String {
+        return runCatching {
+            val jpeg = captureFastJpeg(maxWidth.coerceIn(320, 1920), quality.coerceIn(40, 95))
+            if (jpeg.isEmpty()) "" else Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        }.getOrDefault("")
+    }
+
+    internal fun captureFastJpeg(maxWidth: Int, quality: Int): ByteArray {
+        val process = ProcessBuilder("/system/bin/screencap").start()
+        val raw = process.inputStream.use { it.readBytes() }
+        process.waitFor(5, TimeUnit.SECONDS)
+        if (raw.size < 16) return ByteArray(0)
+        val hdr = ByteBuffer.wrap(raw, 0, 12).order(ByteOrder.LITTLE_ENDIAN)
+        val w = hdr.int
+        val h = hdr.int
+        if (w <= 0 || h <= 0) return ByteArray(0)
+        val pixelBytes = w * h * 4
+        // Android screencap raw header is 12 bytes (Android <=13) or 16 bytes (Android 14+ with colorSpace)
+        val headerOffset = when {
+            raw.size >= 16 + pixelBytes -> 16
+            raw.size >= 12 + pixelBytes -> 12
+            else -> return ByteArray(0)
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, headerOffset, pixelBytes))
+        val scaled = if (w > maxWidth) {
+            val dstH = (h.toLong() * maxWidth / w).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(bmp, maxWidth, dstH, true).also {
+                if (it !== bmp) bmp.recycle()
+            }
+        } else {
+            bmp
+        }
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        scaled.recycle()
+        return out.toByteArray()
     }
 
     private fun copyCapped(input: java.io.InputStream, out: ByteArrayOutputStream, maxBytes: Int) {

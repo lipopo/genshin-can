@@ -7,7 +7,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.teyvat.companion.AppContainer
 import com.teyvat.companion.core.crypto.SaltConfig
+import com.teyvat.companion.core.shizuku.CuratedResourceSpot
+import com.teyvat.companion.core.shizuku.GuidedNavigationProgress
+import com.teyvat.companion.core.shizuku.NavPoint
+import com.teyvat.companion.core.shizuku.NavigationPlan
 import com.teyvat.companion.core.shizuku.ShizukuStatus
+import com.teyvat.companion.core.shizuku.TeyvatNavAnchor
 import com.teyvat.companion.data.api.CaptchaRequiredException
 import com.teyvat.companion.data.api.DailyNoteData
 import com.teyvat.companion.data.api.QrPollResult
@@ -19,8 +24,10 @@ import com.teyvat.companion.data.repository.AutomationLogEntry
 import com.teyvat.companion.data.repository.BoundModel3D
 import com.teyvat.companion.data.repository.DeviceDiagnostics
 import com.teyvat.companion.data.repository.GenshinClientInfo
+import com.teyvat.companion.data.repository.JevTraversalStepReport
 import com.teyvat.companion.data.repository.ShizukuAutomationRepository
 import com.teyvat.companion.data.repository.StoryTapConfig
+import com.teyvat.companion.data.repository.TeyvatMapMetaSummary
 import com.teyvat.companion.data.repository.TurboLaunchOptions
 import com.teyvat.companion.domain.BannerSummary
 import com.teyvat.companion.domain.GachaAnalyzer
@@ -85,12 +92,27 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     val detectedGenshinClients: StateFlow<List<GenshinClientInfo>> = container.shizukuRepository.detectedClients
     val shizukuTurboActive: StateFlow<Boolean> = container.shizukuRepository.turboActive
     val shizukuKeepAliveActive: StateFlow<Boolean> = container.shizukuRepository.keepAliveActive
+    val shizukuGamepadConnected: StateFlow<Boolean> = container.shizukuRepository.gamepadConnected
 
     private val _deviceDiagnostics = MutableStateFlow<DeviceDiagnostics?>(null)
     val deviceDiagnostics: StateFlow<DeviceDiagnostics?> = _deviceDiagnostics.asStateFlow()
 
     private val _storyTapProgress = MutableStateFlow<Pair<Int, Int>?>(null)
     val storyTapProgress: StateFlow<Pair<Int, Int>?> = _storyTapProgress.asStateFlow()
+
+    private val _jevTraversalReport = MutableStateFlow<JevTraversalStepReport?>(null)
+    val jevTraversalReport: StateFlow<JevTraversalStepReport?> = _jevTraversalReport.asStateFlow()
+
+    private val _guidedNavProgress = MutableStateFlow<GuidedNavigationProgress?>(null)
+    val guidedNavProgress: StateFlow<GuidedNavigationProgress?> = _guidedNavProgress.asStateFlow()
+
+    val navAnchorPresets: List<TeyvatNavAnchor> by lazy {
+        container.shizukuRepository.getOrLoadNavigationPlanner().featuredPresets()
+    }
+
+    val teyvatMapMetaSummary: TeyvatMapMetaSummary by lazy {
+        container.shizukuRepository.loadMapMetaSummary()
+    }
 
     private val _selectedBanner = MutableStateFlow("301")
     val selectedBanner: StateFlow<String> = _selectedBanner.asStateFlow()
@@ -118,6 +140,8 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
 
     private var qrPollJob: Job? = null
     private var storyTapJob: Job? = null
+    private var jevTraversalJob: Job? = null
+    private var guidedNavJob: Job? = null
     private var autoRefreshedUid: String? = null
 
     init {
@@ -636,6 +660,151 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
         container.shizukuRepository.clearLogs()
     }
 
+    fun connectVirtualGamepadViaShizuku() {
+        runBusy("正在通过 Shizuku /dev/uhid 注册虚拟 Xbox 手柄...") {
+            container.shizukuRepository.connectVirtualGamepad()
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("虚拟手柄连接失败：${err.message}") }
+        }
+    }
+
+    fun disconnectVirtualGamepadViaShizuku() {
+        runBusy("正在断开虚拟 Xbox 手柄...") {
+            container.shizukuRepository.disconnectVirtualGamepad()
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("断开失败：${err.message}") }
+        }
+    }
+
+    fun benchmarkShizukuScreenCap() {
+        runBusy("正在测试视觉闭环高速采帧...") {
+            container.shizukuRepository.captureLiveFrame(maxWidth = 1280, quality = 80)
+                .onSuccess { sample ->
+                    notify("采帧成功：${sample.approxBytes / 1024} KB / ${sample.captureMs}ms")
+                }
+                .onFailure { err -> notify("采帧失败：${err.message}") }
+        }
+    }
+
+    fun runGamepadTraversalDemoViaShizuku(packageName: String) {
+        runBusy("正在切入原神并执行虚拟手柄跑图演示...") {
+            container.shizukuRepository.runGamepadTraversalDemo(packageName)
+                .onSuccess { msg -> notify(msg) }
+                .onFailure { err -> notify("演示失败：${err.message}") }
+        }
+    }
+
+    fun startJevAutonomousTraversal(packageName: String, maxSteps: Int = 30) {
+        jevTraversalJob?.cancel()
+        jevTraversalJob = viewModelScope.launch {
+            try {
+                container.shizukuRepository.runAutonomousJevTraversal(
+                    packageName = packageName,
+                    maxSteps = maxSteps
+                ) { report ->
+                    _jevTraversalReport.value = report
+                }.onSuccess { done ->
+                    notify("Jev 视觉自主跑图完成（共执行 $done 步）")
+                }.onFailure { err ->
+                    notify("Jev 自主跑图失败：${err.message}")
+                }
+            } catch (ce: CancellationException) {
+                notify("已停止 Jev 自主跑图")
+                throw ce
+            } finally {
+                _jevTraversalReport.value = null
+            }
+        }
+    }
+
+    fun stopJevAutonomousTraversal() {
+        jevTraversalJob?.cancel()
+        jevTraversalJob = null
+        _jevTraversalReport.value = null
+    }
+
+    fun resourceSpotForAnchor(anchor: TeyvatNavAnchor): CuratedResourceSpot {
+        return container.shizukuRepository.resourceSpotForAnchor(anchor)
+    }
+
+    fun availableResourceTypes(): List<String> = container.shizukuRepository.availableResourceTypes()
+
+    fun previewFarmingRoute(
+        resourceName: String,
+        startPos: NavPoint,
+        maxStops: Int = 3,
+        preferUnderground: Boolean = false
+    ): List<NavigationPlan> = container.shizukuRepository.previewFarmingRoute(
+        resourceName = resourceName,
+        startPos = startPos,
+        maxStops = maxStops,
+        preferUnderground = preferUnderground
+    )
+
+    fun previewNavigationPlan(
+        startPos: NavPoint,
+        targetPos: NavPoint,
+        targetLabel: String,
+        lockedAnchorIds: Set<Int> = emptySet(),
+        pinTargetOnMap: Boolean = false,
+        noTeleportOverland: Boolean = false
+    ): NavigationPlan {
+        return container.shizukuRepository.previewNavigationPlan(
+            startPos = startPos,
+            targetPos = targetPos,
+            targetLabel = targetLabel,
+            lockedAnchorIds = lockedAnchorIds,
+            pinTargetOnMap = pinTargetOnMap,
+            noTeleportOverland = noTeleportOverland
+        )
+    }
+
+    fun startPointToPointNavigation(
+        packageName: String,
+        startPos: NavPoint,
+        targetPos: NavPoint,
+        targetLabel: String,
+        lockedAnchorIds: Set<Int> = emptySet(),
+        placeMapPinFirst: Boolean = false,
+        noTeleportOverland: Boolean = false,
+        relocalizeIntervalSteps: Int = 0,
+        maxRunSteps: Int = 45
+    ) {
+        guidedNavJob?.cancel()
+        guidedNavJob = viewModelScope.launch {
+            try {
+                container.shizukuRepository.runPointToPointNavigation(
+                    packageName = packageName,
+                    currentPos = startPos,
+                    targetPos = targetPos,
+                    targetLabel = targetLabel,
+                    lockedAnchorIds = lockedAnchorIds,
+                    placeMapPinFirst = placeMapPinFirst,
+                    noTeleportOverland = noTeleportOverland,
+                    relocalizeIntervalSteps = relocalizeIntervalSteps,
+                    maxRunSteps = maxRunSteps
+                ) { prog ->
+                    _guidedNavProgress.value = prog
+                }.onSuccess { res ->
+                    notify(res.detail)
+                }.onFailure { err ->
+                    notify("定点跑图失败：${err.message}")
+                }
+            } catch (ce: CancellationException) {
+                notify("已停止定点跑图")
+                throw ce
+            } finally {
+                _guidedNavProgress.value = null
+            }
+        }
+    }
+
+    fun stopPointToPointNavigation() {
+        guidedNavJob?.cancel()
+        guidedNavJob = null
+        _guidedNavProgress.value = null
+    }
+
     // --- Settings ---
     fun saveSaltConfig(config: SaltConfig) {
         container.tokenVault.saveSaltConfig(config)
@@ -652,6 +821,8 @@ class MainViewModel(val container: AppContainer) : ViewModel() {
     }
 
     override fun onCleared() {
+        guidedNavJob?.cancel()
+        jevTraversalJob?.cancel()
         storyTapJob?.cancel()
         qrPollJob?.cancel()
         super.onCleared()

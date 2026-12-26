@@ -13,6 +13,8 @@ import com.teyvat.companion.data.repository.AbyssRepository
 import com.teyvat.companion.data.repository.AuthRepository
 import com.teyvat.companion.data.repository.CharacterRepository
 import com.teyvat.companion.data.repository.GachaRepository
+import com.teyvat.companion.core.shizuku.AgentWorkflowBrain
+import com.teyvat.companion.core.shizuku.GenshinFrameFeatureExtractor
 import com.teyvat.companion.core.shizuku.ShizukuManager
 import com.teyvat.companion.data.repository.Model3DRepository
 import com.teyvat.companion.data.repository.ShizukuAutomationRepository
@@ -72,6 +74,18 @@ class AppContainer(app: Application) {
         context = app,
         executor = shizukuManager,
         modelDropDir = model3DRepository.dropImportDir
+    )
+    val agentWorkflowBrain = AgentWorkflowBrain(
+        executor = shizukuManager,
+        featureExtractor = GenshinFrameFeatureExtractor(),
+        traversalPolicyProvider = {
+            requireNotNull(shizukuRepository.getOrLoadJevPolicyPublic()) {
+                "内置 Jev 决策模型缺失"
+            }
+        },
+        visual3dNetProvider = { shizukuRepository.getOrLoadVisual3dNet() },
+        navPlannerProvider = { shizukuRepository.getOrLoadNavigationPlanner() },
+        minimapLocalizerProvider = { shizukuRepository.getOrLoadMinimapLocalizer() }
     )
 }
 
