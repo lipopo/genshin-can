@@ -1069,6 +1069,11 @@ class ShizukuAutomationRepository(
             delay(1400)
 
             val extractor = GenshinFrameFeatureExtractor()
+            val unifiedNavCore = com.teyvat.companion.core.agent.UnifiedNavigationCore(policy)
+            val lease = com.teyvat.companion.core.agent.AgentControlHub.leaseManager.acquire(
+                owner = "AutonomousJevTraversal",
+                missionId = "free_roam:$packageName"
+            )
             var prevLy = 0f
             var prevRx = 0f
             var executed = 0
@@ -1078,69 +1083,105 @@ class ShizukuAutomationRepository(
             recordLog(
                 action = "启动 Jev 视觉自主跑图",
                 success = true,
-                detail = "模型 ${policy.version} 已就绪（原生 Xbox 手柄模式：RB疾跑 / RT战技 / A跳 / X交互），共 $cappedSteps 步"
+                detail = "模型 ${policy.version} 已就绪（统一 UnifiedNavigationCore + 原生 Xbox 手柄），共 $cappedSteps 步"
             )
 
-            for (step in 1..cappedSteps) {
-                val tCap0 = System.currentTimeMillis()
-                val b64 = executor.captureScreenBase64Jpeg(1280, 80)
-                val capMs = System.currentTimeMillis() - tCap0
-                if (b64.isBlank()) {
-                    delay(200)
-                    continue
-                }
-                val jpegBytes = Base64.decode(b64, Base64.DEFAULT)
-                val feat = extractor.extractFromJpeg(jpegBytes, targetBearingNorm = 0f, prevLy = prevLy, prevRx = prevRx)
-                    ?: continue
+            try {
+                for (step in 1..cappedSteps) {
+                    if (!com.teyvat.companion.core.agent.AgentControlHub.leaseManager.isValid(lease)) {
+                        executor.gamepadReset()
+                        break
+                    }
+                    val tCap0 = System.currentTimeMillis()
+                    val b64 = executor.captureScreenBase64Jpeg(1280, 80)
+                    val capMs = System.currentTimeMillis() - tCap0
+                    if (b64.isBlank()) {
+                        executor.gamepadReset()
+                        prevLy = 0f
+                        prevRx = 0f
+                        delay(200)
+                        continue
+                    }
+                    val jpegBytes = Base64.decode(b64, Base64.DEFAULT)
+                    val feat = extractor.extractFromJpeg(jpegBytes, targetBearingNorm = 0f, prevLy = prevLy, prevRx = prevRx)
+                        ?: continue
 
-                val decision = policy.decide(feat)
-                if (feat.isOpenWorld) {
-                    val safeRt = if (feat.lowerDropoffRisk >= 0.13f || feat.isAirborne || feat.isGliding || feat.isClimbing) 0f else decision.nativeRtTrigger
-                    val safeMask = if (feat.isGliding) 0 else decision.nativeButtonsMask
-                    val stepHold = if (decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.DEPLOY_GLIDER || decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.CLIMB_ABORT_DROP) 170L else holdMs
-                    executor.gamepadSetState(
-                        lx = decision.lx,
-                        ly = decision.ly,
-                        rx = decision.rx,
-                        ry = 0f,
-                        lt = 0f,
-                        rt = safeRt,
-                        dpad = UhidVirtualGamepad.DPAD_CENTER,
-                        buttonsMask = safeMask
+                    val headingRad = kotlin.math.atan2(feat.headingSin.toDouble(), feat.headingCos.toDouble())
+                    val pseudoPos = NavPoint(0f, 0f)
+                    val pseudoTarget = NavPoint(
+                        (kotlin.math.cos(headingRad) * 100.0).toFloat(),
+                        (kotlin.math.sin(headingRad) * 100.0).toFloat()
                     )
-                    delay(stepHold)
-                    if (safeRt > 0f || decision.jumpA || decision.interactX || decision.dropOrAttackB) {
+                    val coreDecision = unifiedNavCore.decide(
+                        com.teyvat.companion.core.agent.NavigationCoreInput(
+                            features = feat,
+                            pred3d = null,
+                            pos = pseudoPos,
+                            targetPos = pseudoTarget,
+                            waypoints = listOf(pseudoTarget),
+                            waypointIndex = 0,
+                            terrainGrid = null,
+                            headingRad = headingRad,
+                            yawRateDeg = 0f,
+                            consecutiveBlockedTicks = if (feat.stuckScore > 0.55f) 3 else 0,
+                            localRevisitDensity = 0f,
+                            climbTicks = if (feat.isClimbing) 1 else 0,
+                            swimTicks = if (feat.isSwimming) 1 else 0,
+                            variant = com.teyvat.companion.core.agent.NavigationPolicyVariant.JEV_V8_FULL
+                        )
+                    )
+                    val decision = coreDecision.rawPolicyDecision
+                    val arb = coreDecision.arbitratedProposal
+                    if (feat.isOpenWorld) {
+                        val safeRt = if (feat.lowerDropoffRisk >= 0.13f || feat.isAirborne || feat.isGliding || feat.isClimbing) 0f else arb.rt
+                        val safeMask = if (feat.isGliding) 0 else arb.buttonsMask
+                        val stepHold = if (decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.DEPLOY_GLIDER || decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.CLIMB_ABORT_DROP) 170L else holdMs
                         executor.gamepadSetState(
-                            lx = decision.lx,
-                            ly = decision.ly,
-                            rx = decision.rx,
+                            lx = arb.lx,
+                            ly = arb.ly,
+                            rx = arb.rx,
                             ry = 0f,
                             lt = 0f,
-                            rt = 0f,
+                            rt = safeRt,
                             dpad = UhidVirtualGamepad.DPAD_CENTER,
-                            buttonsMask = if (decision.sprintRb && !feat.isGliding && !feat.isClimbing) UhidVirtualGamepad.BTN_RB else 0
+                            buttonsMask = safeMask
                         )
+                        delay(stepHold)
+                        if (safeRt > 0f || (safeMask and (UhidVirtualGamepad.BTN_A or UhidVirtualGamepad.BTN_X or UhidVirtualGamepad.BTN_B)) != 0) {
+                            executor.gamepadSetState(
+                                lx = arb.lx,
+                                ly = arb.ly,
+                                rx = arb.rx,
+                                ry = 0f,
+                                lt = 0f,
+                                rt = 0f,
+                                dpad = UhidVirtualGamepad.DPAD_CENTER,
+                                buttonsMask = if ((safeMask and UhidVirtualGamepad.BTN_RB) != 0 && !feat.isGliding && !feat.isClimbing) UhidVirtualGamepad.BTN_RB else 0
+                            )
+                        }
+                        prevLy = arb.ly
+                        prevRx = arb.rx
+                    } else {
+                        executor.gamepadReset()
+                        prevLy = 0f
+                        prevRx = 0f
+                        delay(400)
                     }
-                    prevLy = decision.ly
-                    prevRx = decision.rx
-                } else {
-                    executor.gamepadReset()
-                    prevLy = 0f
-                    prevRx = 0f
-                    delay(400)
-                }
 
-                executed = step
-                onStep(
-                    JevTraversalStepReport(
-                        step = step,
-                        maxSteps = cappedSteps,
-                        featureSummary = feat.summary(),
-                        decision = decision,
-                        captureMs = capMs,
-                        extractMs = feat.extractMs
+                    executed = step
+                    onStep(
+                        JevTraversalStepReport(
+                            step = step,
+                            maxSteps = cappedSteps,
+                            featureSummary = feat.summary(),
+                            decision = decision.copy(lx = arb.lx, ly = arb.ly, rx = arb.rx),
+                            captureMs = capMs,
+                            extractMs = feat.extractMs
+                        )
                     )
-                )
+                }
+            } finally {
+                com.teyvat.companion.core.agent.AgentControlHub.leaseManager.release(lease)
             }
 
             executor.gamepadReset()

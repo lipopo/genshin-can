@@ -72,6 +72,8 @@ import com.teyvat.companion.data.db.AccountEntity
 import com.teyvat.companion.domain.QrBitmapGenerator
 import com.teyvat.companion.ui.MainViewModel
 import com.teyvat.companion.ui.QrLoginUiState
+import androidx.compose.material.icons.filled.Science
+import com.teyvat.companion.ui.agent.AgentLabDialog
 import com.teyvat.companion.ui.shizuku.ShizukuAutomationDialog
 import com.teyvat.companion.ui.theme.CelestialGold
 import com.teyvat.companion.ui.theme.LuckyGreen
@@ -91,6 +93,7 @@ fun AccountScreen(vm: MainViewModel) {
     var showUidDialog by remember { mutableStateOf(false) }
     var showSaltDialog by remember { mutableStateOf(false) }
     var showShizukuDialog by remember { mutableStateOf(false) }
+    var showAgentLabDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -261,6 +264,14 @@ fun AccountScreen(vm: MainViewModel) {
                             Spacer(Modifier.width(4.dp))
                             Text("打开自动化中枢")
                         }
+                        OutlinedButton(
+                            onClick = { showAgentLabDialog = true },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("决策实验室")
+                        }
                         if (shizukuStatus.availability == ShizukuAvailability.UNAUTHORIZED) {
                             OutlinedButton(
                                 onClick = { vm.requestShizukuPermission() }
@@ -314,6 +325,17 @@ fun AccountScreen(vm: MainViewModel) {
         ShizukuAutomationDialog(
             vm = vm,
             onDismiss = { showShizukuDialog = false }
+        )
+    }
+
+    if (showAgentLabDialog) {
+        AgentLabDialog(
+            policyProvider = {
+                vm.container.shizukuRepository.getOrLoadJevPolicyPublic()
+                    ?: error("无法加载内置 Jev V8.0-RL 决策模型")
+            },
+            navPlannerProvider = { vm.container.shizukuRepository.getOrLoadNavigationPlanner() },
+            onDismiss = { showAgentLabDialog = false }
         )
     }
 

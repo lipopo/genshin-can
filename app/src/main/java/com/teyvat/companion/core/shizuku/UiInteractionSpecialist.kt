@@ -117,15 +117,11 @@ class UiInteractionSpecialist(
             }
 
             GenshinScreenState.UNKNOWN -> {
-                if (gamepadConnected) {
-                    tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 120L)
-                    delay(350L)
-                    tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 120L)
-                } else {
-                    tapScreenRatio(0.50f, 0.80f)
-                }
-                delay(550L)
-                "尝试退出未知/过渡弹窗"
+                // P0-7 Safety Fix: NEVER press BTN_B (Confirm!) blindly on an UNKNOWN screen,
+                // which could accidentally purchase/consume items or confirm destructive prompts!
+                executor.gamepadReset()
+                delay(600L)
+                "未知界面安全保持静止并重新观察（禁止盲目确认）"
             }
 
             else -> "当前状态无需阻塞处理"

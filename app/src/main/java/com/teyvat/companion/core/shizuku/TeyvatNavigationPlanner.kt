@@ -188,7 +188,11 @@ data class NavigationPlan(
     val requiresSubMapSwitch: Boolean = false,
     val targetSubMapName: String = "提瓦特大地图",
     val requiresLayerSwitchInMap: Boolean = false,
-    val viaPortal: LayerPortalNode? = null
+    val viaPortal: LayerPortalNode? = null,
+    val isFallbackPath: Boolean = false,
+    val pathConfidence: Float = 1.0f,
+    val isFeasible: Boolean = true,
+    val infeasibleReason: String? = null
 ) {
     val estimatedRunSeconds: Int
         get() = (groundRunDistanceUnits / 7.5f).roundToInt().coerceAtLeast(1)
@@ -430,9 +434,31 @@ class TeyvatNavigationPlanner(
         pinTargetOnMap: Boolean = false,
         teleportThresholdUnits: Float = DEFAULT_TELEPORT_THRESHOLD_UNITS,
         teleportCostUnits: Float = DEFAULT_TELEPORT_EQUIV_COST_UNITS,
-        gridCellSize: Float = DEFAULT_GRID_CELL_UNITS
+        gridCellSize: Float = DEFAULT_GRID_CELL_UNITS,
+        allowTeleport: Boolean = teleportThresholdUnits < 500_000f
     ): NavigationPlan {
         val crossSubMap = currentPos.mapId != targetPos.mapId
+        if (crossSubMap && !allowTeleport) {
+            return NavigationPlan(
+                startPos = currentPos,
+                targetPos = targetPos,
+                targetLabel = targetLabel,
+                shouldTeleport = false,
+                teleportAnchor = null,
+                skippedLockedNearest = null,
+                runOrigin = currentPos,
+                waypoints = emptyList(),
+                directDistanceUnits = Float.POSITIVE_INFINITY,
+                groundRunDistanceUnits = Float.POSITIVE_INFINITY,
+                gridCellsExplored = 0,
+                requiresSubMapSwitch = true,
+                targetSubMapName = subMapName(targetPos.mapId),
+                isFallbackPath = true,
+                pathConfidence = 0f,
+                isFeasible = false,
+                infeasibleReason = "跨子图目标(${subMapName(targetPos.mapId)})在禁传送模式下不可达"
+            )
+        }
         val directDist = if (crossSubMap) Float.POSITIVE_INFINITY else currentPos.distanceTo(targetPos)
         val sameMapAnchors = anchors.filter { it.isTeleportable && it.mapId == targetPos.mapId }
         val unlockedSameMap = sameMapAnchors.filter { it.id !in lockedAnchorIds }
@@ -504,7 +530,7 @@ class TeyvatNavigationPlanner(
         }
 
         val layerMismatchOnDirect = currentPos.layer != targetPos.layer
-        val shouldTeleport = chosenAnchor != null && (
+        val shouldTeleport = allowTeleport && chosenAnchor != null && (
             crossSubMap ||
                 (layerMismatchOnDirect && chosenAnchor.layer == targetPos.layer && anchorRunDist < 420f) ||
                 (directDist > teleportThresholdUnits &&
@@ -522,14 +548,14 @@ class TeyvatNavigationPlanner(
             null
         }
 
-        val (waypoints, explored) = if (activePortal != null) {
+        val (waypoints, explored, isFallback) = if (activePortal != null) {
             val portalEntry = activePortal.pointOnLayer(runOrigin.layer)
             val portalExit = activePortal.pointOnLayer(targetPos.layer)
-            val (seg1, exp1) = runGridAStar(runOrigin, portalEntry, blockedCells, steepCliffCells, gridCellSize)
-            val (seg2, exp2) = runGridAStar(portalExit, targetPos, blockedCells, steepCliffCells, gridCellSize)
-            (seg1 + seg2) to (exp1 + exp2)
+            val r1 = runGridAStarDetailed(runOrigin, portalEntry, blockedCells, steepCliffCells, gridCellSize)
+            val r2 = runGridAStarDetailed(portalExit, targetPos, blockedCells, steepCliffCells, gridCellSize)
+            Triple(r1.first + r2.first, r1.second + r2.second, r1.third || r2.third)
         } else {
-            runGridAStar(runOrigin, targetPos, blockedCells, steepCliffCells, gridCellSize)
+            runGridAStarDetailed(runOrigin, targetPos, blockedCells, steepCliffCells, gridCellSize)
         }
 
         val usesShortcut = waypoints.any {
@@ -539,6 +565,12 @@ class TeyvatNavigationPlanner(
                 it.hint == WaypointTraversalHint.ELECTROGRANUM
         }
         val runDist = computePathLength(runOrigin, waypoints)
+        val pathConf = when {
+            waypoints.isEmpty() -> 0f
+            isFallback -> 0.25f
+            terrainGrid != null && runOrigin.mapId == 2 && runOrigin.layer == 0 -> 0.92f
+            else -> 0.78f
+        }
         return NavigationPlan(
             startPos = currentPos,
             targetPos = targetPos,
@@ -556,7 +588,10 @@ class TeyvatNavigationPlanner(
             requiresSubMapSwitch = crossSubMap,
             targetSubMapName = subMapName(targetPos.mapId),
             requiresLayerSwitchInMap = shouldTeleport && (chosenAnchor?.layer ?: 0) > 0,
-            viaPortal = activePortal
+            viaPortal = activePortal,
+            isFallbackPath = isFallback,
+            pathConfidence = pathConf,
+            isFeasible = waypoints.isNotEmpty()
         )
     }
 
@@ -588,6 +623,17 @@ class TeyvatNavigationPlanner(
         steepCliffCells: Set<Pair<Int, Int>> = emptySet(),
         cellSize: Float = DEFAULT_GRID_CELL_UNITS
     ): Pair<List<NavPoint>, Int> {
+        val (pts, exp, _) = runGridAStarDetailed(start, goal, blockedCells, steepCliffCells, cellSize)
+        return pts to exp
+    }
+
+    internal fun runGridAStarDetailed(
+        start: NavPoint,
+        goal: NavPoint,
+        blockedCells: Set<Pair<Int, Int>> = emptySet(),
+        steepCliffCells: Set<Pair<Int, Int>> = emptySet(),
+        cellSize: Float = DEFAULT_GRID_CELL_UNITS
+    ): Triple<List<NavPoint>, Int, Boolean> {
         val grid = terrainGrid
         if (grid != null &&
             start.mapId == 2 && goal.mapId == 2 &&
@@ -595,23 +641,25 @@ class TeyvatNavigationPlanner(
             grid.containsWorld(start.x, start.y) && grid.containsWorld(goal.x, goal.y) &&
             start.distanceTo(goal) > grid.cellSize * 1.2f
         ) {
-            return runTerrainRoadAStar(grid, start, goal, blockedCells, steepCliffCells, cellSize)
+            val (pts, exp) = runTerrainRoadAStar(grid, start, goal, blockedCells, steepCliffCells, cellSize)
+            return Triple(pts, exp, false)
         }
         val dist = start.distanceTo(goal)
         if (dist <= cellSize * 0.8f) {
-            return listOf(goal) to 1
+            return Triple(listOf(goal), 1, false)
         }
 
-        fun toCell(p: NavPoint): Pair<Int, Int> =
-            (p.x / cellSize).roundToInt() to (p.y / cellSize).roundToInt()
+        // Unified floor() cell indexing consistent with TeyvatTerrainCostGrid & AgentWorkflowBrain!
+        fun toCell(x: Float, y: Float): Pair<Int, Int> =
+            kotlin.math.floor((x / cellSize).toDouble()).toInt() to kotlin.math.floor((y / cellSize).toDouble()).toInt()
 
         fun toWorld(cell: Pair<Int, Int>, hint: WaypointTraversalHint): NavPoint =
-            NavPoint(cell.first * cellSize, cell.second * cellSize, hint, mapId = goal.mapId, layer = goal.layer, z = goal.z)
+            NavPoint((cell.first + 0.5f) * cellSize, (cell.second + 0.5f) * cellSize, hint, mapId = goal.mapId, layer = goal.layer, z = goal.z)
 
-        val sCell = toCell(start)
-        val gCell = toCell(goal)
+        val sCell = toCell(start.x, start.y)
+        val gCell = toCell(goal.x, goal.y)
         if (sCell == gCell) {
-            return listOf(goal) to 1
+            return Triple(listOf(goal), 1, false)
         }
 
         val pad = 12
@@ -622,18 +670,17 @@ class TeyvatNavigationPlanner(
 
         val anchorCells = anchors
             .filter {
+                val ac = toCell(it.x, it.y)
                 it.mapId == goal.mapId && it.layer == goal.layer &&
-                    (it.x / cellSize).roundToInt() in minX..maxX &&
-                    (it.y / cellSize).roundToInt() in minY..maxY
+                    ac.first in minX..maxX && ac.second in minY..maxY
             }
-            .map { (it.x / cellSize).roundToInt() to (it.y / cellSize).roundToInt() }
+            .map { toCell(it.x, it.y) }
             .toSet()
 
         val helperByCell = HashMap<Pair<Int, Int>, TraversalHelperNode>()
         for (node in traversalNodes) {
             if (node.layer != goal.layer && node.layer != 0) continue
-            val cx = (node.x / cellSize).roundToInt()
-            val cy = (node.y / cellSize).roundToInt()
+            val (cx, cy) = toCell(node.x, node.y)
             if (cx in minX..maxX && cy in minY..maxY) {
                 helperByCell[cx to cy] = node
             }
@@ -699,7 +746,7 @@ class TeyvatNavigationPlanner(
         }
 
         if (!reached) {
-            return interpolateWaypoints(start, goal, stepUnits = 90f) to explored
+            return Triple(interpolateWaypoints(start, goal, stepUnits = 90f), explored, true)
         }
 
         val cellPath = ArrayList<Pair<Int, Int>>()
@@ -738,7 +785,7 @@ class TeyvatNavigationPlanner(
             }
         }
         worldPts.add(goal)
-        return worldPts to explored
+        return Triple(worldPts, explored, false)
     }
 
     /**

@@ -13,6 +13,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import com.teyvat.companion.core.agent.ControlLease
+import com.teyvat.companion.core.agent.ControlLeaseManager
+import com.teyvat.companion.core.agent.MissionOutcome
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -74,20 +77,22 @@ data class AgentBrainSnapshot(
     val ticksExecuted: Int = 0,
     val combatEncounters: Int = 0,
     val lootInteractions: Int = 0,
-    val uiRecoveries: Int = 0
+    val uiRecoveries: Int = 0,
+    val outcome: MissionOutcome = MissionOutcome.UNKNOWN
 )
 
 /**
  * Pure-logic state-routing policy of the Workflow Brain (100% JVM unit-testable!).
  *
- * Given the current [ScreenStateSnapshot], mission type, and feature toggles, decides which
- * specialist should execute the next atomic tick.
+ * P0-4 Fix: Independent global survival priority overrides opportunistic looting across ALL
+ * missions whenever HP is critically low (< 30%) in combat!
  */
 object WorkflowBrainRouter {
     enum class RouteAction {
         WAIT_RECONNECT_OR_LOAD,
         HANDLE_BLOCKING_UI,
         SWITCH_TOUCH_TO_GAMEPAD,
+        SURVIVAL_EVADE,
         ENGAGE_COMBAT,
         COLLECT_LOOT,
         RUN_TRAVERSAL_STEP,
@@ -107,7 +112,7 @@ object WorkflowBrainRouter {
             return RouteAction.WAIT_RECONNECT_OR_LOAD
         }
 
-        // 2. Blocking popups / Welkin / Title / Death Revive / Accidental Menus / Dialogs
+        // 2. Blocking popups / Welkin / Title / Death Revive / Accidental Menus / Dialogs / UNKNOWN
         if (!snapshot.isPlayable) {
             return RouteAction.HANDLE_BLOCKING_UI
         }
@@ -117,12 +122,22 @@ object WorkflowBrainRouter {
             return RouteAction.SWITCH_TOUCH_TO_GAMEPAD
         }
 
-        // 4. Open World Xbox Gamepad Playable -> Mission & Real-time Preemption!
+        // 4. Global Survival Priority (P0-4 Fix, independent of mission type):
+        //    Critically low HP (< 30%) while in active combat MUST NEVER stop to pick up loot!
+        if (snapshot.combatEngaged && snapshot.activeHpRatio < 0.30f) {
+            return if (mission == AgentMissionType.SMART_NAVIGATE && !snapshot.lootInteractPrompt) {
+                RouteAction.RUN_TRAVERSAL_STEP
+            } else {
+                RouteAction.SURVIVAL_EVADE
+            }
+        }
+
+        // 5. Switch-to-gamepad-only mission stops here once gamepad mode is active
         if (mission == AgentMissionType.SWITCH_TO_GAMEPAD) {
             return RouteAction.IDLE_MONITOR
         }
 
-        // 4a. Combat preemption (only brawl in SMART_NAVIGATE if active character HP >= 35%; below 35% prioritize survival & keep running!)
+        // 4a. Combat preemption (only brawl when HP is safe)
         val allowCombatNow = when (mission) {
             AgentMissionType.COMBAT_SPECIALIST -> true
             AgentMissionType.DAILY_FULL_ROUTINE -> autoCombatEnabled && snapshot.activeHpRatio >= 0.35f
@@ -133,7 +148,7 @@ object WorkflowBrainRouter {
             return RouteAction.ENGAGE_COMBAT
         }
 
-        // 4b. Opportunistic Loot / Chest / Statue / NPC [X] pickup
+        // 4b. Opportunistic Loot / Chest / Statue / NPC [X] pickup (strictly gated by autoLootEnabled)
         if (snapshot.lootInteractPrompt &&
             (mission == AgentMissionType.LOOT_AND_DIALOG ||
                 (autoLootEnabled &&
@@ -172,11 +187,15 @@ class AgentWorkflowBrain(
     private val visual3dNetProvider: () -> TinyVisualTraversabilityNet?,
     private val navPlannerProvider: () -> TeyvatNavigationPlanner?,
     private val minimapLocalizerProvider: () -> MinimapLocalizer?,
-    private val genshinPackageProvider: () -> String = { "com.miHoYo.Yuanshen" }
+    private val genshinPackageProvider: () -> String = { "com.miHoYo.Yuanshen" },
+    private val leaseManager: ControlLeaseManager = com.teyvat.companion.core.agent.AgentControlHub.leaseManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateClassifier = GenshinScreenStateClassifier()
     private val combatSpecialist = JevCombatSpecialist()
+
+    @Volatile
+    private var currentLease: ControlLease? = null
 
     private var screenWidth = 2560
     private var screenHeight = 1600
@@ -209,6 +228,8 @@ class AgentWorkflowBrain(
      * Emergency stop: cancels any running workflow immediately and resets all UHID gamepad inputs.
      */
     fun stop(reason: String = "用户手动急停") {
+        leaseManager.revokeAll()
+        currentLease = null
         activeJob?.cancel()
         activeJob = null
         scope.launch {
@@ -220,6 +241,7 @@ class AgentWorkflowBrain(
             specialist = ActiveSpecialist.IDLE,
             currentStepTitle = "已停止",
             statusLine = reason,
+            outcome = MissionOutcome.CANCELLED,
             recentLogs = appendLog(cur.recentLogs, "急停：$reason")
         )
     }
@@ -236,6 +258,8 @@ class AgentWorkflowBrain(
         maxTicks: Int = 15_000
     ) {
         activeJob?.cancel()
+        val lease = leaseManager.acquire("AgentWorkflowBrain", "${mission.name}@${System.currentTimeMillis()}")
+        currentLease = lease
         stateClassifier.reset()
         combatSpecialist.reset()
         featureExtractor.reset()
@@ -252,12 +276,14 @@ class AgentWorkflowBrain(
             combatEncounters = 0,
             lootInteractions = 0,
             uiRecoveries = 0,
+            outcome = MissionOutcome.RUNNING,
             recentLogs = appendLog(_snapshot.value.recentLogs, "▶ 启动「${mission.labelZh}」")
         )
 
         activeJob = scope.launch {
             try {
                 runWorkflowPipeline(
+                    lease = lease,
                     mission = mission,
                     targetName = targetName,
                     targetX = targetX,
@@ -274,13 +300,17 @@ class AgentWorkflowBrain(
                     running = false,
                     specialist = ActiveSpecialist.IDLE,
                     currentStepTitle = "异常停止",
-                    statusLine = "异常：${e.message ?: "未知错误"}"
+                    statusLine = "异常：${e.message ?: "未知错误"}",
+                    outcome = MissionOutcome.FAILED
                 )
+            } finally {
+                leaseManager.release(lease)
             }
         }
     }
 
     private suspend fun runWorkflowPipeline(
+        lease: ControlLease,
         mission: AgentMissionType,
         targetName: String,
         targetX: Float,
@@ -453,21 +483,36 @@ class AgentWorkflowBrain(
         var lastEscapeTick = -99
 
         var verifiedGamepadOnce = verifiedSnap.isGamepadReady || gamepadOk
+        var cachedForeground = true
+        var lastForegroundCheckTick = 0
         var tick = 0
-        while (activeJob?.isActive == true && tick < maxTicks) {
+        var finalOutcome = MissionOutcome.TIMEOUT
+        var lastLoggedFeatures: GenshinFrameFeatures? = null
+        val liveMapId = savedPrior?.mapId ?: 2
+        val liveLayer = savedPrior?.layer ?: 0
+        val liveZ = savedPrior?.z ?: 0
+        try {
+        while (activeJob?.isActive == true && leaseManager.isValid(lease) && tick < maxTicks) {
             tick++
             val frameBytes = captureJpegBytes()
             if (frameBytes == null) {
+                // P0-7 Fix: immediately neutralize gamepad on capture failure so stale sticks never keep pushing!
+                runCatching { executor.gamepadReset() }
                 delay(400L)
                 continue
             }
             val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
             if (bmp == null) {
+                runCatching { executor.gamepadReset() }
                 delay(350L)
                 continue
             }
             try {
-                val snap = stateClassifier.classify(bmp, isGenshinForeground = true)
+                if (tick == 1 || tick - lastForegroundCheckTick >= 15) {
+                    cachedForeground = isPackageForeground(pkg)
+                    lastForegroundCheckTick = tick
+                }
+                val snap = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
                 if (snap.isGamepadReady) verifiedGamepadOnce = true
                 _snapshot.value = _snapshot.value.copy(
                     screenState = if (verifiedGamepadOnce && snap.state == GenshinScreenState.OPEN_WORLD_TOUCH) {
@@ -536,6 +581,17 @@ class AgentWorkflowBrain(
                         }
                     }
 
+                    WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE -> {
+                        // P0-4 Global Survival Priority: swap to healthiest teammate / shield / dodge away; NEVER loot!
+                        val decision = combatSpecialist.decide(snap)
+                        _snapshot.value = _snapshot.value.copy(
+                            specialist = ActiveSpecialist.COMBAT,
+                            statusLine = "残血生存避险(${(snap.activeHpRatio * 100).toInt()}%)：${decision.action.labelZh}",
+                            jevTelemetry = decision.detail
+                        )
+                        combatSpecialist.executeDecision(executor, decision)
+                    }
+
                     WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT -> {
                         if (!inCombatSession) {
                             inCombatSession = true
@@ -569,8 +625,12 @@ class AgentWorkflowBrain(
                         touchModeStreak = 0
                         if (inCombatSession && combatSpecialist.isCombatCleared(snap, calmThreshold = 3)) {
                             inCombatSession = false
-                            logLine("✓ 战斗清场完毕，自动拾取并切回「Jev跑图专家」")
-                            uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
+                            if (_snapshot.value.autoLootEnabled) {
+                                logLine("✓ 战斗清场完毕，自动拾取并切回「Jev跑图专家」")
+                                uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
+                            } else {
+                                logLine("✓ 战斗清场完毕，切回「Jev跑图专家」（自动拾取已关闭）")
+                            }
                         }
 
                         // 1. Periodic Minimap NCC real-time GPS localization (every 6 ticks, < 4ms!)
@@ -814,8 +874,14 @@ class AgentWorkflowBrain(
                                     } else 0f
                                     Triple(off, rad, safe)
                                 }.sortedByDescending { it.third }
-                                val chosen = candidates[(escapeCountInSpot - 2) % minOf(3, candidates.size)]
-                                wallFollowTargetRad = chosen.second
+                                val positiveSafe = candidates.filter { it.third > 0f }
+                                val pool = if (positiveSafe.isNotEmpty()) positiveSafe else candidates.take(1)
+                                val chosen = pool[(escapeCountInSpot - 2) % minOf(3, pool.size)]
+                                val dryFallback = if (chosen.third <= 0f && hasGps) {
+                                    terrainGrid?.bearingToNearestDryLand(liveX, liveY)
+                                        ?: terrainGrid?.bearingToNearestRoad(liveX, liveY)
+                                } else null
+                                wallFollowTargetRad = dryFallback ?: chosen.second
                                 wallFollowTicksLeft = if (escapeCountInSpot >= 3) 36 else 24
                                 logLine("🧭 A*地形避崖脱困(#$escapeCountInSpot)：偏转 ${chosen.first.toInt()}° (safe=${String.format(Locale.US, "%.2f", chosen.third)}, ${wallFollowTicksLeft}步)！")
                             } else {
@@ -984,6 +1050,7 @@ class AgentWorkflowBrain(
                                 }
                             }
                             // A2. HARD STAMINA-WATER GATE: NEVER walk into water with insufficient stamina (< 58%)!
+                            // Pivot in place toward dry shore instead of blindly backing up into pond behind!
                             lowStamWaterBlock -> {
                                 val dryRad = if (hasGps) terrainGrid?.bearingToNearestDryLand(liveX, liveY) else null
                                 val drySteer = if (dryRad != null) {
@@ -993,11 +1060,11 @@ class AgentWorkflowBrain(
                                     (Math.toDegrees(d).toFloat() / 50f).coerceIn(-0.90f, 0.90f)
                                 } else bestOpenSideDir
                                 finalLx = 0f
-                                finalLy = 0.35f // step back from shoreline and recover stamina!
+                                finalLy = if (kotlin.math.abs(drySteer) < 0.35f) -0.45f else 0.0f
                                 finalRx = drySteer
                                 finalMask = 0
                                 finalRt = 0f
-                                modeNote = "低体禁水(${(fusedFeat.staminaRatio * 100).toInt()}%):回撤补体绕行"
+                                modeNote = "低体禁水(${(fusedFeat.staminaRatio * 100).toInt()}%):原地转向干岸"
                             }
                             // C. Climbing safety: stamina-feasibility check! Abort immediately if stamina < 32% OR tall un-climbable cliff!
                             fusedFeat.isClimbing -> {
@@ -1032,14 +1099,14 @@ class AgentWorkflowBrain(
                                 val cnnSteer = pred3d?.bestCorridorSteerNorm(prefAz) ?: bestOpenSideDir
                                 if (hardWallAhead) {
                                     finalLx = 0f
-                                    finalLy = 0.35f
+                                    finalLy = if (fusedFeat.minimapWater > 0.35f) 0.0f else 0.30f
                                     finalRx = bestOpenSideDir
                                     finalMask = 0
                                     finalRt = 0f
                                     modeNote = "脱困遇墙急停转向"
                                 } else if (kotlin.math.abs(bearingDeg) > 65f) {
                                     finalLx = 0f
-                                    finalLy = 0.20f
+                                    finalLy = 0.0f // pivot in place — never back into pond!
                                     finalRx = bearingSteer.coerceIn(-0.95f, 0.95f)
                                     finalMask = 0
                                     finalRt = 0f
@@ -1151,21 +1218,26 @@ class AgentWorkflowBrain(
                             }
                         }
 
-                        // Record live 44D RL transition for continuous online sample collection!
                         if (hasGps) {
+                            lastLoggedFeatures = fusedFeat
                             val remDistFloat = kotlin.math.hypot((targetX - liveX).toDouble(), (targetY - liveY).toDouble()).toFloat()
+                            val curNavPos = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ)
                             replayLogger.recordStep(
                                 stateVec = fusedFeat.toFloatArray(),
                                 decision = decision,
                                 outRx = finalRx,
                                 outLy = finalLy,
                                 outMask = finalMask,
-                                estPos = NavPoint(liveX, liveY),
+                                estPos = curNavPos,
                                 distToGoal = remDistFloat,
                                 features = fusedFeat,
                                 terrainGrid = terrainGrid,
                                 triggeredUnstuck = escapedSinceLastLog,
-                                done = false
+                                done = false,
+                                outLx = finalLx,
+                                sessionId = lease.leaseId,
+                                specialistId = "traversal_jev",
+                                overriddenByRules = (finalRx != decision.rx || finalLy != decision.ly || finalMask != decision.nativeButtonsMask)
                             )
                             escapedSinceLastLog = false
                         }
@@ -1205,8 +1277,10 @@ class AgentWorkflowBrain(
                     WorkflowBrainRouter.RouteAction.IDLE_MONITOR -> {
                         if (inCombatSession && combatSpecialist.isCombatCleared(snap, calmThreshold = 4)) {
                             inCombatSession = false
-                            logLine("✓ 战斗已结束，执行自动清场拾取 [X]")
-                            uiSpecialist.collectLootInteract(gamepadOk, burstCount = 3)
+                            if (_snapshot.value.autoLootEnabled) {
+                                logLine("✓ 战斗已结束，执行自动清场拾取 [X]")
+                                uiSpecialist.collectLootInteract(gamepadOk, burstCount = 3)
+                            }
                         }
                         executor.gamepadReset()
                         _snapshot.value = _snapshot.value.copy(
@@ -1223,11 +1297,45 @@ class AgentWorkflowBrain(
                 bmp.recycle()
             }
         }
-        replayLogger.close()
+        } finally {
+            val termFeat = lastLoggedFeatures
+            if (termFeat != null && hasGps) {
+                val remDist = kotlin.math.hypot((targetX - liveX).toDouble(), (targetY - liveY).toDouble()).toFloat()
+                val cancelled = !leaseManager.isValid(lease) || activeJob?.isActive != true
+                val reason = when {
+                    cancelled -> EpisodeTerminationReason.USER_CANCELLED
+                    remDist <= 28f -> EpisodeTerminationReason.NATURAL_TERMINATION
+                    tick >= maxTicks -> EpisodeTerminationReason.TIMEOUT_TRUNCATED
+                    else -> EpisodeTerminationReason.ENV_ANOMALY
+                }
+                replayLogger.finishEpisode(
+                    terminalStateVec = termFeat.toFloatArray(),
+                    terminalPos = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ),
+                    terminalDistToGoal = remDist,
+                    terminalFeatures = termFeat,
+                    terrainGrid = terrainGrid,
+                    terminated = reason == EpisodeTerminationReason.NATURAL_TERMINATION,
+                    truncated = reason == EpisodeTerminationReason.TIMEOUT_TRUNCATED || reason == EpisodeTerminationReason.USER_CANCELLED,
+                    reason = reason
+                )
+            }
+            replayLogger.close()
+            runCatching { executor.gamepadReset() }
+        }
 
-        executor.gamepadReset()
-        markStep("main_loop", WorkflowStepStatus.DONE, "执行完成 ($tick 步, 采集${replayLogger.loggedTransitions}条样本)")
-        finishWorkflow("任务「${mission.labelZh}」已完成")
+        if (tick >= maxTicks) {
+            finalOutcome = MissionOutcome.TIMEOUT
+            markStep("main_loop", WorkflowStepStatus.FAILED, "达到步数上限($maxTicks)，未获成功证据")
+            finishWorkflow("达到最大步数预算($maxTicks)，任务超时截断（未判定成功）", outcome = finalOutcome)
+        } else if (!leaseManager.isValid(lease)) {
+            finalOutcome = MissionOutcome.CANCELLED
+            markStep("main_loop", WorkflowStepStatus.SKIPPED, "任务被取消")
+            finishWorkflow("任务已取消", outcome = finalOutcome)
+        } else {
+            val stepStatus = if (finalOutcome == MissionOutcome.SUCCESS) WorkflowStepStatus.DONE else WorkflowStepStatus.FAILED
+            markStep("main_loop", stepStatus, "结束状态=${finalOutcome.zhLabel} ($tick 步, 采集${replayLogger.loggedTransitions}条样本)")
+            finishWorkflow("运行结束（状态：${finalOutcome.zhLabel}）", outcome = finalOutcome)
+        }
     }
 
     private suspend fun performPhysicalUnstick(rawFeat: GenshinFrameFeatures, escapeCountInSpot: Int) {
@@ -1535,15 +1643,22 @@ class AgentWorkflowBrain(
         val cnnOpen = pred3d?.centerOpenness ?: 0.70f
         val cnnDrop = pred3d?.dropoffRisk ?: 0f
         val cnnLrDiff = if (pred3d != null) (pred3d.rightOpenness - pred3d.leftOpenness).coerceIn(-1f, 1f) else 0f
+        // Depth-gated close wall: when Tiny-CNN v4 sees open flat ground (deadWall < 0.30, walk > 0.45)
+        // and character is NOT physically flow-blocked, NEVER mistake a distant blue mountain 50m away
+        // for an immediate close wall!
+        val rgbCloseWall = if (pred3d == null || cnnWall >= 0.32f || cnnWalk < 0.45f || raw.v8.flowBlockedWhileFwd >= 0.50f) {
+            maxOf(raw.v8.closeWallCenter, raw.v8.torsoObstacleScore)
+        } else {
+            0f
+        }
         val fusedUpperWall = if (pred3d != null) {
-            maxOf(0.55f * cnnWall + 0.45f * raw.upperWallRatio, raw.v8.closeWallCenter * 0.85f)
+            maxOf(0.65f * cnnWall + 0.35f * raw.upperWallRatio, rgbCloseWall * 0.85f)
         } else {
             maxOf(raw.upperWallRatio, raw.v8.closeWallCenter * 0.85f)
         }
         val wallAheadImm = maxOf(
             cnnWall,
-            raw.v8.closeWallCenter,
-            raw.v8.torsoObstacleScore,
+            rgbCloseWall,
             if (raw.isClimbing) 0.90f else 0f
         ).coerceIn(0f, 1f)
         val waterEntry = maxOf(
@@ -1690,14 +1805,15 @@ class AgentWorkflowBrain(
         _snapshot.value = cur.copy(recentLogs = appendLog(cur.recentLogs, msg))
     }
 
-    private fun finishWorkflow(summary: String) {
+    private fun finishWorkflow(summary: String, outcome: MissionOutcome = MissionOutcome.UNKNOWN) {
         val cur = _snapshot.value
         _snapshot.value = cur.copy(
             running = false,
             specialist = ActiveSpecialist.IDLE,
-            currentStepTitle = "已完成",
+            currentStepTitle = outcome.zhLabel,
             statusLine = summary,
-            recentLogs = appendLog(cur.recentLogs, "■ $summary")
+            outcome = outcome,
+            recentLogs = appendLog(cur.recentLogs, "■ [${outcome.name}] $summary")
         )
     }
 

@@ -79,6 +79,7 @@ class AppUiRobolectricTest {
             composeRule.onAllNodesWithText("Shizuku 运行状态").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Shizuku 运行状态").assertIsDisplayed()
+        composeRule.onAllNodes(hasScrollAction())[1].performScrollToNode(hasText("目标原神客户端"))
         composeRule.onNodeWithText("目标原神客户端").assertIsDisplayed()
         composeRule.onNode(androidx.compose.ui.test.hasContentDescription("关闭")).performClick()
         composeRule.waitForIdle()

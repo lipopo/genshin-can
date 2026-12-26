@@ -44,6 +44,8 @@ import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import android.content.pm.PackageManager
+import androidx.compose.material.icons.filled.Science
+import com.teyvat.companion.ui.agent.AgentLabDialog
 import com.teyvat.companion.core.shizuku.AgentMissionType
 import com.teyvat.companion.core.shizuku.FloatingAgentOverlayService
 import androidx.compose.material3.Button
@@ -130,6 +132,7 @@ fun ShizukuAutomationDialog(
     var tapCountFloat by remember { mutableFloatStateOf(30f) }
     var tapIntervalFloat by remember { mutableFloatStateOf(1200f) }
     var tapChoiceArea by remember { mutableStateOf(true) }
+    var showAgentLabDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         vm.refreshShizukuStatus()
@@ -346,6 +349,24 @@ fun ShizukuAutomationDialog(
                         onSelect = { selectedPkg = it },
                         onScan = { vm.detectGenshinClients() }
                     )
+                }
+
+                // Offline Agent Decision Laboratory Entry (zero live game access)
+                item {
+                    AutomationSectionCard(
+                        icon = Icons.Default.Science,
+                        title = "智能体决策实验室 (Offline Evaluation Lab)",
+                        subtitle = "纯离线仿真 / 离线轨迹回放 / Mock 执行器评测空间：支持单步调试、风起地 9 项全异常端到端验证、2D 轨迹可视化、P50/P95/P99 性能分析与 6 策略 A/B 对照。"
+                    ) {
+                        Button(
+                            onClick = { showAgentLabDialog = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Science, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("打开智能体决策实验室")
+                        }
+                    }
                 }
 
                 // Capability 1: Auto-extract Gacha authkey & sync
@@ -904,6 +925,17 @@ fun ShizukuAutomationDialog(
                 }
             }
         }
+    }
+
+    if (showAgentLabDialog) {
+        AgentLabDialog(
+            policyProvider = {
+                vm.container.shizukuRepository.getOrLoadJevPolicyPublic()
+                    ?: error("无法加载内置 Jev V8.0-RL 决策模型")
+            },
+            navPlannerProvider = { vm.container.shizukuRepository.getOrLoadNavigationPlanner() },
+            onDismiss = { showAgentLabDialog = false }
+        )
     }
 }
 

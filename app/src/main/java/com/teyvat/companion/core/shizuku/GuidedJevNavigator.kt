@@ -3,10 +3,17 @@ package com.teyvat.companion.core.shizuku
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.delay
+import com.teyvat.companion.core.agent.AgentControlHub
+import com.teyvat.companion.core.agent.ControlLeaseManager
+import com.teyvat.companion.core.agent.MissionOutcome
+import com.teyvat.companion.core.agent.NavigationCoreInput
+import com.teyvat.companion.core.agent.NavigationPolicyVariant
+import com.teyvat.companion.core.agent.UnifiedNavigationCore
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -33,7 +40,8 @@ data class GuidedNavigationResult(
     val detourSteps: Int,
     val finalEstimatedPos: NavPoint,
     val finalRemainingUnits: Float,
-    val detail: String
+    val detail: String,
+    val outcome: MissionOutcome = if (arrived) MissionOutcome.SUCCESS else MissionOutcome.TIMEOUT
 )
 
 /**
@@ -50,8 +58,10 @@ class GuidedJevNavigator(
     private val executor: ShizukuExecutor,
     private val planner: TeyvatNavigationPlanner,
     private val policy: JevTraversalPolicy,
-    private val minimapLocalizer: MinimapLocalizer? = null
+    private val minimapLocalizer: MinimapLocalizer? = null,
+    private val leaseManager: ControlLeaseManager = AgentControlHub.leaseManager
 ) {
+    private val unifiedNavCore = UnifiedNavigationCore(policy)
     suspend fun navigateToTarget(
         packageName: String,
         currentPos: NavPoint,
@@ -67,6 +77,8 @@ class GuidedJevNavigator(
     ): GuidedNavigationResult {
         val blockedCells = mutableSetOf<Pair<Int, Int>>()
         val steepCliffCells = mutableSetOf<Pair<Int, Int>>()
+        val lease = leaseManager.acquire("GuidedJevNavigator", "nav:$targetLabel")
+        unifiedNavCore.reset()
         var plan = planner.planRoute(
             currentPos = currentPos,
             targetPos = targetPos,
@@ -75,8 +87,19 @@ class GuidedJevNavigator(
             blockedCells = blockedCells,
             steepCliffCells = steepCliffCells,
             pinTargetOnMap = placeMapPinFirst,
-            teleportThresholdUnits = if (noTeleportOverland) 1_000_000f else TeyvatNavigationPlanner.DEFAULT_TELEPORT_THRESHOLD_UNITS
+            teleportThresholdUnits = if (noTeleportOverland) 1_000_000f else TeyvatNavigationPlanner.DEFAULT_TELEPORT_THRESHOLD_UNITS,
+            allowTeleport = !noTeleportOverland
         )
+        if (!plan.isFeasible) {
+            leaseManager.release(lease)
+            val reason = plan.infeasibleReason ?: "路径不可行（跨子图且禁止传送）"
+            return GuidedNavigationResult(
+                arrived = false, teleported = false, pinPlaced = false,
+                stepsExecuted = 0, gliderDeploys = 0, climbSteps = 0, detourSteps = 0,
+                finalEstimatedPos = currentPos, finalRemainingUnits = plan.directDistanceUnits,
+                detail = reason, outcome = MissionOutcome.BLOCKED
+            )
+        }
 
         val navLog: (String) -> Unit = { msg ->
             runCatching { Log.i("TeyvatNav", msg) }
@@ -228,10 +251,19 @@ class GuidedJevNavigator(
         var detourSteps = 0
         var collectedCount = 0
         val replayLogger = JevRlReplayLogger().also { it.open() }
+        var terminationReason = EpisodeTerminationReason.TIMEOUT_TRUNCATED
+        var terminatedNaturally = false
+        var lastGuidedFeat: GenshinFrameFeatures? = null
+        var lastRawFeat: GenshinFrameFeatures? = null
         extractor.reset()
 
         try {
         for (step in 1..maxRunSteps) {
+            if (!leaseManager.isValid(lease)) {
+                terminationReason = EpisodeTerminationReason.USER_CANCELLED
+                executor.gamepadReset()
+                break
+            }
             // World-Map Constellation GPS fallback ONLY if Minimap NCC hasn't locked recently (e.g. underground/fog)
             val needWorldMapGps = relocalizeIntervalSteps > 0 && step > 1 &&
                 step % relocalizeIntervalSteps == 0 &&
@@ -264,6 +296,8 @@ class GuidedJevNavigator(
                 executor.gamepadReset()
                 val msg = buildArrivalSummary(targetLabel, executed, distToGoal, gliderDeploys, climbSteps, detourSteps, pinPlaced, collectedCount)
                 navLog("PHASE=ARRIVED steps=$executed rem=${distToGoal.roundToInt()} pickups=$collectedCount detail=$msg")
+                terminationReason = EpisodeTerminationReason.NATURAL_TERMINATION
+                terminatedNaturally = true
                 onProgress(
                     GuidedNavigationProgress(
                         phase = "ARRIVED", step = executed, maxSteps = maxRunSteps,
@@ -272,7 +306,7 @@ class GuidedJevNavigator(
                         bearingDeg = 0f, decision = null, detail = msg
                     )
                 )
-                return GuidedNavigationResult(true, teleported, pinPlaced, executed, gliderDeploys, climbSteps, detourSteps, estPos, distToGoal, msg)
+                return GuidedNavigationResult(true, teleported, pinPlaced, executed, gliderDeploys, climbSteps, detourSteps, estPos, distToGoal, msg, MissionOutcome.SUCCESS)
             }
 
             if (distToWp <= WAYPOINT_REACH_UNITS && wpIdx < waypoints.lastIndex) {
@@ -282,6 +316,9 @@ class GuidedJevNavigator(
 
             val b64 = executor.captureScreenBase64Jpeg(1280, 80)
             if (b64.isBlank()) {
+                executor.gamepadReset()
+                prevLy = 0f
+                prevRx = 0f
                 delay(180)
                 continue
             }
@@ -302,15 +339,16 @@ class GuidedJevNavigator(
                     } finally {
                         bmp.recycle()
                     }
-                    if (!isReconnect && (isDialogue || consecutiveNonOpenWorld >= 3)) {
-                        // Alternate B (revive party `[B] 复苏` / confirm) and A (exit menu/dialogue)!
-                        val useBtnB = (consecutiveNonOpenWorld % 2 == 1)
-                        val btnName = if (useBtnB) "B(复苏/确认)" else "A(退出菜单)"
-                        navLog("PHASE=UI_RECOVER step=$step detail=检测到非大世界界面/阵亡复苏(连续${consecutiveNonOpenWorld}帧)，点按 $btnName")
-                        executor.gamepadSetState(buttonsMask = if (useBtnB) UhidVirtualGamepad.BTN_B else UhidVirtualGamepad.BTN_A)
+                    if (!isReconnect && isDialogue) {
+                        // P0-7 Fix: Only advance explicit confirmed dialogue/popup; NEVER blindly press BTN_B on UNKNOWN UI!
+                        navLog("PHASE=UI_RECOVER step=$step detail=检测到已知对话/菜单弹窗(连续${consecutiveNonOpenWorld}帧)，保守按 A 退出")
+                        executor.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_A)
                         delay(160)
                         executor.gamepadReset()
                         if (consecutiveNonOpenWorld >= 5) needGlobalSnap = true
+                    } else if (!isReconnect && consecutiveNonOpenWorld >= 3) {
+                        navLog("PHASE=UI_HOLD step=$step detail=非大世界未知界面(连续${consecutiveNonOpenWorld}帧)，保守停止输入等待恢复")
+                        executor.gamepadReset()
                     }
                 }
                 delay(480)
@@ -428,15 +466,35 @@ class GuidedJevNavigator(
                 targetBearingNorm = bearingNorm,
                 windCurrentScore = windBoost
             )
-            val jevDec = policy.decide(guidedFeat)
+            // Delegate core navigation & tactical arbitration to UnifiedNavigationCore (P0-1 unification)
+            val navCoreDecision = unifiedNavCore.decide(
+                NavigationCoreInput(
+                    features = guidedFeat,
+                    pred3d = null,
+                    pos = estPos,
+                    targetPos = targetPos,
+                    waypoints = waypoints,
+                    waypointIndex = wpIdx,
+                    terrainGrid = planner.terrainGrid,
+                    headingRad = headingRad,
+                    yawRateDeg = 0f,
+                    consecutiveBlockedTicks = consecutiveStuck,
+                    localRevisitDensity = 0f,
+                    climbTicks = consecutiveClimbSteps,
+                    swimTicks = if (rawFeat.isSwimming) 1 else 0,
+                    wallFollowTicksLeft = wallFollowStepsLeft,
+                    variant = NavigationPolicyVariant.JEV_V8_FULL
+                )
+            )
+            val jevDec = navCoreDecision.rawPolicyDecision
 
-            // Safety & 2.5D Tactical Arbitration
+            // Safety & 2.5D Tactical Arbitration anchored on UnifiedNavigationCore output
             val bearingSteer = (bearingDeg / 50f).coerceIn(-1f, 1f)
-            var outLx = jevDec.lx
-            var outLy = jevDec.ly
-            var outRx = jevDec.rx
-            var outMask = jevDec.nativeButtonsMask
-            var outRt = jevDec.nativeRtTrigger
+            var outLx = navCoreDecision.arbitratedProposal.lx
+            var outLy = navCoreDecision.arbitratedProposal.ly
+            var outRx = navCoreDecision.arbitratedProposal.rx
+            var outMask = navCoreDecision.arbitratedProposal.buttonsMask
+            var outRt = navCoreDecision.arbitratedProposal.rt
             var effectiveHoldMs = stepHoldMs
             var phaseTag = "RUNNING"
 
@@ -712,7 +770,8 @@ class GuidedJevNavigator(
             }
             val movedUnits = baseSpeedUnitsPerSec * dtSec * forwardRatio * motionFactor
 
-            estPos = NavPoint(
+            // Preserve mapId, layer, z on odometry dead-reckoning (P0-6 Fix)
+            estPos = estPos.copy(
                 x = estPos.x + (cos(headingRad) * movedUnits).toFloat(),
                 y = estPos.y + (sin(headingRad) * movedUnits).toFloat()
             )
@@ -759,6 +818,8 @@ class GuidedJevNavigator(
             executed = step
 
             val rem = estPos.distanceTo(targetPos)
+            lastGuidedFeat = guidedFeat
+            lastRawFeat = rawFeat
             replayLogger.recordStep(
                 stateVec = guidedFeat.toFloatArray(),
                 decision = jevDec,
@@ -770,7 +831,12 @@ class GuidedJevNavigator(
                 features = rawFeat,
                 terrainGrid = planner.terrainGrid,
                 triggeredUnstuck = (consecutiveStuck == 0 && rawFeat.stuckScore > 0.55f),
-                done = rem <= ARRIVAL_RADIUS_UNITS
+                done = rem <= ARRIVAL_RADIUS_UNITS,
+                outLx = outLx,
+                actionDurationMs = effectiveHoldMs,
+                sessionId = lease.leaseId,
+                specialistId = "GuidedJevNavigator",
+                overriddenByRules = navCoreDecision.overriddenByRules
             )
             if (step == 1 || step % 4 == 0 || phaseTag != "RUNNING") {
                 navLog("PHASE=$phaseTag step=$step/$maxRunSteps wp=${wpIdx + 1}/${waypoints.size} rem=${rem.roundToInt()} bearing=${bearingDeg.roundToInt()} mode=${jevDec.mode.name} posture=${rawFeat.postureLabel} stam=${(rawFeat.staminaRatio * 100).roundToInt()}% V=${"%.2f".format(jevDec.stateValue)} R=${"%.1f".format(replayLogger.episodeReturn)}")
@@ -791,12 +857,32 @@ class GuidedJevNavigator(
             )
         }
         } finally {
+            val termFeat = lastRawFeat
+            val termGuided = lastGuidedFeat
+            if (termFeat != null && termGuided != null) {
+                replayLogger.finishEpisode(
+                    terminalStateVec = termGuided.toFloatArray(),
+                    terminalPos = estPos,
+                    terminalDistToGoal = estPos.distanceTo(targetPos),
+                    terminalFeatures = termFeat,
+                    terrainGrid = planner.terrainGrid,
+                    terminated = terminatedNaturally,
+                    truncated = !terminatedNaturally,
+                    reason = terminationReason
+                )
+            }
             replayLogger.close()
+            leaseManager.release(lease)
         }
 
         executor.gamepadReset()
         val finalRem = estPos.distanceTo(targetPos)
-        val arrived = finalRem <= ARRIVAL_RADIUS_UNITS * 1.6f
+        val arrived = finalRem <= ARRIVAL_RADIUS_UNITS && terminationReason != EpisodeTerminationReason.USER_CANCELLED
+        val finalOutcome = when {
+            terminationReason == EpisodeTerminationReason.USER_CANCELLED -> MissionOutcome.CANCELLED
+            arrived -> MissionOutcome.SUCCESS
+            else -> MissionOutcome.TIMEOUT
+        }
         if (arrived && targetPos.hint == WaypointTraversalHint.PICKUP_RESOURCE && collectedCount == 0) {
             collectedCount += runCloseRangePickupSweep(extractor, navLog, onProgress, estPos, finalRem, executed, maxRunSteps, waypoints.size)
             executor.gamepadReset()
@@ -816,7 +902,7 @@ class GuidedJevNavigator(
                 bearingDeg = 0f, decision = null, detail = msg
             )
         )
-        return GuidedNavigationResult(arrived, teleported, pinPlaced, executed, gliderDeploys, climbSteps, detourSteps, estPos, finalRem, msg)
+        return GuidedNavigationResult(arrived, teleported, pinPlaced, executed, gliderDeploys, climbSteps, detourSteps, estPos, finalRem, msg, finalOutcome)
     }
 
     /**
@@ -901,8 +987,8 @@ class GuidedJevNavigator(
         }
         val aheadX = estPos.x + (cos(headingRad) * 20f).toFloat()
         val aheadY = estPos.y + (sin(headingRad) * 20f).toFloat()
-        val cell = (aheadX / TeyvatNavigationPlanner.DEFAULT_GRID_CELL_UNITS).roundToInt() to
-            (aheadY / TeyvatNavigationPlanner.DEFAULT_GRID_CELL_UNITS).roundToInt()
+        val cell = floor((aheadX / TeyvatNavigationPlanner.DEFAULT_GRID_CELL_UNITS).toDouble()).toInt() to
+            floor((aheadY / TeyvatNavigationPlanner.DEFAULT_GRID_CELL_UNITS).toDouble()).toInt()
         steepCliffCells.add(cell)
         return planner.runGridAStar(estPos, targetPos, blockedCells, steepCliffCells).first.takeIf { it.isNotEmpty() }
     }
