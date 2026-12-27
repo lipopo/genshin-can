@@ -192,8 +192,9 @@ class UiInteractionSpecialist(
                         executor.execShell("input keyevent 4", timeoutMs = 3000L)
                         delay(800L)
                     } else {
-                        onProgress("已在「派蒙菜单」：点击左下角齿轮图标进入设置")
-                        tapScreenRatio(0.030f, 0.852f)
+                        onProgress("已在「派蒙菜单」：点击左侧齿轮图标进入设置")
+                        // In Touch-mode Paimon Menu, Settings gear sits at y=0.728 (above the bottom Quit icon)
+                        tapScreenRatio(0.030f, 0.728f)
                         delay(1050L)
                     }
                 }
@@ -281,8 +282,8 @@ class UiInteractionSpecialist(
         // 1. Open Paimon Menu (top-left icon)
         tapScreenRatio(0.036f, 0.055f)
         delay(1100L)
-        // 2. Tap Settings gear icon on bottom of left vertical strip (calibrated 0.852f!)
-        tapScreenRatio(0.030f, 0.852f)
+        // 2. Tap Settings gear icon on left vertical strip (Touch-mode Paimon Menu y=0.728f!)
+        tapScreenRatio(0.030f, 0.728f)
         delay(1100L)
         // 3. Select Control (`控制`) category (top category in Settings left list)
         tapScreenRatio(0.115f, 0.160f)

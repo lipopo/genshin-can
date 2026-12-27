@@ -84,7 +84,27 @@ Verified by `AgentUpgradeVerificationTest.optionalRealColabV9Exports_matchPython
 
 ---
 
-## 4. Next Steps Once `farmer-pad:5555` Is in Open World Xbox Mode
+## 4. Phase 5: Real-Device `farmer-pad:5555` Field Verification (`SHADOW` & `ACTIVE` 7-Sector Baseline)
+
+Live device tests executed via `./tools/run_overland.sh --serial farmer-pad:5555` on `TB320FC` (`2560×1600`, Genshin Impact in `OPEN_WORLD_GAMEPAD` Xbox mode, `AgentWorkflowBrain` idle so `/dev/uhid` Xbox controller remained exclusively owned by `OverlandRun` with foreground/safety/stop gates active).
+
+### Field Fix Applied During Live Verification
+- **`UiInteractionSpecialist.kt` Touch-Mode Paimon Menu Settings Coordinates**: Verified on live `2560×1600` screenshot that Touch-mode Paimon Menu places the Quit icon at `y=0.94`, shifting the Settings gear upward to `y=0.728f` (whereas Xbox-mode Paimon Menu omits the Quit icon and places it at `y=0.852f`). Updated `UiInteractionSpecialist.kt` from `0.852f → 0.728f` so Touch → Xbox automated switching opens Settings reliably.
+
+### Live Run Summary (`build/overland/`, gitignored)
+
+| Run ID | Mode | Budget / Executed | `trace.jsonl` (64D) | `waypoints.jsonl` | Real Displacement | Step Cycle P50 / P95 | Outcome & Observed Behavior |
+|---|---|---:|---:|---:|---:|---:|---|
+| `1798382277486` | `SHADOW` (7-sector baseline) | 120 / 120 | **119 valid** (`is_clean=true`, `rejected=0`) | **95 frames** (`applied=95`) | **123.2 u** (`(-3332,236)→(-3212,208)`) | `861 ms` / `1455 ms` | Clean budget completion (`NCC=0.77–0.95`); traversed ground, jump, glide (`腾空自动开翼=9`), cliff climb (`攀爬登顶=17`). `SHADOW` logged `TRACK(sector)=46`, `REJECT=45` (`water=22, edge=13, low_visibility=7, blocked=3`), `TURN(offscreen)=4`. |
+| `1798382445519` | `ACTIVE` (7-sector baseline) | 60 / 57 | **55 valid** (`is_clean=true`, `rejected=0`) | **2 frames** (`applied=1`) | **~24.3 u** (`(-3220,204)→(-3244,200)`) | `1440 ms` / `1556 ms` | Started on steep cliffside (`stamina 62%→27%`, `NCC=0.88–0.95`). Steps 1–55 climbed/glided along rock face; on landing at step 56 (`对准视觉通路`, `TURN`), step 57 triggered **`无可靠视觉航点，停止徒步 (blocked)`** and cleanly auto-stopped on the cliff ledge without jumping off or ramming the rock wall. |
+
+### Actionable Field Findings for Next Iteration
+1. **Climbing / Gliding Posture Flicker on Steep Cliffs**: In `ACTIVE` run `1798382445519` (steps 3–54), `GenshinFrameFeatureExtractor` alternated between `攀爬登顶` (`35` ticks) and `滑翔巡航` (`19` ticks, `rx=-0.75`) while clinging to a near-vertical cliff face. Because `VisualWaypointPlanner` only runs in `GROUND` posture, climbing stagnation was not halted until landing on step 56 (where `ACTIVE` immediately enforced `REJECT (blocked)` on step 57). Adding a cliff-climbing stagnation guard and posture hysteresis will prevent prolonged rock-face hovering.
+2. **Real Waypoint Dataset Gap**: `build/overland/` now contains **2 real sessions (97 masked `48×28` waypoint frames, 174 clean 64D transitions)**. Training real V5 2D visual waypoint weights requires **>= 3 independent routes** (including **Wangshu Inn bridge entry/deck and under-bridge occlusion**, forks, bends, waterside, walls) and human annotation via `ml/waypoint_annotator.py`.
+
+---
+
+## 5. Next Steps for Full V10 Acceptance
 
 1. **Collect real `SHADOW` visual waypoint sessions** (stopping `com.teyvat.companion` first so only one controller holds UHID):
    ```bash
