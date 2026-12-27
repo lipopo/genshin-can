@@ -66,3 +66,24 @@ class WaypointTests(unittest.TestCase):
         self.assertEqual(model["version"], "jev-v5-waypoint-1")
         self.assertEqual(len(model["weights"]["waypoint_context"]["w"][0]), 98)
         self.assertEqual(len(model["weights"]["waypoint_spatial"]["w"][0]), 48)
+
+    def test_multi_candidate_distribution_and_ablations(self):
+        from train_waypoint import target_distribution
+
+        primary, dist = target_distribution({"points": [[0.3, 0.65], [0.7, 0.65]]})
+        self.assertAlmostEqual(float(dist.sum()), 1.0, places=5)
+        self.assertEqual(int((dist > 0).sum()), 2)
+        self.assertGreater(dist[primary], 0.49)
+
+        # no_direction ignores direction vector completely
+        net_nodir = WaypointNet(2, use_direction=False, use_spatial=True).eval()
+        with torch.no_grad():
+            a = net_nodir(torch.zeros(1, 6, 28, 48), torch.tensor([[1.0, 0.0]]))
+            b = net_nodir(torch.zeros(1, 6, 28, 48), torch.tensor([[-1.0, 0.0]]))
+        torch.testing.assert_close(a, b)
+
+        # higher-resolution candidate (64x36) pools cleanly to 85 logits
+        net_hr = WaypointNet(2, use_direction=True, use_spatial=True, in_w=64, in_h=36).eval()
+        with torch.no_grad():
+            out_hr = net_hr(torch.zeros(1, 6, 36, 64), torch.tensor([[0.0, 1.0]]))
+        self.assertEqual(tuple(out_hr.shape), (1, 85))

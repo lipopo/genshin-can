@@ -21,8 +21,11 @@ class TrainingState:
     def __init__(self, folder, args, data_hash, model, optimizer, target=None):
         self.path = folder / "latest.pt"
         self.model, self.optimizer, self.target = model, optimizer, target
-        self.signature = {k: v for k, v in vars(args).items()
-                          if k not in {"epochs","dataset","manifest","out_dir","resume"}}
+        self.signature = {
+            k: (str(v) if isinstance(v, Path) else v)
+            for k, v in vars(args).items()
+            if k not in {"epochs", "dataset", "manifest", "labels", "backbone", "out_dir", "resume"}
+        }
         self.signature.update(data_sha256=data_hash, version=1)
         self.epoch, self.best_epoch = 0, 0
         self.best_score, self.best_weights = float("inf"), None

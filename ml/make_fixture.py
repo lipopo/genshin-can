@@ -1,10 +1,11 @@
 """Small deterministic offline examples for installation checks, not for model selection."""
 import argparse
+import base64
 import json
 from pathlib import Path
 
 
-def make_fixture(folder, images=False):
+def make_fixture(folder, images=False, waypoints=False):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     if images:
@@ -34,11 +35,35 @@ def make_fixture(folder, images=False):
     for filename, items in [("sample.jsonl",rows),("visual.jsonl",examples)]:
         if items:
             (folder/filename).write_text("".join(json.dumps(row)+"\n" for row in items),encoding="utf8")
+    if waypoints:
+        labels = []
+        for idx, route in enumerate(("route_a", "route_b", "route_c", "route_d")):
+            trace_rows = []
+            for tick in range(1, 9):
+                no_point = tick == 8
+                left_intent = tick % 2 == 0
+                raw = bytes([(idx * 41 + tick * 29 + i) % 256 for i in range(48 * 28 * 3)])
+                trace_rows.append(dict(
+                    version=1, session=f"demo_wp_{route}", tick=tick, mono_ms=tick * 850,
+                    outcome="applied", heading_rad=0.0, route_rad=-0.35 if left_intent else 0.35,
+                    rgb48x28=base64.b64encode(raw).decode("ascii"),
+                ))
+                labels.append(dict(
+                    trace=f"{route}.jsonl", tick=tick, route=route,
+                    point=None if no_point else ([0.28, 0.68] if left_intent else [0.72, 0.68]),
+                ))
+            (folder / f"{route}.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in trace_rows), encoding="utf8"
+            )
+        (folder / "labels.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in labels), encoding="utf8"
+        )
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir",type=Path,default=Path("ml/artifacts/demo"))
     parser.add_argument("--images",action="store_true")
+    parser.add_argument("--waypoints",action="store_true")
     args = parser.parse_args()
-    make_fixture(args.out_dir,args.images)
+    make_fixture(args.out_dir, args.images, args.waypoints)

@@ -1,7 +1,8 @@
-"""Run one V9 or V5 experiment through the official Google Colab CLI."""
+"""Run V9 policy, V5 vision, or V5 visual waypoint experiments through Google Colab CLI."""
 import argparse
 import base64
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,11 +13,29 @@ import zipfile
 from data_validator import validate_and_slice
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ("requirements.txt", "data_validator.py", "checkpoint.py", "make_fixture.py",
-           "train_jev_v9_temporal.py", "train_tiny_cnn_v5.py")
+SOURCES = (
+    "requirements.txt",
+    "data_validator.py",
+    "checkpoint.py",
+    "make_fixture.py",
+    "train_jev_v9_temporal.py",
+    "train_tiny_cnn_v5.py",
+    "train_waypoint.py",
+)
 
 
-def add_frames(archive, manifest):
+def _valid_waypoint_cell(point) -> bool:
+    if point is None:
+        return True
+    if not isinstance(point, list) or len(point) != 2:
+        return False
+    if not all(type(v) in (float, int) and math.isfinite(v) and 0 <= v < 1 for v in point):
+        return False
+    x, y = int(point[0] * 12), int(point[1] * 7)
+    return 1 <= x <= 10 and 3 <= y <= 5
+
+
+def add_frames(archive: zipfile.ZipFile, manifest: Path) -> None:
     """Only include explicitly referenced image files under the manifest directory."""
     root = manifest.resolve().parent
     names, lines, routes = {}, [], {}
@@ -28,15 +47,23 @@ def add_frames(archive, manifest):
             raise ValueError(f"Expected three frames on line {i}")
         route, target = row.get("route"), row.get("target12")
         hard = row.get("hard_negative", False)
-        if (not isinstance(route, str) or not route.strip() or type(hard) is not bool
-                or not isinstance(target, list) or len(target) != 12
-                or not all(type(v) in (int,float) and 0 <= v <= 1 for v in target)):
+        if (
+            not isinstance(route, str)
+            or not route.strip()
+            or type(hard) is not bool
+            or not isinstance(target, list)
+            or len(target) != 12
+            or not all(type(v) in (int, float) and 0 <= v <= 1 for v in target)
+        ):
             raise ValueError(f"Invalid visual label on line {i}")
         images = []
         for relative in row["frames"]:
             path = (root / relative).resolve(strict=True)
-            if (not path.is_relative_to(root) or not path.is_file()
-                    or path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp")):
+            if (
+                not path.is_relative_to(root)
+                or not path.is_file()
+                or path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp")
+            ):
                 raise ValueError(f"Invalid frame path on line {i}")
             if routes.setdefault(path, route) != route:
                 raise ValueError(f"Frame shared across routes on line {i}")
@@ -49,10 +76,109 @@ def add_frames(archive, manifest):
         lines.append(json.dumps(dict(route=route, frames=images, target12=target, hard_negative=hard)))
     if len(set(routes.values())) < 3:
         raise ValueError("Need at least three routes")
-    archive.writestr("visual.jsonl", "\n".join(lines)+"\n")
+    archive.writestr("visual.jsonl", "\n".join(lines) + "\n")
 
 
-def package(args, path):
+def add_waypoint_labels(archive: zipfile.ZipFile, labels_path: Path) -> dict:
+    """Validate and package waypoint labels + referenced trace JSONL files only."""
+    root = labels_path.resolve().parent
+    trace_map: dict[Path, str] = {}
+    trace_ticks: dict[Path, dict[int, str]] = {}
+    session_routes: dict[str, str] = {}
+    route_counts: dict[str, int] = {}
+    has_point = False
+    has_no_point = False
+    rewritten = []
+
+    for i, line in enumerate(labels_path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise ValueError(f"Expected JSON object on line {i}")
+        route = row.get("route")
+        tick = row.get("tick")
+        rel_trace = row.get("trace")
+        if not isinstance(route, str) or not route.strip():
+            raise ValueError(f"Missing route group on line {i}")
+        if type(tick) is not int or tick < 0:
+            raise ValueError(f"Invalid tick on line {i}")
+        if not isinstance(rel_trace, str) or not rel_trace.strip():
+            raise ValueError(f"Missing trace path on line {i}")
+        if "points" in row and row["points"] is not None:
+            pts = row["points"]
+            if not isinstance(pts, list) or not pts or not all(
+                p is not None and _valid_waypoint_cell(p) for p in pts
+            ):
+                raise ValueError(f"Invalid multi-candidate points on line {i}")
+            has_point = True
+        else:
+            if "point" not in row or not _valid_waypoint_cell(row["point"]):
+                raise ValueError(f"Invalid waypoint point on line {i}")
+            if row["point"] is None:
+                has_no_point = True
+            else:
+                has_point = True
+        if "route_rad" in row:
+            rr = row["route_rad"]
+            if type(rr) not in (int, float) or not math.isfinite(rr):
+                raise ValueError(f"Invalid route_rad on line {i}")
+
+        trace_path = (root / rel_trace).resolve(strict=True)
+        if not trace_path.is_relative_to(root) or not trace_path.is_file() or trace_path.suffix.lower() != ".jsonl":
+            raise ValueError(f"Invalid trace path on line {i}")
+        if trace_path not in trace_map:
+            # Validate chronological single-session trace integrity & rgb48x28 bytes
+            ticks_in_file: dict[int, str] = {}
+            sess_id = None
+            prev_tick = None
+            for tline_no, tline in enumerate(trace_path.read_text(encoding="utf-8-sig").splitlines(), 1):
+                if not tline.strip():
+                    continue
+                trow = json.loads(tline)
+                if trow.get("version") != 1:
+                    raise ValueError(f"{trace_path.name}:{tline_no} unsupported trace version")
+                s = trow.get("session")
+                tk = trow.get("tick")
+                if not isinstance(s, str) or not s.strip() or type(tk) is not int:
+                    raise ValueError(f"{trace_path.name}:{tline_no} invalid session/tick")
+                if sess_id is None:
+                    sess_id = s
+                elif sess_id != s:
+                    raise ValueError(f"{trace_path.name}:{tline_no} multiple sessions in one trace")
+                if prev_tick is not None and tk <= prev_tick:
+                    raise ValueError(f"{trace_path.name}:{tline_no} non-increasing tick")
+                raw = base64.b64decode(trow["rgb48x28"], validate=True)
+                if len(raw) != 48 * 28 * 3:
+                    raise ValueError(f"{trace_path.name}:{tline_no} invalid rgb48x28 size")
+                ticks_in_file[tk] = sess_id
+                prev_tick = tk
+            if not ticks_in_file:
+                raise ValueError(f"{trace_path.name} has no frames")
+            arc_name = f"traces/t{len(trace_map)}.jsonl"
+            archive.write(trace_path, arc_name)
+            trace_map[trace_path] = arc_name
+            trace_ticks[trace_path] = ticks_in_file
+
+        if tick not in trace_ticks[trace_path]:
+            raise ValueError(f"Tick {tick} not found in {rel_trace} (line {i})")
+        sess = trace_ticks[trace_path][tick]
+        if session_routes.setdefault(sess, route) != route:
+            raise ValueError(f"Session {sess} shared across multiple route groups (line {i})")
+        route_counts[route] = route_counts.get(route, 0) + 1
+        out_row = dict(row)
+        out_row["trace"] = trace_map[trace_path]
+        rewritten.append(json.dumps(out_row, ensure_ascii=False))
+
+    if len(route_counts) < 3:
+        raise ValueError("Need at least three independent route groups for waypoint training")
+    if not (has_point and has_no_point):
+        raise ValueError("Waypoint dataset must contain both reachable points and explicit null (no-point) labels")
+    archive.writestr("labels.jsonl", "\n".join(rewritten) + "\n")
+    return {"labels": len(rewritten), "routes": len(route_counts), "traces": len(trace_map)}
+
+
+def package(args, path: Path) -> None:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in SOURCES:
             archive.write(HERE / name, name)
@@ -77,28 +203,78 @@ def package(args, path):
             archive.write(args.dataset, "sample.jsonl")
         if args.manifest:
             add_frames(archive, args.manifest)
+        if args.waypoint_labels:
+            summary = add_waypoint_labels(archive, args.waypoint_labels)
+            print(json.dumps({"waypoint_bundle": summary}, ensure_ascii=False))
+        if args.backbone:
+            archive.write(args.backbone, "backbone.pt")
         if args.resume:
             archive.write(args.resume, "resume.pt")
 
 
 def command(args):
-    vision = bool(args.manifest or args.demo == "vision")
-    if vision:
+    is_waypoint = bool(args.waypoint_labels or args.demo == "waypoint")
+    is_vision = bool(args.manifest or args.demo == "vision")
+    if is_waypoint:
+        folder = f"waypoint_k{args.stack_frames}_{args.ablation}_{args.seed}"
+        params = [
+            "train_waypoint.py",
+            "--labels", "labels.jsonl",
+            "--out-dir", f"out/{folder}",
+            "--stack-frames", str(args.stack_frames),
+            "--ablation", args.ablation,
+            "--no-point-weight", str(args.no_point_weight),
+            "--in-w", str(args.in_w),
+            "--in-h", str(args.in_h),
+            "--epochs", str(args.epochs),
+            "--batch-size", str(args.batch_size or 32),
+            "--seed", str(args.seed),
+        ]
+        if args.backbone:
+            params += ["--backbone", "backbone.pt"]
+        if args.resume:
+            params += ["--resume", "resume.pt"]
+        files = ["latest.pt", "waypoint.pt", "metrics.json"]
+        if (args.in_w, args.in_h) == (48, 28):
+            files += ["jev_waypoint_v5.json", "waypoint_parity.txt"]
+        return params, folder, files
+    if is_vision:
         params = ["train_tiny_cnn_v5.py", "--manifest", "visual.jsonl"]
         folder, prefix = f"v5_{args.seed}", "vision"
     else:
-        params = ["train_jev_v9_temporal.py", "--dataset", "sample.jsonl", "--group-by", args.group_by,
-                  "--encoder", args.encoder, "--algo", args.algo, "--seq-len", str(args.seq_len),
-                  "--hidden-dim", str(args.hidden_dim)]
+        params = [
+            "train_jev_v9_temporal.py",
+            "--dataset", "sample.jsonl",
+            "--group-by", args.group_by,
+            "--encoder", args.encoder,
+            "--algo", args.algo,
+            "--seq-len", str(args.seq_len),
+            "--hidden-dim", str(args.hidden_dim),
+        ]
+        if args.visual_goal_branch:
+            params += ["--visual-goal-branch"]
+        if args.freeze_backbone:
+            params += ["--freeze-backbone"]
+        if args.backbone:
+            params += ["--backbone", "backbone.pt"]
         folder, prefix = f"{args.encoder}_{args.algo}_{args.seed}", "policy"
-    params += ["--epochs", str(args.epochs), "--batch-size", str(args.batch_size or (32 if vision else 128)),
-               "--seed", str(args.seed), "--out-dir", "out"]
+    params += [
+        "--epochs", str(args.epochs),
+        "--batch-size", str(args.batch_size or (32 if is_vision else 128)),
+        "--seed", str(args.seed),
+        "--out-dir", "out",
+    ]
     if args.resume:
         params += ["--resume", "resume.pt"]
-    return params, folder, ["latest.pt", "metrics.json", prefix+".pt", prefix+"_ts.pt", prefix+"_android.json"]
+    return params, folder, ["latest.pt", "metrics.json", prefix + ".pt", prefix + "_ts.pt", prefix + "_android.json"]
 
 
-def remote_code(root, args, params):
+def remote_code(root: str, args, params: list[str]) -> str:
+    demo_setup = ""
+    if args.demo == "waypoint":
+        demo_setup = "execute_job(['make_fixture.py', '--out-dir', '.', '--waypoints'])\n"
+    elif args.demo:
+        demo_setup = "execute_job(['make_fixture.py', '--out-dir', '.', '--images'])\n"
     return f"""import sys, subprocess, zipfile
 from pathlib import Path
 job_dir = Path({root!r})
@@ -108,22 +284,29 @@ with zipfile.ZipFile(str(job_dir)+'.zip') as archive:
 def execute_job(argv):
     subprocess.run([sys.executable, '-u', *argv], cwd=job_dir, check=True)
 execute_job(['-m', 'pip', 'install', '-q', '-r', 'requirements.txt'])
-execute_job(['-c', 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'])
-if {bool(args.demo)!r}:
-    execute_job(['make_fixture.py', '--out-dir', '.', '--images'])
-execute_job({params!r})
+execute_job(['-c', 'import torch; print(torch.__version__, torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu")'])
+{demo_setup}execute_job({params!r})
 """
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--dataset", type=Path)
-    inputs.add_argument("--manifest", type=Path)
-    inputs.add_argument("--demo", choices=("policy","vision"))
-    parser.add_argument("--algo", choices=("bc","awr","iql","cql"), default="bc")
-    parser.add_argument("--encoder", choices=("gru","tcn","mlp"), default="gru")
-    parser.add_argument("--group-by", choices=("session","route"), default="session")
+    inputs.add_argument("--dataset", type=Path, help="64D V9 replay JSONL")
+    inputs.add_argument("--manifest", type=Path, help="V5 12D visual traversability manifest JSONL")
+    inputs.add_argument("--waypoint-labels", type=Path, help="V5 2D visual waypoint labels JSONL")
+    inputs.add_argument("--demo", choices=("policy", "vision", "waypoint"))
+    parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
+    parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")
+    parser.add_argument("--group-by", choices=("session", "route"), default="session")
+    parser.add_argument("--stack-frames", type=int, default=3, choices=range(1, 9))
+    parser.add_argument("--ablation", choices=("full", "no_direction", "no_spatial", "calibrated"), default="full")
+    parser.add_argument("--no-point-weight", type=float, default=1.0)
+    parser.add_argument("--in-w", type=int, default=48)
+    parser.add_argument("--in-h", type=int, default=28)
+    parser.add_argument("--visual-goal-branch", action="store_true", help="Enable V9 10D visual-goal residual branch")
+    parser.add_argument("--freeze-backbone", action="store_true", help="Freeze V9 backbone when training visual branch")
+    parser.add_argument("--backbone", type=Path, help="Optional pretrained vision.pt or policy.pt")
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int)
@@ -133,11 +316,12 @@ def main():
     parser.add_argument("--session", help="Use an existing GPU session and leave it running")
     parser.add_argument("--gpu", default="T4")
     parser.add_argument("--auth", choices=("oauth2", "adc"), default="oauth2")
-    parser.add_argument("--out-dir", type=Path, default=HERE/"artifacts"/"colab")
+    parser.add_argument("--out-dir", type=Path, default=HERE / "artifacts" / "colab")
     parser.add_argument("--dry-run", action="store_true", help="Check files and commands without network access")
     args = parser.parse_args()
-    if min(args.epochs, args.seq_len, args.hidden_dim, args.batch_size if args.batch_size is not None else 1) < 1:
-        parser.error("Epoch count, batch size, sequence length and hidden dimension must be positive")
+    if min(args.epochs, args.seq_len, args.hidden_dim, args.in_w, args.in_h,
+           args.batch_size if args.batch_size is not None else 1) < 1:
+        parser.error("Epoch count, batch size, sequence length, resolution and hidden dimension must be positive")
     if args.seed < 0 or args.seed >= 2**32:
         parser.error("Use a seed between 0 and 4294967295")
     run_id = "jev-" + uuid.uuid4().hex[:12]
@@ -149,23 +333,26 @@ def main():
     local_cli = HERE.parent / "build/colab-venv/bin/colab"
     if not cli and local_cli.is_file():
         cli = str(local_cli)
+
     def run(*argv):
         if args.auth == "adc":
             argv = ("--auth", "adc", *argv)
         print("colab", *argv, flush=True)
         if not args.dry_run:
             subprocess.run([cli, *argv], check=True)
+
     with tempfile.TemporaryDirectory() as tmp:
-        bundle = Path(tmp)/"job.zip"
+        bundle = Path(tmp) / "job.zip"
         package(args, bundle)
-        entry = Path(tmp)/"entry.py"
+        entry = Path(tmp) / "entry.py"
         source = remote_code(root, args, params)
-        inline_demo = bool(args.demo and not args.resume)
+        inline_demo = bool(args.demo and not args.resume and not args.backbone)
         if inline_demo:
-            # The CLI persists executed code in its history. Inline only public fixture generators.
             encoded = base64.b64encode(bundle.read_bytes()).decode("ascii")
-            source = (f"import base64, pathlib\npathlib.Path({root+'.zip'!r}).write_bytes("
-                      f"base64.b64decode({encoded!r}))\n" + source)
+            source = (
+                f"import base64, pathlib\npathlib.Path({root+'.zip'!r}).write_bytes("
+                f"base64.b64decode({encoded!r}))\n" + source
+            )
         compile(source, "remote_job", "exec")
         entry.write_text(source, encoding="utf8")
         print(f"Job {run_id} · upload {bundle.stat().st_size} bytes · output {out}")
@@ -178,22 +365,21 @@ def main():
             run("new", "-s", session, "--gpu", args.gpu)
         try:
             if not inline_demo:
-                run("upload", "-s", session, str(bundle), root+".zip")
-            remote = root+"/out/"+folder+"/"
+                run("upload", "-s", session, str(bundle), root + ".zip")
+            remote = root + "/out/" + folder + "/"
             try:
                 run("exec", "-s", session, "--timeout", "1800", "-f", str(entry))
             except (subprocess.CalledProcessError, KeyboardInterrupt):
-                # Try to rescue the latest complete epoch before releasing a temporary VM.
                 try:
-                    run("download", "-s", session, remote+"latest.pt", str(out/"latest.pt"))
+                    run("download", "-s", session, remote + "latest.pt", str(out / "latest.pt"))
                 except subprocess.CalledProcessError:
                     print("No checkpoint retrieved")
                 raise
             for name in files:
-                run("download", "-s", session, remote+name, str(out/name))
+                run("download", "-s", session, remote + name, str(out / name))
             if not args.dry_run:
-                report = json.loads((out/"metrics.json").read_text(encoding="utf8"))
-                if not all((out/name).stat().st_size > 0 for name in files):
+                report = json.loads((out / "metrics.json").read_text(encoding="utf8"))
+                if not all((out / name).stat().st_size > 0 for name in files):
                     raise IOError("Empty result file")
                 print("Best epoch", report["best_epoch"], "results", out)
         finally:
