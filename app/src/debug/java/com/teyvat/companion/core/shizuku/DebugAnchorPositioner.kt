@@ -56,14 +56,34 @@ object DebugAnchorPositioner {
                     bmp.recycle()
                     p to g
                 }
-                val target = planner.anchors.firstOrNull { it.id == anchorId }
-                    ?: error("Anchor id=$anchorId not found in teyvat_world_meta.json")
+                val target = if (anchorId == 0) null else (planner.anchors.firstOrNull { it.id == anchorId }
+                    ?: error("Anchor id=$anchorId not found in teyvat_world_meta.json"))
                 require(io.gamepadConnect()) { "Failed to connect virtual UHID gamepad" }
                 val extractor = GenshinFrameFeatureExtractor()
-                val b64 = io.captureScreenBase64Jpeg(960, 82)
-                require(b64.isNotBlank()) { "Failed to capture screen" }
-                val raw = Base64.decode(b64, Base64.DEFAULT)
-                val bmp = requireNotNull(BitmapFactory.decodeByteArray(raw, 0, raw.size))
+                suspend fun snapBmp(): android.graphics.Bitmap {
+                    val b64 = io.captureScreenBase64Jpeg(960, 82)
+                    require(b64.isNotBlank()) { "Failed to capture screen" }
+                    val raw = Base64.decode(b64, Base64.DEFAULT)
+                    return requireNotNull(BitmapFactory.decodeByteArray(raw, 0, raw.size))
+                }
+                // Dismiss any leftover map/drawer/menu cleanly before localizing
+                for (cleanTry in 1..5) {
+                    val b = snapBmp()
+                    val ow = try { extractor.extract(b).isOpenWorld } finally { b.recycle() }
+                    if (ow) break
+                    io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_B)
+                    kotlinx.coroutines.delay(130L)
+                    io.gamepadReset()
+                    kotlinx.coroutines.delay(550L)
+                    val bCheck = snapBmp()
+                    val ow2 = try { extractor.extract(bCheck).isOpenWorld } finally { bCheck.recycle() }
+                    if (ow2) break
+                    io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_A)
+                    kotlinx.coroutines.delay(130L)
+                    io.gamepadReset()
+                    kotlinx.coroutines.delay(550L)
+                }
+                val bmp = snapBmp()
                 val (feat, fix) = try {
                     val f = extractor.extract(bmp)
                     val h = kotlin.math.atan2(f.headingSin.toDouble(), f.headingCos.toDouble())
@@ -73,10 +93,22 @@ object DebugAnchorPositioner {
                 }
                 val startPos = fix?.pos ?: NavPoint(0f, 0f)
                 println("START_GPS x=${startPos.x} y=${startPos.y} ncc=${fix?.ncc ?: 0f} openWorld=${feat.isOpenWorld}")
+                if (target == null) return@runBlocking
                 println("TARGET_ANCHOR id=${target.id} name=${target.displayName} x=${target.x} y=${target.y}")
                 val teleporter = ScriptedMapTeleporter(io, extractor)
                 val res = teleporter.teleportToAnchor(startPos, target) { msg -> println("TELEPORT: $msg") }
                 println("RESULT success=${res.success} landed=(${res.landedPos.x},${res.landedPos.y}) detail=${res.detail}")
+                if (!res.success) {
+                    for (cleanTry in 1..4) {
+                        val b = snapBmp()
+                        val ow = try { extractor.extract(b).isOpenWorld } finally { b.recycle() }
+                        if (ow) break
+                        io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_A)
+                        kotlinx.coroutines.delay(130L)
+                        io.gamepadReset()
+                        kotlinx.coroutines.delay(550L)
+                    }
+                }
                 if (res.success) {
                     val b2 = io.captureScreenBase64Jpeg(960, 82)
                     if (b2.isNotBlank()) {

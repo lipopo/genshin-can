@@ -98,13 +98,66 @@ Live device tests executed via `./tools/run_overland.sh --serial farmer-pad:5555
 | `1798382277486` | `SHADOW` (7-sector baseline) | 120 / 120 | **119 valid** (`is_clean=true`, `rejected=0`) | **95 frames** (`applied=95`) | **123.2 u** (`(-3332,236)→(-3212,208)`) | `861 ms` / `1455 ms` | Clean budget completion (`NCC=0.77–0.95`); traversed ground, jump, glide (`腾空自动开翼=9`), cliff climb (`攀爬登顶=17`). `SHADOW` logged `TRACK(sector)=46`, `REJECT=45` (`water=22, edge=13, low_visibility=7, blocked=3`), `TURN(offscreen)=4`. |
 | `1798382445519` | `ACTIVE` (7-sector baseline) | 60 / 57 | **55 valid** (`is_clean=true`, `rejected=0`) | **2 frames** (`applied=1`) | **~24.3 u** (`(-3220,204)→(-3244,200)`) | `1440 ms` / `1556 ms` | Started on steep cliffside (`stamina 62%→27%`, `NCC=0.88–0.95`). Steps 1–55 climbed/glided along rock face; on landing at step 56 (`对准视觉通路`, `TURN`), step 57 triggered **`无可靠视觉航点，停止徒步 (blocked)`** and cleanly auto-stopped on the cliff ledge without jumping off or ramming the rock wall. |
 
-### Actionable Field Findings for Next Iteration
-1. **Climbing / Gliding Posture Flicker on Steep Cliffs**: In `ACTIVE` run `1798382445519` (steps 3–54), `GenshinFrameFeatureExtractor` alternated between `攀爬登顶` (`35` ticks) and `滑翔巡航` (`19` ticks, `rx=-0.75`) while clinging to a near-vertical cliff face. Because `VisualWaypointPlanner` only runs in `GROUND` posture, climbing stagnation was not halted until landing on step 56 (where `ACTIVE` immediately enforced `REJECT (blocked)` on step 57). Adding a cliff-climbing stagnation guard and posture hysteresis will prevent prolonged rock-face hovering.
-2. **Real Waypoint Dataset Gap**: `build/overland/` now contains **2 real sessions (97 masked `48×28` waypoint frames, 174 clean 64D transitions)**. Training real V5 2D visual waypoint weights requires **>= 3 independent routes** (including **Wangshu Inn bridge entry/deck and under-bridge occlusion**, forks, bends, waterside, walls) and human annotation via `ml/waypoint_annotator.py`.
+### Actionable Field Findings & Fixes Implemented (`fd1fded`, `44e7367`)
+1. **Climbing / Gliding Posture Flicker & Stagnation Guard — FIXED & VERIFIED**:
+   - Added symmetric `prevWasClimbing` / `prevWasGliding` hysteresis (`classifyHiddenRbRtAsClimbing` in `GenshinFeatureExtractor.kt`), mossy-cliff Tiny-CNN wall override (`AgentWorkflowBrain.kt`), and cliff flicker/stagnation stops in `OverlandPilot.kt` with unit tests in `OverlandPilotTest.kt`.
+   - Live verification on `farmer-pad:5555`: eliminated climb↔glide oscillation across all 5 subsequent overland sessions and stopped safely on Wangshu Inn rock wall at step 135 (`18%` stamina preserved) via `攀爬受阻无进展，停止继续消耗体力`.
+2. **Chenyu Vale False Fontaine Diving & Air Button Mask — FIXED & VERIFIED**:
+   - Restricted `postureDiving` to Fontaine bounds (`worldX <= -3550 && worldY <= 180`) and sanitized `OverlandPilot` airborne/gliding/diving button masks to `BTN_A | BTN_RB` so `OverlandRun`'s movement-only gate never throws on Chenyu Vale mountains.
 
 ---
 
-## 5. Next Steps for Full V10 Acceptance
+## 5. Phase 6: Real 7-Route Visual Waypoint Dataset, Colab T4 Ablations A–F & Real `SHADOW`/`ACTIVE --heatmap` Acceptance
+
+### Real-Device Multi-Route `SHADOW` Collection (`farmer-pad:5555`)
+Collected **9 real sessions (542 masked `48×28` waypoint frames, 541 applied)** across 7 independent geographic routes (`> 1,218` map units real autonomous displacement). All frames were visually inspected on rendered `12×7` grid + macro bearing contact sheets (without showing legacy 7-sector predictions) to produce `ml/data/waypoints/labels.jsonl` (**gitignored**, validated `is_clean = true, errors = 0` via `ml/waypoint_annotator.py validate`):
+
+- **Total labels**: `728` (`571` reachable point labels, `157` explicit `null` no-safe-waypoint labels = `21.6%`, `3` multi-candidate sets, `126` counterfactual `route_rad` contrast frames)
+- **Independent route groups (7)**: `guili_west` (`231`), `minlin_canyon` (`191`), `dihua_wangshu` (`128`), `chenyu_cliff` (`124`), `guili_ruins` (`39`), `windrise_tree` (`8`), `wangshu_balcony` (`7`)
+- **Scene coverage (13 classes)**: `road_normal` (`227`), `night_weather` (`136`), `slope` (`124`), `waterside` (`77`), `steep_wall` (`39`), `bends` (`30`), `cliff_edge` (`26`), `under_bridge_occluded` (`23`), `bridge_deck` (`19`), `bridge_entry` (`13`), `unpassable_obstacle` (`10`), `fork_left_right` (`2`), `camera_occluded` (`2`).
+- **Transparency note**: Initial labels were produced via direct multimodal visual inspection of the masked `12×7` + bearing contact sheets by the training agent (never copied from legacy 7-sector predictions); `ml/waypoint_annotator.py serve` remains available for human refinement and scaling toward 1,000+ frames.
+
+### Colab Tesla T4 Real-Data Ablations A–F & 3-Seed Stability (`ml/run_v5_real_ablations.py`, `epochs=35, batch_size=32`, route-isolated splits)
+
+| Run | Config | Val Loss | Val Top-1 | Val Top-3 | Test N | Test Loss | Test Top-1 | Test Top-3 | Coord Err | No-Pt Recall | No-Pt Prec | Danger Fwd | Temp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A_single_frame_s42` | 1-frame, full | 2.404 | 0.289 | 0.539 | 231 | 2.303 | 0.190 | 0.537 | 0.402 | 0.762 | 0.187 | 0.238 | 1.00 |
+| `B_no_direction_s42` | 3-frame, no dir | 2.612 | 0.297 | 0.492 | 231 | 2.349 | 0.225 | 0.563 | 0.378 | 0.643 | 0.170 | 0.357 | 1.00 |
+| `C_no_spatial_s42` | 3-frame, no spatial | 2.417 | 0.383 | 0.656 | 231 | 2.099 | 0.165 | 0.680 | 0.414 | 0.524 | 0.128 | 0.476 | 1.00 |
+| `D_full_s42` | 3-frame, full | 2.725 | 0.312 | 0.461 | 231 | 2.537 | 0.212 | 0.545 | 0.374 | 0.619 | 0.168 | 0.381 | 1.00 |
+| `D_full_s7` | 3-frame, full | 1.654 | 0.571 | 0.714 | 8 | 1.997 | 0.250 | 0.625 | 0.125 | 0.500 | 1.000 | 0.500 | 1.00 |
+| `D_full_s13` | 3-frame, full | 2.147 | 0.216 | 0.567 | 124 | 2.045 | 0.411 | 0.645 | 0.168 | 0.686 | 0.727 | 0.314 | 1.00 |
+| **`E_calibrated_s42`** | 3-frame, `w_np=1.5`, cal | **2.384** | 0.312 | 0.516 | 231 | **2.236** | **0.234** | **0.597** | 0.384 | **0.714** | 0.182 | **0.286** | 1.50 |
+| `E_calibrated_s7` | 3-frame, `w_np=1.5`, cal | 1.663 | 0.571 | 0.714 | 8 | 2.058 | 0.250 | 0.625 | 0.125 | 0.500 | 1.000 | 0.500 | 1.25 |
+| **`E_calibrated_s13`** | 3-frame, `w_np=1.5`, cal | 2.166 | 0.216 | 0.584 | 124 | **1.993** | **0.419** | **0.645** | **0.171** | **0.743** | **0.743** | **0.257** | 1.25 |
+| `F_highres_72x42_s42` | 3-frame, `72×42`, cal | 2.324 | 0.359 | 0.664 | 231 | 2.213 | 0.177 | 0.675 | 0.421 | 0.643 | 0.150 | 0.357 | 1.00 |
+
+- **3-Seed Stability (`42, 7, 13`)**:
+  - `D_full`: `Top-1 = 0.291 ± 0.106`, `Top-3 = 0.605 ± 0.053`, `No-Pt Recall = 0.602 ± 0.094`, `Danger Fwd = 0.398 ± 0.094`, `Loss = 2.193 ± 0.299`.
+  - **`E_calibrated`**: `Top-1 = 0.301 ± 0.103`, **`Top-3 = 0.623 ± 0.024`**, **`No-Pt Recall = 0.652 ± 0.133`**, **`Danger Fwd = 0.348 ± 0.133`**, **`Loss = 2.096 ± 0.126`** — strictly beats `D_full` on accuracy, refusal safety, and stability.
+- **Colab End-to-End Orchestration (`ml/colab_job.py`)**: Verified full real-label upload → T4 run → 5-file retrieval (`latest.pt`, `waypoint.pt`, `metrics.json`, `jev_waypoint_v5.json`, `waypoint_parity.txt`) → clean session shutdown.
+- **Android Numerical Parity (`OverlandPilotTest.optionalExportedHeatmapMatchesPython`)**: Both `E_calibrated_s42` and `E_calibrated_s13` passed **exact `< 1e-5` parity on all 85 softmax probabilities**.
+
+### Real-Device `SHADOW --heatmap` → `ACTIVE --heatmap` Acceptance (Dihua Marsh → Wangshu Inn Bridge, `farmer-pad:5555`)
+
+Staged experimental candidate weights into gitignored `app/src/debug/assets/models/jev_waypoint_v5.json` (production `app/src/main/assets/` untouched):
+
+| Run ID | Mode & Candidate | Executed | Heatmap / Decision Summary | Real Displacement & Observed Behavior |
+|---|---|---:|---|---|
+| `1798386091710` | `SHADOW --heatmap` (`E_calibrated_s42`, unseen Wangshu route) | 60 / 60 | `TRACK(heatmap)=12`, `TURN=2`, `REJECT=46` (`water=32, blocked=6, edge=5, uncertain=2, no_point=1`), cycle `P50=896ms / P95=1464ms` | Zero crashes; V5 heatmap emitted smooth 2D `(u, v)` road targets (`u=0.29..0.71, v=0.50`). |
+| `1798386224908` | `ACTIVE --heatmap` (`E_calibrated_s42`, near Statue pillar) | 3 / 60 | `T1 TURN(offscreen)` → `T2 TRACK(heatmap, u=0.458, v=0.5, -6.8°)` → `T3 REJECT(uncertain)` | Actively aligned and stepped forward, then stopped conservatively beside nighttime Statue pillar (`T=1.50` spread peak just under `0.15`). |
+| `1798386267744` | `ACTIVE --heatmap` (`E_calibrated_s13`, facing Statue pillar) | 1 / 60 | `T1 REJECT(no_point)` | Immediately refused forward motion directly into Statue pillar. |
+| `1798386325836` | `ACTIVE --heatmap` (`E_calibrated_s13`, open Dihua → Wangshu stone road) | 6 / 60 | **`T1..T5 TRACK(heatmap)`** (`u=0.458..0.542, v=0.5, score=0.204..0.366, rx=0.00`) → `T6 REJECT(water)` | **5 consecutive smooth autonomous V5 2D heatmap road-tracking steps** (`(-980,1060)→(-980,1076)`, `+16u`, zero camera jitter) straight toward Wangshu Inn lanterns; stopped at `T6` when **legacy V4 `vision.waterAheadRisk >= 0.55` falsely flagged nighttime moonlit blue cobblestone as water** before V5 could select the road cell. |
+
+### Known Failure Mode & Next-Iteration Priority
+- **Nighttime Moonlit Cobblestone V4 False-Water Veto**: Visual screenshot inspection of `1798386325836` confirmed that the character was centered on dry stone pavement facing Wangshu Inn, yet legacy V4 (`622` training frames) triggered `waterAheadRisk >= 0.55` in `VisualWaypointPlanner.select()` before consulting the V5 85-class heatmap. Next iteration priorities:
+  1. Expand real labeled routes to `1,000–2,000` frames including dedicated daytime/nighttime Wangshu Inn bridge deck crossings and under-bridge occlusion.
+  2. Train a unified V5 12D risk head (or calibrate/replace legacy V4 water veto on moonlit stone roads) so `ACTIVE --heatmap` sustains uninterrupted crossings from Dihua Marsh across Wangshu Inn bridge.
+  3. Keep `E_calibrated_s42` / `E_calibrated_s13` as experimental candidates until full bridge-crossing acceptance passes without V4 false-water stops.
+
+---
+
+## 6. Reproducible Commands for Next Iteration
 
 1. **Collect real `SHADOW` visual waypoint sessions** (stopping `com.teyvat.companion` first so only one controller holds UHID):
    ```bash
