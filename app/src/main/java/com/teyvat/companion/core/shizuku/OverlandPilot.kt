@@ -113,11 +113,12 @@ internal class OverlandPilot(private val model: StallModel?) {
             return base.copy(source = "overland", modeLabel = label, reason = label,
                 lx = lx, ly = ly, rx = rx, rt = 0f, buttonsMask = mask, holdMs = ms)
         }
+        val allowedAirMask = UhidVirtualGamepad.BTN_A or UhidVirtualGamepad.BTN_RB
         if (f.isDiving) {
             lastCliffPosture = 0
             climbGlideFlickers = 0
             climbStagnantTicks = 0
-            return base.copy(holdMs = 320)
+            return base.copy(rt = 0f, dpad = 0, buttonsMask = base.buttonsMask and allowedAirMask, holdMs = 320)
         }
         if (f.isClimbing || f.isGliding) {
             val curPosture = if (f.isClimbing) 1 else 2
@@ -142,7 +143,9 @@ internal class OverlandPilot(private val model: StallModel?) {
             climbStagnantTicks = 0
             cliffAnchor = null
         }
-        if (f.isGliding || f.isAirborne) return base.copy(holdMs = 320)
+        if (f.isGliding || f.isAirborne) {
+            return base.copy(rt = 0f, dpad = 0, buttonsMask = base.buttonsMask and allowedAirMask, holdMs = 320)
+        }
         if (f.isClimbing) {
             escapeSteps = 0
             // Never order a blind drop from height.

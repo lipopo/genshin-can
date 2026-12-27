@@ -1128,6 +1128,7 @@ class AgentWorkflowBrain(
                             hasGps = hasGps,
                             desiredBearingRad = controlRad,
                             worldX = liveX,
+                            worldY = liveY,
                             prevRx = prevRx,
                             prevLy = prevLy,
                             yawRateNorm = yawRateNorm,
@@ -1515,6 +1516,7 @@ class AgentWorkflowBrain(
         hasGps: Boolean,
         desiredBearingRad: Double,
         worldX: Float,
+        worldY: Float = 0f,
         prevRx: Float = 0f,
         prevLy: Float = 0f,
         yawRateNorm: Float = 0f,
@@ -1597,11 +1599,12 @@ class AgentWorkflowBrain(
             gridForwardSafe = gridLookahead.forwardSafe
         )
 
+        val inFontaineBounds = !hasGps || (worldX <= -3550f && worldY <= 180f)
         if (pred3d == null) {
             return raw.copy(
                 targetBearingNorm = bearingNorm,
                 upperWallRatio = fusedUpperWall,
-                postureDiving = if (hasGps && worldX > -2400f) 0f else raw.postureDiving,
+                postureDiving = if (inFontaineBounds) raw.postureDiving else 0f,
                 v7 = v7Ctx,
                 v8 = v8Ctx
             )
@@ -1626,7 +1629,7 @@ class AgentWorkflowBrain(
             roadAheadCenter = maxOf(raw.roadAheadCenter, pred3d.groundWalkable * 0.85f),
             postureGliding = if (overrideMossyCliffClimb) 0f else raw.postureGliding,
             postureClimbing = if (overrideMossyCliffClimb) 1f else raw.postureClimbing,
-            postureDiving = if (hasGps && worldX > -2400f) 0f else raw.postureDiving,
+            postureDiving = if (inFontaineBounds) raw.postureDiving else 0f,
             v7 = v7Ctx,
             v8 = v8Ctx
         )
