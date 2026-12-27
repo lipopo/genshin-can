@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>过河送信 · 三层决策实验室</title>
+<style>
+* {box-sizing:border-box}
+:root {--paper:#f6f5ef;--text:#172e2b;--muted:#5a6c68;--line:#dedfd5;--teal:#096855;--orange:#a54722}
+body {margin:0;background:var(--paper);color:var(--text);font:15px/1.6 "Microsoft YaHei UI","PingFang SC",system-ui,sans-serif}
+main {max-width:1200px;margin:auto;padding:44px 32px}
+header,.bar,.switch,.stepper,.brand,.nav,.sequence {display:flex;align-items:center;gap:12px}
+header,.bar,.nav {justify-content:space-between;flex-wrap:wrap}
+h1,h2,p,dl,dd {margin:0}
+h1 {font-size:clamp(26px,4vw,36px);letter-spacing:-.04em;font-weight:670}
+h2 {font-size:23px;letter-spacing:-.03em}
+p,dt,small,footer {color:var(--muted)}
+button {font:inherit;cursor:pointer;border:none;border-radius:8px;background:none;color:inherit;padding:8px 13px}
+button:focus-visible,summary:focus-visible {outline:3px solid #be7227;outline-offset:2px}
+button:disabled {opacity:.4;cursor:default}
+button:enabled:hover {background:#ebede6}
+.brand,.caption,small {font-size:13px;font-weight:600}
+.brand {color:var(--teal);letter-spacing:.08em;margin-bottom:9px;gap:9px}
+.mono,.seq,.caption {font-variant-numeric:tabular-nums}
+.layout {display:grid;grid-template-columns:326px minmax(0,1fr);gap:24px;align-items:start;margin-top:28px}
+aside,article {background:#fffefa;border:1px solid var(--line);border-radius:18px;overflow:hidden}
+aside {padding:20px 12px 12px}
+article {padding:26px 28px;min-width:0}
+.case {display:grid;align-items:center;grid-template-columns:1fr 59px 63px;width:100%;text-align:left;min-height:50px;padding:0 6px 0 12px;font-size:14px}
+.case span:not(:first-child) {text-align:center;color:var(--teal);font-size:13px}
+.case span.bad {color:var(--orange)}
+.case span.pause {color:#605593}
+.case[aria-pressed=true] {background:#e1f0e9;font-weight:650;box-shadow:inset 3px 0 var(--teal)}
+.labels {min-height:30px;color:var(--muted);font-size:13px}
+.labels span:not(:first-child) {color:inherit}
+aside p {padding:14px 12px 6px;border-top:1px solid var(--line);margin-top:10px;font-size:13px}
+.switch {gap:4px;font-size:14px;padding:4px;background:var(--paper);border-radius:10px}
+.switch button {padding:6px 12px}
+button[aria-pressed=true]:not(.case),.next,button.next:enabled:hover {background:var(--teal);color:white}
+#note {margin-top:6px;font-size:14px}
+.nav {margin:28px 0 10px;font-size:14px}
+.stepper {gap:6px}
+.stepper button {padding:6px 12px}
+#prev {border:1px solid var(--line)}
+.sequence {gap:5px;flex-wrap:wrap}
+.seq {padding:0;min-width:26px;flex:1 1 4%;height:32px;font-size:13px;border-radius:5px;background:#f0f0e9;color:var(--muted)}
+.seq.past {color:var(--teal);background:#dfefe9}
+.seq[aria-current=step],.seq[aria-current=step]:hover {background:var(--teal);color:white;font-weight:bold}
+dl {display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0}
+dt {font-size:13px}
+dd {font-weight:600;font-size:16px}
+.decision {border-radius:13px;background:#143f39;color:#fff;padding:20px 22px}
+.decision .caption {color:#bde7d8}
+#verb {font-size:22px;font-weight:600;margin-top:5px}
+#reason {color:#e0efea;font-size:14px}
+#after {padding-top:14px;border-top:1px solid #ffffff36;margin-top:14px;font-size:14px}
+.record {display:flex;gap:14px;margin-top:15px;font-size:14px}
+.record small {min-width:56px;line-height:1.8}
+details {margin-top:23px;border-top:1px solid var(--line);padding-top:16px;font-size:14px}
+summary {cursor:pointer;color:var(--teal);font-weight:600}
+pre {font:13px/1.6 Consolas,"Microsoft YaHei",monospace;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--paper);padding:15px;border-radius:8px}
+footer {margin-top:21px;font-size:13px}
+@media(max-width:930px){.layout{grid-template-columns:1fr}#cases{display:grid;grid-template-columns:repeat(2,1fr);gap:3px 12px}.labels{display:none}.case{grid-template-columns:1fr 44px 55px}aside:before{content:"场景对比　/　右侧依次为无记录、有记录";font-size:13px;color:var(--muted);margin-left:10px}}
+@media(max-width:640px){main{padding:22px 14px}#cases{grid-template-columns:1fr}.case{min-height:42px;grid-template-columns:1fr 58px 68px}article{padding:18px}.seq{flex:0 0 calc((100% - 45px)/10);min-width:23px}.nav{margin-top:20px}.stepper button{padding:6px 9px}dl{grid-template-columns:repeat(2,1fr)}.layout{gap:15px;margin-top:16px}.decision{padding:15px}#verb{font-size:20px}}
+</style>
+<main>
+  <div class="brand">
+    <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="10.5"/><path d="M17 6 14 14 7 18 10 10Z" fill="currentColor"/></svg>
+    YS-MK　/　离线推演
+  </div>
+  <header>
+    <div><h1>过河送信 · 三层决策实验室</h1><p>把信交给指定调查员，等任务记录更新后再报告完成。</p></div>
+    <small>合成场景　·　规则策略　·　单轮上限 20 步</small>
+  </header>
+  <div class="layout">
+    <aside aria-label="场景选择与实验结果">
+      <div class="case labels"><span>场景对比</span><span>无记录</span><span>有记录</span></div>
+      <div id="cases"></div>
+      <p>两组都能看见当前状态和上一步反馈。「有记录」额外保留失败路线和中断的目标。正确暂停单独统计。</p>
+    </aside>
+    <article>
+      <div class="bar">
+        <h2 id="name"></h2>
+        <div class="switch" role="group" aria-label="跨步记录">
+          <button id="without">无记录</button><button id="with">有记录</button>
+        </div>
+      </div>
+      <p id="note"></p>
+      <div class="nav">
+        <strong id="position" class="mono"></strong>
+        <div class="stepper">
+          <button id="start">回到开头</button><button id="prev">上一步</button><button id="next" class="next">下一步</button>
+        </div>
+      </div>
+      <div id="sequence" class="sequence" role="group" aria-label="跳至指定决策"></div>
+      <section aria-live="polite">
+        <dl id="view"></dl>
+        <div class="decision">
+          <div class="caption" id="level"></div>
+          <div id="verb"></div><p id="reason"></p>
+          <div id="after"></div>
+        </div>
+        <div class="record"><small>决策前记录</small><span id="memory"></span></div>
+        <div class="record"><small>上步反馈</small><span id="feedback"></span></div>
+      </section>
+      <details><summary>查看本步模型输入与规则输出示例</summary>
+        <pre id="request"></pre><strong>输出格式</strong><pre id="reply"></pre>
+      </details>
+    </article>
+  </div>
+  <footer>时间线中的每一步代表一次决策，时长可不同。结果由本地模拟器计算，未调用模型或游戏客户端。体力、距离和角色均为示例设定。</footer>
+</main>
+<script src="decision.js"></script>
+<script>
+'use strict';
+const { cases, run, actions } = DecisionLab;
+const el = id => document.getElementById(id);
+const write = (id, value) => el(id).textContent = value;
+const runs = cases.map((_, i) => [run(i, false), run(i, true)]);
+let scenario = cases.length - 1, historyOn = 1, stepIndex = 2;
+const span = (value, cls = '') => {
+  const s = document.createElement('span');
+  s.className = cls; s.textContent = value; return s;
+};
+cases.forEach((c, i) => {
+  const b = document.createElement('button');
+  b.className = 'case';
+  b.append(span(c.name));
+  for (const {result} of runs[i]) b.append(span(result, result === '超时' ? 'bad' : result === '正确暂停' ? 'pause' : ''));
+  b.setAttribute('aria-label', c.name + '，无记录' + runs[i][0].result + '，有记录' + runs[i][1].result);
+  b.onclick = () => {
+    scenario = i;
+    const [a, z] = runs[i];
+    const diff = z.trace.findIndex((t,k) => t.decision.action !== a.trace[k]?.decision.action);
+    stepIndex = Math.max(0, diff); draw();
+  };
+  el('cases').append(b);
+});
+function draw() {
+  const {trace, result} = runs[scenario][historyOn];
+  const max = trace.length;
+  stepIndex = Math.max(0, Math.min(stepIndex, max-1));
+  const {input, decision, feedback} = trace[stepIndex];
+  const v = input.view;
+  write('name', cases[scenario].name); write('note', cases[scenario].note);
+  Array.from(el('cases').children).forEach((b,i) => b.setAttribute('aria-pressed', i === scenario));
+  el('with').setAttribute('aria-pressed', historyOn === 1);
+  el('without').setAttribute('aria-pressed', historyOn === 0);
+  write('position', '第 ' + (stepIndex + 1) + ' / ' + max + ' 步　·　结局 ' + result);
+  el('prev').disabled = el('start').disabled = stepIndex === 0;
+  el('next').disabled = stepIndex === max-1;
+  const seq = el('sequence');
+  if (seq.children.length !== max) {
+    seq.replaceChildren();
+    trace.forEach((_,i) => {
+      const b = document.createElement('button');
+      b.textContent = i + 1;
+      b.onclick = () => { stepIndex = i; draw(); };
+      seq.append(b);
+    });
+  }
+  Array.from(seq.children).forEach((b,i) => {
+    b.setAttribute('aria-label','第 ' + (i+1) + ' 步，' + actions[trace[i].decision.action]);
+    b.className = 'seq' + (i < stepIndex ? ' past' : '');
+    b.setAttribute('aria-current', i === stepIndex ? 'step' : 'false');
+  });
+  const view = el('view'); view.replaceChildren();
+  for (const [key, value] of [['位置',v.place],['当前追踪',v.tracking],['体力 / 生命',v.stamina+' / '+v.hp],['界面',v.mode],
+    ['目标偏移', v.targetOffset === null ? '不可见' : v.targetOffset === 0 ? '居中' : (v.targetOffset < 0 ? '左 ' : '右 ') + Math.abs(v.targetOffset) + ' 格'],
+    ['交互提示',v.prompt ?? '无'],['任务记录',v.record],['剩余步数',input.stepsLeft]]) {
+    const pair = document.createElement('div'), label = document.createElement('dt'), data = document.createElement('dd');
+    label.textContent = key; data.textContent = value; pair.append(label, data); view.append(pair);
+  }
+  write('level', decision.layer + '决策　/　' + decision.action);
+  write('verb', actions[decision.action]); write('reason', decision.reason);
+  write('after','执行结果　' + feedback);
+  const m = input.memory;
+  write('memory', m ? [m.failedRoutes.length ? '已失败的路线为' + m.failedRoutes.join('、') : '', m.suspendedGoal].filter(Boolean).join('　·　') || '暂无失败或中断' : '未提供跨步记录');
+  write('feedback', input.feedback);
+  write('request', JSON.stringify(input, null, 2));
+  write('reply', JSON.stringify({rev:decision.rev, action:decision.action}, null, 2));
+}
+el('with').onclick = () => {historyOn = 1; draw();};
+el('without').onclick = () => {historyOn = 0; draw();};
+el('prev').onclick = () => {stepIndex--; draw();};
+el('next').onclick = () => {stepIndex++; draw();};
+el('start').onclick = () => {stepIndex = 0; draw();};
+draw();
+</script>
+</html>

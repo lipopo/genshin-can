@@ -1,36 +1,18 @@
-# 强化学习奖励设计与时间归因修复 (`REWARD_DESIGN`)
+# 跑图奖励与时间对齐
 
-源码：`app/src/main/java/com/teyvat/companion/core/shizuku/JevRlReplayLogger.kt` 与 `ml/reward_engine.py`
+[Android 记录器](../app/src/main/java/com/teyvat/companion/core/shizuku/JevRlReplayLogger.kt)在得到下一次观测时结算前一动作。对每条转移使用 `s_t, a_t, s_{t+1}` 和前一次摇杆值、两次目标距离、地形等上下文。改变下一步动作不会改变本步奖励。
 
-## 1. P0-2 时间归因缺陷根因与彻底修复
-
-在旧实现中，第 `t+1` 步调用 `recordStep` 时，将本步新选择的动作 `a_{t+1}`（转向抖动、按键、冲刺）直接用于计算写入上一条经验 `(s_t, a_t, r_t, s_{t+1})` 的奖励 `r_t`，导致离线实验中仅修改未来动作 `a_{t+1}` 即可使历史奖励从 `-2.05` 突变为 `0`。
-
-新版严格实现标准 MDP 转移元组：
-`(s_t, a_t, r_t, s_{t+1}, terminated, truncated)`
-
-关键工程保证：
-1. **零未来动作泄漏**：`computeTransitionReward(...)` 的函数签名仅接收 `(prevFeatures, prevAction, prevPrevExecRx, prevDistToGoal, prevHpRatio, nextPos, nextDistToGoal, nextFeatures, terrainGrid)`，在编译期即杜绝 `a_{t+1}` 介入 `r_t` 计算（已由 `AgentSystemTest.p0_rlRewardTemporalAttributionImmuneToFutureActionMutation` 与 `ml/reward_engine.py` 双端验证）。
-2. **原始动作与仲裁动作分离记录**：每条 JSONL 转移同时保存 `raw_rx / raw_ly / raw_lx / raw_mask / m`（策略原始输出）与 `rx / ly / lx / mask`（规则/门禁后实际执行动作）、`overridden`、`dur_ms`、`ts / ts2`。
-3. **终止与截断明确分离**：严格区分 `terminated`（自然完成）与 `truncated`（超时截断 / 人工取消 / 环境异常），并在 `try/finally` 中调用 `finishEpisode(...)` 可靠落盘最后一条转移与幂等关闭流。
-4. **跨任务/跨专家边界隔离**：`sessionId` 或 `specialistId` 变更时重置待定转移，严禁拼接无关轨迹。
-
-## 2. 多目标拆分奖励 (`RewardBreakdown`)
-
-| 分量 | 设计目的 | 避免的奖励投机 |
+| 分量 | 触发条件 | 取值 |
 |---|---|---|
-| `progressReward` | 沿规划航点/目标有效距离推进奖励（截断于 `[-1.5, +2.2]`） | 防止瞬移/跳变产生异常梯度 |
-| `terrainReward` | 主路/安全地形通行正向激励 | 防止无意义绕进水域或乱撞野地 |
-| `survivalReward` | 掉血惩罚与生存保持 | 防止低血贪拾取或硬扛伤害 |
-| `hazardPenalty` | 低体力下水、低体力攀爬、面对死墙硬推、受阻停滞惩罚 | 直接抑制撞墙/淹死/卡死 |
-| `smoothnessPenalty` | 基于 `|a_t.rx - a_{t-1}.rx|` 的转向抖动惩罚 | 消除 S 型高频摇晃 |
-| `loopPenalty` | 基于局部回访密度的重复访问惩罚 | 抑制原地转圈 |
-| `completionBonus` | 仅当 `OutcomeVerifier` 实证核验目标完成时发放（+6.0 / +3.0 per verified delta） | 防止“只跑近不核验”刷局部奖励 |
-| `safetyViolationPenalty` | 触发 `ActionGate` 安全拦截时扣除 `-1.5` | 惩罚越权、过期或非法界面动作 |
+| 进度 | 前后距离差限制在 ±18，再乘 0.2 | −3.6 至 3.6 |
+| 地形 | 下一位置的道路、浅水、深水、其他 | +0.25、−0.4、−1.2、0 |
+| 生存 | 上一步 HP 大于 5% 且损失超过 4 个百分点 | −5 |
+| 风险 | 低体力游泳、低体前进入水、撞墙、受阻前推、不可行攀爬、触发脱困 | 依次为 −2.6、−2.8、−2.4、−2、−2.2、−3，可叠加 |
+| 脱险与平滑 | 危险前停下转向、相邻转向变化、剧烈反向、对齐巡航 | +0.6、−0.45 × 变化量、−0.6、+0.35 |
+| 重访 | 下一观测局部重访密度至少 0.5 | −1.25 × 密度 |
+| 终点 | 自然终止且剩余距离不超过 21.6 单位 | +15 |
+| 安全 | 调用者标记安全违规 | −4 |
 
-## 3. 数据完整性校验器
+到达判据使用 18 单位。奖励函数有 1.2 倍容差，但它自身不能宣布任务完成。实验室还有采集核验增量奖励，与真机跑图回放分开解释。某些外部干预会直接断开轨迹，并不一定生成负奖励。
 
-- Kotlin 端：`JevRlReplayLogger.validateReplayFile(File)` / `validateReplayLines(List<String>)`
-- Python 端：`ml/data_validator.py`（零第三方依赖）
-
-校验项涵盖：JSON 合法性、`s`/`s2` 维度一致性、`NaN/Inf` 数值检测、时间戳单调递增检测、`terminated && truncated` 矛盾检测、动作范围告警与自动按会话/时间间隔切分 Episode。
+[Python 分量计算](../ml/reward_engine.py)用于独立检查，`python3 ml/reward_engine.py` 运行时间归因自测。原始 JSONL 未包含全部地形、定位和脱困上下文，因此无法仅凭两个状态向量精确还原历史奖励。训练直接使用日志的 `r`。丢失终态时不要复制上一帧，详见[数据规范](MODEL_TRAINING.md)。

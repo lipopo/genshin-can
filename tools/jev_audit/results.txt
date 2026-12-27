@@ -1,0 +1,70 @@
+jev-v8.0-rl-64d-iql-awr-wall-stamina-loop 168997 jev-visual-3d-cnn-v4-wall-water-12d 17916
+scene n | Brain changes under neutral policy | mode mismatches raw vs fused | LY reversals after Brain | both confidences > .90 among mismatches | Brain any mode change | Brain non-RX changes vs neutral | Guided any mode change (same proposal) | Guided vs Brain (same proposal) | mask difference (same proposal)
+ground   36 | 24 |  0 |  0 |  0 |  0 | 24 | 36 | 36 |  0
+road     36 |  0 |  0 |  0 |  0 |  0 |  0 | 36 | 36 |  2
+wall     36 |  0 | 36 |  0 | 36 |  0 |  0 | 36 | 36 |  0
+water    36 |  0 |  1 |  0 |  0 |  0 |  0 | 36 | 36 |  0
+air      36 |  0 |  0 |  0 |  0 |  0 |  0 | 36 | 36 |  8
+glide    36 | 24 |  0 |  0 |  0 |  0 |  0 | 36 | 34 |  0
+swim     36 |  0 |  0 |  0 |  0 |  0 |  0 | 36 | 36 | 18
+climb    36 |  0 |  8 | 18 |  6 |  0 |  0 | 36 | 35 |  9
+HUD: OPEN_WORLD_GAMEPAD route=RUN_TRAVERSAL_STEP open=0.0 model=(0.000,0.000,0.000,0,0) conf=1.0 cnn=3D-CNN open=[0.44,0.44,0.40,0.52,0.55,0.62,0.60] walk=0.31 wall=0.35 drop=0.00
+HUD: brain with valid fix and road=(0.000,-1.000,0.000,0,128)
+Missing stamina: 游泳 0.04597701 -> 游泳 0.18
+Two open flanks, blocked center: soft steer=0.0
+Fork action=(0.000,-0.450,0.000,0,0)
+NaN bearing result: Success((NaN,NaN,NaN,0,0))
+open input:(-0.029,-0.929,0.014,0,128) vs truncated 18D (0.000,0.000,0.000,0,0)
+mirror ground 0 left=(0.003,-0.952,-0.002,0,128) right=(0.003,-0.952,-0.002,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 10 left=(0.005,-0.951,-0.002,0,128) right=(-0.001,-0.952,0.016,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 20 left=(0.007,-0.951,-0.053,0,128) right=(-0.004,-0.953,0.098,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 45 left=(0.006,-0.955,-0.518,0,0) right=(-0.009,-0.973,0.527,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 90 left=(0.002,-0.437,-0.859,0,0) right=(-0.001,-0.470,0.850,0,0) modes=CRUISE_RUN,CRUISE_RUN
+Wall left flank clear in grid and CNN, symmetric manual side cues: Brain=(-0.298,0.400,-0.850,0,0) Guided=(0.000,0.250,0.880,0,0) Direct=(-0.041,-0.859,0.095,0,128)
+mirror=false raw CRUISE_RUN p=0.9997 V=9.660 btnA=0.002/0.000 (-0.041,-0.859,0.095,0,128)
+mirror=false grid DETOUR_LEFT p=1.0000 V=10.659 btnA=0.000/0.000 (-0.045,-0.016,-0.686,0,0)
+mirror=false vision DETOUR_LEFT p=0.9657 V=11.221 btnA=0.000/0.000 (-0.097,-0.065,-0.596,0,0)
+mirror=false full DETOUR_LEFT p=1.0000 V=10.620 btnA=0.000/0.000 (-0.072,0.087,-0.694,0,0)
+mirror=false omit48 DETOUR_LEFT p=1.0000 V=10.912 btnA=0.000/0.000 (-0.104,0.093,-0.698,0,0)
+mirror=true raw CRUISE_RUN p=0.9997 V=9.660 btnA=0.002/0.000 (-0.041,-0.859,0.095,0,128)
+mirror=true grid DETOUR_RIGHT p=1.0000 V=10.619 btnA=0.000/0.000 (0.039,-0.004,0.674,0,0)
+mirror=true vision DETOUR_RIGHT p=0.8441 V=10.240 btnA=0.000/0.000 (0.004,-0.169,0.563,0,0)
+mirror=true full DETOUR_RIGHT p=1.0000 V=10.117 btnA=0.000/0.000 (0.089,0.118,0.697,0,0)
+mirror=true omit48 DETOUR_RIGHT p=1.0000 V=10.579 btnA=0.000/0.000 (0.096,0.094,0.696,0,0)
+Air raw n=513 deploy=380 missing A=29 highConfMissing=0
+Missing A after routing the same DEPLOY proposals through each decoder (controlled comparison, no water): Brain=0 Guided=0 Direct=29
+Direct input subset, bearing=0 n=27 deploy=27 missing A=0
+raw risk=0.0 modes={CRUISE_RUN=59, DEPLOY_GLIDER=112} missing A=13
+raw risk=0.45 modes={CRUISE_RUN=44, DEPLOY_GLIDER=127} missing A=10
+raw risk=0.8 modes={CRUISE_RUN=30, DEPLOY_GLIDER=141} missing A=6
+Conflict fused deg=0 st=0.1 risk=0.45 DEPLOY_GLIDER p=0.9821 V=6.610 btnA=0.197/0.000 (0.009,-0.831,-0.008,0,0)
+Air fused n=513 deploy=262 missing A=135 highConfMissing=63
+Missing A after routing the same DEPLOY proposals through each decoder (controlled comparison, no water): Brain=0 Guided=0 Direct=135
+fused risk=0.0 modes={CRUISE_RUN=127, DEPLOY_GLIDER=44} missing A=44
+fused risk=0.45 modes={CRUISE_RUN=74, DEPLOY_GLIDER=97} missing A=77
+fused risk=0.8 modes={CRUISE_RUN=50, DEPLOY_GLIDER=121} missing A=14
+Air risk=0.0 model=DEPLOY_GLIDER p=0.9958 V=5.010 btnA=0.530/0.000 (0.010,-0.830,-0.004,0,1) final=(0.000,-0.800,0.000,0,1)
+Air risk=0.44 model=DEPLOY_GLIDER p=0.9958 V=-2.809 btnA=0.670/0.000 (0.004,-0.854,0.000,0,1) final=(0.000,-0.800,0.000,0,1)
+Air risk=0.46 model=DEPLOY_GLIDER p=0.9957 V=-3.101 btnA=0.672/0.000 (0.003,-0.854,0.001,0,1) final=(0.000,0.350,0.800,0,0)
+Absolute heading ground modes={CRUISE_RUN=36} rx=[-0.002,0.005] ly=[-0.955,-0.951]
+Absolute heading road modes={CRUISE_RUN=36} rx=[-0.002,0.005] ly=[-0.955,-0.951]
+Absolute heading wall modes={DETOUR_LEFT=36} rx=[-0.698,-0.686] ly=[0.076,0.091]
+Absolute heading water modes={CRUISE_RUN=36} rx=[-0.004,0.002] ly=[-0.902,-0.876]
+Absolute heading air modes={DEPLOY_GLIDER=36} rx=[-0.003,-0.001] ly=[-0.821,-0.819]
+Absolute heading glide modes={GLIDE_CRUISE=36} rx=[0.009,0.013] ly=[-0.949,-0.949]
+Absolute heading swim modes={SWIM_SAFE=36} rx=[0.010,0.019] ly=[-0.939,-0.932]
+Absolute heading climb modes={CLIMB_WALL=36} rx=[0.003,0.010] ly=[-0.913,-0.910]
+revisit=0.0 pre-stagnation-test CRUISE_RUN p=1.0000 V=17.199 btnA=0.000/0.000 (0.003,-0.951,-0.001,0,128) arbitration alone=(0.000,-1.000,0.000,0,128)
+revisit=0.45 pre-stagnation-test CRUISE_RUN p=0.9999 V=14.479 btnA=0.000/0.000 (-0.035,-0.934,0.023,0,128) arbitration alone=(0.000,-1.000,0.000,0,128)
+revisit=0.7 pre-stagnation-test CRUISE_RUN p=0.9971 V=12.413 btnA=0.000/0.000 (-0.049,-0.914,0.045,0,128) arbitration alone=(0.000,-1.000,0.000,0,128)
+revisit=0.92 pre-stagnation-test CRUISE_RUN p=0.9023 V=10.517 btnA=0.000/0.000 (-0.054,-0.892,0.047,0,128) arbitration alone=(0.000,-1.000,0.000,0,128)
+wall both DETOUR_LEFT p=1.0000 V=10.620 btnA=0.000/0.000 (-0.072,0.087,-0.694,0,0)
+wall reset 32-43 DETOUR_LEFT p=0.9999 V=9.435 btnA=0.000/0.000 (-0.027,0.015,-0.603,0,0)
+wall reset 44-63 DETOUR_LEFT p=0.9972 V=13.257 btnA=0.000/0.000 (-0.127,-0.572,-0.376,0,0)
+wall reset 32-63 CRUISE_RUN p=0.9995 V=9.602 btnA=0.001/0.000 (-0.034,-0.877,0.062,0,128)
+wall only 0-31 raw DETOUR_LEFT p=1.0000 V=10.604 btnA=0.000/0.000 (-0.042,0.064,-0.688,0,0)
+Uniform -1.0 wall=0.9967 water=0.0000 ground=0.0042 steer=0.0126
+Uniform 0.0 wall=0.7864 water=0.0070 ground=0.0896 steer=0.0608
+Uniform 1.0 wall=0.2213 water=0.0001 ground=0.4485 steer=-0.1444
+Same transition, next LY=-1 vs 0: -2.0500002 vs 0.0
+Unchanged position, no hazards, no revisit penalty, road: forward=0.6, stop=0.25

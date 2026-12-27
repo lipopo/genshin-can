@@ -2,10 +2,12 @@
 
 源码：`core/agent/EvaluationLab.kt`、`core/agent/AgentLabController.kt`、`ui/agent/AgentLabDialog.kt`
 
+当前结果与复现命令见[多种子回归报告](PERFORMANCE_REPORT.md)。真实游戏截图另走[只读画面验证](PROJECT_GUIDE.md#设备画面回归)。
+
 ## 1. 三种纯离线运行模式（零实机账号接触）
 
 1. **Synthetic Environment（合成仿真环境）**：可重置、可设随机种子、可自由开关 14 项异常注入的 2.5D 物理仿真世界，动作 `(lx, ly, rx, rt, buttonsMask)` 真实驱动位置、朝向、体力、血量、墙壁碰撞、水域惩罚与交互回执。
-2. **Replay Environment（离线轨迹回放）**：加载已授权的 JSONL 经验回放（44D/64D），通过 `JevRlReplayLogger.validateReplayLines` 审计数据完整性，并在真实 `JevTraversalPolicy` 上重放计算模式一致率、转向 MAE 与推理延迟。界面与报告均明确声明：**离线回放只能验证既有轨迹上的模型决策一致性，不能直接证明未执行动作在真实环境中的反事实转移效果**。
+2. **Replay Environment（离线轨迹回放）**：对 64 维 JSONL 执行审计，界面自回放直接使用当前轨迹中相邻两帧的策略输入，通过 `JevRlReplayLogger.validateReplayLines` 审计数据完整性，并在真实 `JevTraversalPolicy` 上重放计算模式一致率、转向 MAE 与推理延迟。界面与报告均明确声明：**离线回放只能验证既有轨迹上的模型决策一致性，不能直接证明未执行动作在真实环境中的反事实转移效果**。
 3. **Mock Environment（模拟执行器）**：`MockAgentExecutor` 完整实现 `ShizukuExecutor` 接口，完全隔离 Android 系统服务、ADB 与真实游戏客户端。
 
 ## 2. 首条端到端标志性测试任务

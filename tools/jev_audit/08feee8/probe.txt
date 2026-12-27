@@ -1,0 +1,24 @@
+jev-v8.0-rl-64d-iql-awr-wall-stamina-loop 168997 jev-visual-3d-cnn-v4-wall-water-12d 17916
+HUD: OPEN_WORLD_GAMEPAD route=RUN_TRAVERSAL_STEP open=0.0 model=(0.000,0.000,0.000,0,0) conf=1.0 cnn=3D-CNN open=[0.44,0.44,0.40,0.52,0.55,0.62,0.60] walk=0.31 wall=0.35 drop=0.00
+HUD: brain with valid fix and road=(0.000,-1.000,0.000,0,128)
+Missing stamina: 游泳 0.04597701 -> 游泳 0.18
+Two open flanks, blocked center: soft steer=0.0
+Fork action=(0.000,-0.450,0.000,0,0)
+NaN bearing result: Success((NaN,NaN,NaN,0,0))
+open input:(-0.029,-0.929,0.014,0,128) vs truncated 18D (0.000,0.000,0.000,0,0)
+mirror ground 0 left=(0.003,-0.952,-0.002,0,128) right=(0.003,-0.952,-0.002,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 10 left=(0.005,-0.951,-0.002,0,128) right=(-0.001,-0.952,0.016,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 20 left=(0.007,-0.951,-0.053,0,128) right=(-0.004,-0.953,0.098,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 45 left=(0.006,-0.955,-0.518,0,0) right=(-0.009,-0.973,0.527,0,128) modes=CRUISE_RUN,CRUISE_RUN
+mirror ground 90 left=(0.002,-0.437,-0.859,0,0) right=(-0.001,-0.470,0.850,0,0) modes=CRUISE_RUN,CRUISE_RUN
+Same transition, next LY=-1 vs 0: 0.35 vs 0.35
+Unchanged position, no hazards, no revisit penalty, road: previous LY=-1, next LY=-1 then 0: 0.6, 0.6
+Unified invalid raw=(0.000,0.000,0.000,0,0) final=AgentActionProposal(source=unified_nav_arbiter_JEV_V8_FULL, modeIndex=0, modeLabel=锁航直冲(1步), lx=0.0, ly=-1.0, rx=0.0, rt=0.0, dpad=0, buttonsMask=128, holdMs=240, requiresResourceSpend=false, isDestructiveUiAction=false, confidence=1.0, reason=锁航直冲(1步))
+Water=0.44 Brain raw=DEPLOY_GLIDER p=0.9958 V=-2.809 btnA=0.670/0.000 (0.004,-0.854,0.000,0,1) final=(0.000,-0.800,0.000,0,1) Unified raw=DEPLOY_GLIDER p=1.0000 V=8.304 btnA=0.997/0.000 (-0.002,-0.811,0.010,0,1) final=AgentActionProposal(source=unified_nav_arbiter_JEV_V8_FULL, modeIndex=5, modeLabel=腾空自动开翼, lx=0.0, ly=-0.8, rx=0.0, rt=0.0, dpad=0, buttonsMask=1, holdMs=240, requiresResourceSpend=false, isDestructiveUiAction=false, confidence=0.9999579, reason=腾空自动开翼)
+Water=0.46 Brain raw=DEPLOY_GLIDER p=0.9957 V=-3.101 btnA=0.672/0.000 (0.003,-0.854,0.001,0,1) final=(0.000,0.000,0.800,0,0) Unified raw=DEPLOY_GLIDER p=1.0000 V=8.390 btnA=0.998/0.000 (-0.006,-0.802,0.008,0,1) final=AgentActionProposal(source=unified_nav_arbiter_JEV_V8_FULL, modeIndex=5, modeLabel=低体禁水(40%):原地转向干岸, lx=0.0, ly=0.0, rx=0.8, rt=0.0, dpad=0, buttonsMask=0, holdMs=240, requiresResourceSpend=false, isDestructiveUiAction=false, confidence=0.9999825, reason=低体禁水(40%):原地转向干岸)
+Gate NaN: (true, NaN)
+Gate source-only change overridden=true
+Guided-style two calls at post-action distances 20 then 17 rows=1 final row="m":0,"rx":0.000,"ly":-1.000,"lx":-0.029,"mask":0,"raw_rx":0.014,"raw_ly":-0.929,"raw_lx":-0.029,"raw_mask":128,"overridden":false,"dur_ms":340,"r":15.950,
+Kotlin open JevActionDecision(mode=CRUISE_RUN, modeConfidence=0.9999963, lx=-0.032786854, ly=-0.93886536, rx=0.035749886, sprintProb=0.99976236, jumpOrGlideProb=4.2926206E-4, interactProb=8.102414E-4, skillProb=1.5043595E-4, dropOrAttackProb=1.1840914E-5, climbDashProb=6.422884E-4, stateValue=9.785415, inferMicros=0)
+Kotlin wall JevActionDecision(mode=DETOUR_LEFT, modeConfidence=0.5713806, lx=-0.20477504, ly=0.6282464, rx=0.20992865, sprintProb=0.03272585, jumpOrGlideProb=1.7240445E-6, interactProb=9.352499E-5, skillProb=7.2253926E-5, dropOrAttackProb=2.9630923E-5, climbDashProb=8.9179004E-5, stateValue=8.586634, inferMicros=0)
+Kotlin water JevActionDecision(mode=CRUISE_RUN, modeConfidence=0.99998975, lx=-0.0027662725, ly=-0.87984043, rx=-4.8935326E-4, sprintProb=9.0579015E-5, jumpOrGlideProb=0.043766532, interactProb=3.966222E-5, skillProb=2.7226104E-4, dropOrAttackProb=0.0026970021, climbDashProb=4.7954152E-4, stateValue=-6.8191915, inferMicros=0)

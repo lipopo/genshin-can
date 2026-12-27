@@ -2,6 +2,10 @@
 
 纯本地直连的 Android 原生（Kotlin + Jetpack Compose）原神个人数据助手。无后端服务器、无第三方中转，所有登录凭据通过 Android Keystore (`EncryptedSharedPreferences`) 加密保存在本机，业务数据存储在本地 Room SQLite 数据库。
 
+## 决策系统与模型训练
+
+第一次使用请从[项目运行与验收指南](docs/PROJECT_GUIDE.md)开始。训练前先读[数据采集、训练和模型验收](docs/MODEL_TRAINING.md)，再进入 [ML 工程](ml/README.md)。默认应用加载仓库自带的 Jev V8 与 Tiny CNN v4，离线实验室无需连接游戏。训练入口使用 [Colab CLI](ml/colab_job.py)，发布前请查看[回归报告](docs/PERFORMANCE_REPORT.md)和[已知限制](docs/KNOWN_LIMITATIONS.md)。
+
 ## 核心功能
 
 1. **单手机「点一点」扫码登录（国服全自动闭环）**

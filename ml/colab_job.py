@@ -1,5 +1,6 @@
 """Run one V9 or V5 experiment through the official Google Colab CLI."""
 import argparse
+import base64
 import json
 from pathlib import Path
 import shutil
@@ -159,6 +160,12 @@ def main():
         package(args, bundle)
         entry = Path(tmp)/"entry.py"
         source = remote_code(root, args, params)
+        inline_demo = bool(args.demo and not args.resume)
+        if inline_demo:
+            # The CLI persists executed code in its history. Inline only public fixture generators.
+            encoded = base64.b64encode(bundle.read_bytes()).decode("ascii")
+            source = (f"import base64, pathlib\npathlib.Path({root+'.zip'!r}).write_bytes("
+                      f"base64.b64decode({encoded!r}))\n" + source)
         compile(source, "remote_job", "exec")
         entry.write_text(source, encoding="utf8")
         print(f"Job {run_id} · upload {bundle.stat().st_size} bytes · output {out}")
@@ -170,10 +177,11 @@ def main():
         if not args.session:
             run("new", "-s", session, "--gpu", args.gpu)
         try:
-            run("upload", "-s", session, str(bundle), root+".zip")
+            if not inline_demo:
+                run("upload", "-s", session, str(bundle), root+".zip")
             remote = root+"/out/"+folder+"/"
             try:
-                run("exec", "-s", session, "-f", str(entry))
+                run("exec", "-s", session, "--timeout", "1800", "-f", str(entry))
             except (subprocess.CalledProcessError, KeyboardInterrupt):
                 # Try to rescue the latest complete epoch before releasing a temporary VM.
                 try:

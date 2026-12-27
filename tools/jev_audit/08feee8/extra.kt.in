@@ -1,0 +1,43 @@
+edges(model,net)
+    reward(model,grid)
+    val target=NavPoint(100f,0f)
+    fun input(f:Frame)=NavigationCoreInput(f,null,NavPoint(0f,0f),target,listOf(target),0,null,0.0,0f,0,0f,0,0)
+    val core=UnifiedNavigationCore(model)
+    val invalid=core.decide(input(base.copy(openWorld=0f)))
+    println("Unified invalid raw="+invalid.rawPolicyDecision.axes()+" final="+invalid.arbitratedProposal)
+    for (water in listOf(.44f,.46f)) {
+        val a=base.copy(staminaRatio=.40f,postureAirborne=1f,lowerDropoffRisk=.5f,v8=base.v8.copy(waterEntryRisk=water,
+            staminaSwimFeasible=.05f/.45f,staminaClimbFeasible=.1f/.45f*(1f-.65f*.05f)))
+        val v=open.copy(waterAheadRisk=water,dropoffRisk=.6f)
+        val f=fuse(a,0,v,clearGrid)
+        val d=model.decide(f)
+        val dec=core.decide(input(a))
+        println("Water="+water+" Brain raw="+d.dump()+" final="+arbitrate(f,v,clearGrid,d)+" Unified raw="+dec.rawPolicyDecision.dump()+" final="+dec.arbitratedProposal)
+    }
+    val lm=ControlLeaseManager()
+    val lease=lm.acquire("tester","offline")
+    val gate=ActionGate(lm)
+    val ctx=ActionGateContext(lease,true,GenshinScreenState.OPEN_WORLD_GAMEPAD,1f,GenshinControlMode.XBOX_GAMEPAD,true,1000L,1010L)
+    val normal=AgentActionProposal.neutral()
+    val bad=normal.copy(rx=Float.NaN)
+    println("Gate NaN: "+gate.evaluate(bad,bad,ctx).let{Pair(it.allowed,it.executedAction.rx)})
+    println("Gate source-only change overridden="+gate.evaluate(normal,normal.copy(source="new_source"),ctx).overriddenByRules)
+    val road=base.copy(targetBearingNorm=0f)
+    val sample=File.createTempFile("review08-",".jsonl")
+    try {
+        val log=JevRlReplayLogger(sample.absolutePath)
+        log.open()
+        fun post(ly:Float,dist:Float,done:Boolean)=log.recordStep(road.toFloatArray(),model.decide(road),0f,ly,0,NavPoint(0f,0f),dist,road,null,done=done)
+        post(-1f,20f,false)
+        post(-.3f,17f,true)
+        log.close()
+        println("Guided-style two calls at post-action distances 20 then 17 rows="+sample.readLines().size+" final row="+sample.readText().substringAfter("],").substringBefore("\"s2\""))
+    } finally {sample.delete()}
+    for ((key,idx) in listOf("open" to 0,"wall" to 1,"water" to 2)){
+        val v=FloatArray(64)
+        for ((i,x) in mapOf(1 to 1f,3 to .9f,4 to .9f,5 to .95f,6 to .9f,7 to .9f,11 to .8f,13 to .7f,17 to .9f,19 to .95f,20 to 1f,45 to .92f,46 to .92f,62 to .95f)) v[i]=x
+        if(idx==1)for((i,x) in mapOf(5 to .15f,8 to .75f,13 to .04f,15 to .85f,44 to .95f,45 to .1f,46 to .12f,53 to 1f,60 to .92f)) v[i]=x
+        if(idx==2)for((i,x) in mapOf(12 to .85f,17 to .25f,39 to .9f,42 to .88f,61 to .92f)) v[i]=x
+        println("Kotlin "+key+" "+model.decide(v).copy(inferMicros=0))
+    }
+}

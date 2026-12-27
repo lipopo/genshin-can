@@ -1,0 +1,357 @@
+package com.teyvat.companion.core.shizuku
+
+import java.io.File
+import java.util.Locale
+import kotlin.math.*
+import kotlinx.serialization.json.*
+
+// Primitive array adapter. This probe neither decodes JPEG nor sends any input events.
+class Bitmap(val width: Int, val height: Int, val data: IntArray) {
+    fun getPixel(x: Int, y: Int) = data[y * width + x]
+    fun getPixels(dst: IntArray, offset: Int, stride: Int, x: Int, y: Int, w: Int, h: Int) {
+        require(offset == 0 && stride == width && x == 0 && y == 0 && w == width && h == height)
+        data.copyInto(dst)
+    }
+}
+object Color {
+    fun red(c: Int) = (c ushr 16) and 255
+    fun green(c: Int) = (c ushr 8) and 255
+    fun blue(c: Int) = c and 255
+}
+object UhidVirtualGamepad {
+    // INSERT BUTTONS
+}
+object GuidedJevNavigator {
+    // INSERT RADIUS
+}
+// INSERT ROUTER
+// INSERT CLASSIFIER
+// INSERT EXTRACTOR
+// INSERT CNN
+// INSERT FUSION
+
+private typealias Grid = TeyvatTerrainCostGrid.DirectionalTerrainLookahead
+private typealias Vision = VisualTraversabilityPrediction
+private typealias Frame = GenshinFrameFeatures
+
+private data class Output(val lx: Float, val ly: Float, val rx: Float, val rt: Float, val mask: Int) {
+    fun distance(other: Output) = maxOf(abs(lx-other.lx), abs(ly-other.ly), abs(rx-other.rx),
+        abs(rt-other.rt), if (mask == other.mask) 0f else 1f)
+    override fun toString() = "(%.3f,%.3f,%.3f,%.0f,%d)".format(lx, ly, rx, rt, mask)
+}
+private fun JevActionDecision.axes() = Output(lx, ly, rx, nativeRtTrigger, nativeButtonsMask)
+private val zero = JevActionDecision(TacticalMode.CRUISE_RUN, 1f, 0f,0f,0f,0f,0f,0f,0f,0f)
+private data class Lookahead(val nextTurnAngleNorm: Float = 0f, val distToLookahead: Float = 55f)
+
+// One independent Brain tick, simulated after localization and before input delivery.
+// Supply a fixed policy proposal to evaluate what the actual arbitration would keep.
+private fun arbitrate(fusedFeat: Frame, pred3d: Vision?, gridLookahead: Grid, proposal: JevActionDecision,
+                      road: Boolean = false, hasGps: Boolean = true, navOverrideTag: String? = null,
+                      yawRateDeg: Float = 0f, consecutiveBlockedTicks: Int = 0): Output {
+    val policy = object { fun decide(state: Frame) = proposal }
+    val rawFeat = fusedFeat // arbitration only reads isSwimming on rawFeat
+    val terrainGrid: TeyvatTerrainCostGrid? = null
+    val liveX = -3000f
+    val liveY = 0f
+    val headingRadNow = 0.0
+    val waypoints = listOf(NavPoint(55f,0f, if (road) WaypointTraversalHint.ROAD_FOLLOW else WaypointTraversalHint.RUN))
+    val wpIdx = 0
+    val pursuit = Lookahead()
+    var cruiseLocked = false
+    var cruiseLockTicks = 0
+    var climbTicks = if (fusedFeat.isClimbing) 1 else 0
+    // INSERT ARBITRATION
+    return Output(finalLx,finalLy,finalRx,finalRt,finalMask)
+}
+
+// Isolate output arbitration. A new route affects subsequent steps only.
+private fun guidedOutput(rawFeat: Frame, jevDec: JevActionDecision, road: Boolean = false): Output {
+    val stepHoldMs=380L
+    val step=1
+    val bearingDeg=rawFeat.targetBearingNorm*180f
+    val headingRad=0.0
+    val estPos=NavPoint(-3000f,0f)
+    val targetPos=NavPoint(-2800f,0f)
+    val distToGoal=200f
+    val distToWp=55f
+    val liveWp=NavPoint(estPos.x+55f*cos(Math.toRadians(bearingDeg.toDouble())).toFloat(),
+        55f*sin(Math.toRadians(bearingDeg.toDouble())).toFloat(),
+        if(road) WaypointTraversalHint.ROAD_FOLLOW else WaypointTraversalHint.RUN)
+    val currentWp=liveWp
+    var waypoints=listOf(liveWp)
+    var wpIdx=0
+    val blockedCells=mutableSetOf<Pair<Int,Int>>()
+    val steepCliffCells=mutableSetOf<Pair<Int,Int>>()
+    var wallFollowStepsLeft=0
+    var wallFollowScanDir=0f
+    var gliderDeploys=0
+    var detourSteps=0
+    var climbSteps=0
+    var consecutiveClimbSteps=0
+    var collectedCount=0
+    val planner=object { val terrainGrid:TeyvatTerrainCostGrid?=null }
+    fun normalizeAnglePi(a: Double)=atan2(sin(a),cos(a))
+    fun navLog(line:String) {}
+    fun markCliffAndReplan(vararg args:Any):List<NavPoint>? = null
+    // INSERT GUIDED
+    return Output(outLx,outLy,outRx,outRt,outMask)
+}
+
+private fun directOutput(feat:Frame,decision:JevActionDecision):Output {
+    check(feat.isOpenWorld)
+    val holdMs=380L
+    // INSERT DIRECT
+    return Output(decision.lx,decision.ly,decision.rx,safeRt,safeMask)
+}
+
+private val clearGrid = Grid(0f, .85f, .85f, .85f)
+private val open = Vision(FloatArray(7){.85f},.85f,.05f,0f)
+private val base = Frame(
+    headingSin=0f, headingCos=1f, targetBearingNorm=0f,
+    clearFarLeft=.85f, clearLeft=.85f, clearCenter=.85f, clearRight=.85f, clearFarRight=.85f,
+    upperWallRatio=.05f, lowerDropoffRisk=0f, windCurrentScore=0f,
+    minimapRoad=.85f, minimapWater=0f, motionFlow=.45f, verticalFlow=0f, stuckScore=0f,
+    interactScore=0f, staminaRatio=.85f, skillEReady=0f, hpRatio=.9f, openWorld=1f,
+    postureAirborne=0f,postureGliding=0f,postureClimbing=0f,
+    v8=JevV8TacticalContext(closeWallCenter=.05f,wallAheadImmediate=.05f)
+)
+
+private data class Scene(val name: String, val frame: Frame, val vision: Vision = open, val grid: Grid = clearGrid,
+                         val road: Boolean = false)
+private val scenes = listOf(
+    Scene("ground",base),
+    Scene("road",base,road=true),
+    Scene("wall",base.copy(upperWallRatio=.9f, clearCenter=.15f, v8=base.v8.copy(closeWallCenter=.9f,torsoObstacleScore=.855f,wallAheadImmediate=.9f)),
+        Vision(floatArrayOf(.95f,.90f,.8f,.12f,.15f,.1f,.1f),.05f,.9f,0f), Grid(0f,.9f,.1f,.08f)),
+    Scene("water",base.copy(minimapWater=.68f, v8=base.v8.copy(waterEntryRisk=.6f)),
+        open.copy(waterAheadRisk=.8f),Grid(.85f,.9f,.1f,0f)),
+    Scene("air",base.copy(postureAirborne=1f, lowerDropoffRisk=.5f),open.copy(dropoffRisk=.6f)),
+    Scene("glide",base.copy(postureGliding=1f, lowerDropoffRisk=.5f),open.copy(dropoffRisk=.6f)),
+    Scene("swim",base.copy(postureSwimming=1f, minimapWater=.85f,v8=base.v8.copy(waterEntryRisk=.85f)),
+        open.copy(waterAheadRisk=.8f),Grid(.8f,.7f,.3f,.1f)),
+    Scene("climb",base.copy(postureClimbing=1f,upperWallRatio=.6f,v8=base.v8.copy(wallAheadImmediate=.9f)),
+        open.copy(deadWallRisk=.6f))
+)
+private fun fuse(raw: Frame, angle: Int, vision: Vision?, grid: Grid) =
+    fuse3dVisionIntoFeatures(raw,vision,true,Math.toRadians(angle.toDouble()),-3000f,prevLy=-1f,
+        distToLookaheadNorm=55f/80f, gridLookahead=grid)
+
+private fun compare(model: JevTraversalPolicy) {
+    println("scene n | Brain changes under neutral policy | mode mismatches raw vs fused | LY reversals after Brain | both confidences > .90 among mismatches | Brain any mode change | Brain non-RX changes vs neutral | Guided any mode change (same proposal) | Guided vs Brain (same proposal) | mask difference (same proposal)")
+    for (scene in scenes) {
+        var n=0; var affected=0; var shift=0; var reverse=0; var confident=0; var label=0; var beyondRx=0
+        var guidedLabel=0; var diff=0; var maskDiff=0
+        for (angle in listOf(-90,-45,-20,-10,0,10,20,45,90)) for (st in listOf(.28f,.4f,.6f,.85f)) {
+            val f=scene.frame
+            val raw=f.copy(staminaRatio=st, targetBearingNorm=angle/180f,v8=f.v8.copy(
+                staminaSwimFeasible=((st-.35f)/.45f).coerceIn(0f,1f),
+                staminaClimbFeasible=((st-.30f)/.45f).coerceIn(0f,1f)*(1f-.65f*f.upperWallRatio)))
+            val fused = fuse(raw,angle,scene.vision,scene.grid)
+            val guided = model.decide(raw)
+            val actual = model.decide(fused)
+            val final = arbitrate(fused,scene.vision,scene.grid,actual,road=scene.road)
+            val ablated = arbitrate(fused,scene.vision,scene.grid,zero,road=scene.road)
+            val other=guidedOutput(raw,actual,scene.road)
+            if(final.distance(other) > .001f) diff++
+            if(final.mask != other.mask) maskDiff++
+            val variants=TacticalMode.entries.map{actual.copy(mode=it)}
+            if(variants.any { final.distance(arbitrate(fused,scene.vision,scene.grid,it,road=scene.road)) > .001f }) label++
+            if(variants.any { other.distance(guidedOutput(raw,it,scene.road)) > .001f }) guidedLabel++
+            if (final.copy(rx=0f).distance(ablated.copy(rx=0f)) > .001f) beyondRx++
+            if (final.distance(ablated) > .001f) affected++
+            if (actual.mode != guided.mode) {
+                shift++
+                if (actual.modeConfidence>.90f && guided.modeConfidence>.90f) confident++
+            }
+            if (actual.ly < -.05f && final.ly > .05f || actual.ly > .05f && final.ly < -.05f) reverse++
+            n++
+        }
+        check(beyondRx <= affected && confident <= shift)
+        println("%-8s %2d | %2d | %2d | %2d | %2d | %2d | %2d | %2d | %2d | %2d".format(
+            scene.name,n,affected,shift,reverse,confident,label,beyondRx,guidedLabel,diff,maskDiff))
+    }
+}
+
+private fun pixels(swimming: Boolean = false, red: Boolean = false): Bitmap {
+    val w=960; val h=600
+    val data=IntArray(w*h){0x4b824b}
+    fun fill(x0:Int,y0:Int,x1:Int,y1:Int,c:Int) {
+        for (y in y0 until y1) for (x in x0 until x1) data[y*w+x]=c
+    }
+    fill(94,70,114,87,0x28dcf5)
+    fill(19,12,53,51,0xf5f0eb)
+    fill(725,566,752,584,0xeeeeee)
+    fill(23,565,43,584,0xeeeeee)
+    if (swimming) fill(918,360,951,385,0xeeeeee)
+    if (red) fill(535,278,555,282,0xee2020)
+    return Bitmap(w,h,data)
+}
+
+private fun edges(model:JevTraversalPolicy, net:TinyVisualTraversabilityNet) {
+    val img=pixels()
+    val snap=GenshinScreenStateClassifier().classify(img)
+    val route=WorkflowBrainRouter.decideRoute(snap,AgentMissionType.SMART_NAVIGATE,true,true)
+    val raw=GenshinFrameFeatureExtractor().extract(img)
+    val pred=net.predict(img)
+    val f=fuse(raw,0,pred,clearGrid)
+    val decision=model.decide(f)
+    println("HUD: ${snap.state} route=$route open=${raw.openWorld} model=${decision.axes()} conf=${decision.modeConfidence} cnn=${pred.copy(inferMs=0).summary().substringBefore(" (")}")
+    println("HUD: brain with valid fix and road=${arbitrate(f,pred,clearGrid,decision,true)}")
+    val extractor=GenshinFrameFeatureExtractor()
+    val first=extractor.extract(pixels(true,true))
+    val second=extractor.extract(pixels(true,false))
+    println("Missing stamina: ${first.postureLabel} ${first.staminaRatio} -> ${second.postureLabel} ${second.staminaRatio}")
+    val sectorFork=Vision(floatArrayOf(.95f,.95f,.1f,0f,.1f,.95f,.95f),.6f,.55f,0f)
+    println("Two open flanks, blocked center: soft steer=${sectorFork.bestCorridorSteerNorm()}")
+    val fork=fuse(base,0,sectorFork,clearGrid)
+    println("Fork action=${arbitrate(fork,sectorFork,clearGrid,model.decide(fork))}")
+    val bad=base.toFloatArray().also{it[2]=Float.NaN}
+    println("NaN bearing result: "+runCatching{model.decide(bad).axes()})
+    println("open input:${model.decide(base).axes()} vs truncated 18D ${model.decide(base.toFloatArray().copyOf(18)).axes()}")
+    for (b in listOf(0,10,20,45,90)) {
+        val left=model.decide(fuse(base,-b,open,clearGrid))
+        val right=model.decide(fuse(base,b,open,clearGrid))
+        println("mirror ground $b left=${left.axes()} right=${right.axes()} modes=${left.mode},${right.mode}")
+    }
+}
+
+private fun JevActionDecision.dump() = "%s p=%.4f V=%.3f btnA=%.3f/%.3f %s".format(
+    mode,modeConfidence,stateValue,jumpOrGlideProb,climbDashProb,axes())
+
+private fun heads(model:JevTraversalPolicy) {
+    // Same global pose. Only change the visual and terrain evidence made available to the model.
+    val wall=scenes.first{it.name=="wall"}
+    for(mirror in listOf(false,true)) {
+        val v=if (mirror) wall.vision.copy(sectorOpenness=wall.vision.sectorOpenness.reversedArray()) else wall.vision
+        val g=if (mirror) Grid(0f,.1f,.9f,.08f) else wall.grid
+        val raw=wall.frame.copy(v8=wall.frame.v8.copy(staminaClimbFeasible=1f-.65f*.9f))
+        val full=fuse(raw,0,v,g)
+        if (!mirror) {
+            val basic=model.decide(raw)
+            val enhanced=model.decide(full)
+            println("Wall left flank clear in grid and CNN, symmetric manual side cues: Brain=${arbitrate(full,v,g,enhanced)} Guided=${guidedOutput(raw,basic)} Direct=${directOutput(raw,basic)}")
+        }
+        for((key,s) in listOf("raw" to raw,"grid" to fuse(raw,0,null,g),"vision" to fuse(raw,0,v,Grid(0f,.75f,.75f)),
+                "full" to full,"omit48" to full.copy(v8=full.v8.copy(cnnLeftMinusRightOpen=0f)))) {
+            println("mirror=$mirror $key "+model.decide(s).dump())
+        }
+    }
+    // Probe consistency between a selected mode and its independently thresholded buttons.
+    for (branch in listOf("raw","fused")) {
+        val ds=mutableListOf<JevActionDecision>()
+        var missingBrain=0; var missingGuided=0; var missingDirect=0
+        var directDeploy=0; var directMiss=0
+        val byRisk=mutableMapOf<Float, MutableList<JevActionDecision>>()
+        var printed=false
+        for(deg in -90..90 step 10) for(i in 1..9) for(t in listOf(0f,.45f,.8f)) {
+            val st=i/10f
+            val air=base.copy(staminaRatio=st,postureAirborne=1f,lowerDropoffRisk=t,targetBearingNorm=deg/180f,
+                v8=base.v8.copy(staminaSwimFeasible=((st-.35f)/.45f).coerceIn(0f,1f),
+                    staminaClimbFeasible=((st-.30f)/.45f).coerceIn(0f,1f)*(1f-.65f*.05f)))
+            val full=fuse(air,deg,open.copy(dropoffRisk=t),clearGrid)
+            val d=model.decide(if(branch=="fused") full else air)
+            if(d.mode==TacticalMode.DEPLOY_GLIDER) {
+                val a=UhidVirtualGamepad.BTN_A
+                if((arbitrate(full,open.copy(dropoffRisk=t),clearGrid,d).mask and a)==0) missingBrain++
+                if((guidedOutput(air,d).mask and a)==0) missingGuided++
+                if((directOutput(air,d).mask and a)==0) missingDirect++
+                if (branch=="raw" && deg==0) {
+                    directDeploy++
+                    if ((directOutput(air,d).mask and a)==0) directMiss++
+                }
+            }
+            ds += d
+            byRisk.getOrPut(t){mutableListOf()}.add(d)
+            if (!printed && d.mode==TacticalMode.DEPLOY_GLIDER && !d.jumpA && d.modeConfidence>.9f && deg==0) {
+                println("Conflict $branch deg=$deg st=$st risk=$t "+d.dump())
+                printed=true
+            }
+        }
+        val deploy=ds.filter{it.mode==TacticalMode.DEPLOY_GLIDER}
+        val missing=deploy.filterNot{it.jumpA}
+        println("Air $branch n=${ds.size} deploy=${deploy.size} missing A=${missing.size} highConfMissing=${missing.count{it.modeConfidence>.9f}}")
+        println("Missing A after routing the same DEPLOY proposals through each decoder (controlled comparison, no water): Brain=$missingBrain Guided=$missingGuided Direct=$missingDirect")
+        if (branch=="raw") println("Direct input subset, bearing=0 n=27 deploy=$directDeploy missing A=$directMiss")
+        for((risk,rows) in byRisk) println("$branch risk=$risk modes=${rows.groupingBy{it.mode}.eachCount()} missing A=${rows.count{it.mode==TacticalMode.DEPLOY_GLIDER && !it.jumpA}}")
+    }
+    for(water in listOf(0f,.44f,.46f)){
+        val air=base.copy(staminaRatio=.4f,postureAirborne=1f,lowerDropoffRisk=.50f,
+            v8=base.v8.copy(staminaSwimFeasible=(.4f-.35f)/.45f,staminaClimbFeasible=(.4f-.30f)/.45f*(1-.65f*.05f)))
+        val v=open.copy(waterAheadRisk=water,dropoffRisk=.6f)
+        val f=fuse(air,0,v,clearGrid)
+        println("Air risk=$water model=${model.decide(f).dump()} final=${arbitrate(f,v,clearGrid,model.decide(f))}")
+    }
+    // For a pure in-place global rotation keep all egocentric cues fixed.
+    for(scene in scenes) {
+        val all=(5..355 step 10).map {deg ->
+            val a=Math.toRadians(deg.toDouble())
+            val frame=fuse(scene.frame,0,scene.vision,scene.grid)
+            model.decide(frame.copy(headingSin=sin(a).toFloat(),headingCos=cos(a).toFloat()))
+        }
+        println("Absolute heading ${scene.name} modes=${all.groupingBy{it.mode}.eachCount()} rx=[%.3f,%.3f] ly=[%.3f,%.3f]".format(
+            all.minOf{it.rx},all.maxOf{it.rx},all.minOf{it.ly},all.maxOf{it.ly}))
+    }
+}
+
+private fun repeatability(model:JevTraversalPolicy) {
+    // Uniform ground and unchanged local observation. Sweep the route evidence only.
+    for(revisit in listOf(0f,.45f,.7f,.92f)) {
+        val f = fuse(base,0,open,clearGrid)
+        val x=f.copy(v8=f.v8.copy(localRevisitDensity=revisit,netProgress10sNorm=-.1f))
+        val d=model.decide(x)
+        println("revisit=$revisit pre-stagnation-test "+d.dump()+" arbitration alone="+arbitrate(x,open,clearGrid,d))
+    }
+    // Isolate single-head behavior when asymmetric cues are progressively removed.
+    val wall=scenes.first{it.name=="wall"}
+    val f=fuse(wall.frame,0,wall.vision,wall.grid)
+    val raw=wall.frame.copy(v8=wall.frame.v8.copy(staminaClimbFeasible=1f-.65f*.9f))
+    for ((label,x) in listOf("both" to f, "reset 32-43" to f.copy(v7=raw.v7),
+        "reset 44-63" to f.copy(v8=raw.v8),"reset 32-63" to f.copy(v7=raw.v7,v8=raw.v8),
+        "only 0-31 raw" to f.copy(clearLeft=raw.clearLeft,clearRight=raw.clearRight,clearFarLeft=raw.clearFarLeft,
+            clearFarRight=raw.clearFarRight,clearCenter=raw.clearCenter,roadAheadCenter=raw.roadAheadCenter,upperWallRatio=raw.upperWallRatio))) {
+        println("wall $label "+model.decide(x).dump())
+    }
+}
+
+private fun tensors(net:TinyVisualTraversabilityNet) {
+    for(k in listOf(-1f,0f,1f)){
+        val p=net.predictFromTensor(FloatArray(3*20*32){k})
+        println("Uniform $k wall=%.4f water=%.4f ground=%.4f steer=%.4f".format(p.deadWallRisk,p.waterAheadRisk,p.groundWalkable,p.bestCorridorSteerNorm()))
+    }
+}
+
+private fun reward(model:JevTraversalPolicy, grid:TeyvatTerrainCostGrid) {
+    val road = (0 until grid.width*grid.height).first{ grid.classAtCell(it%grid.width,it/grid.width)==TeyvatTerrainCostGrid.CLASS_ROAD }
+    val pos = NavPoint(grid.cellToWorldX(road%grid.width),grid.cellToWorldY(road/grid.width))
+    fun sample(next: Frame, nextLy: Float, onRoad: Boolean):Float {
+        val tmp = File.createTempFile("jev-audit-", ".jsonl")
+        val log = JevRlReplayLogger(tmp.absolutePath)
+        try {
+            log.open()
+            fun push(frame:Frame, ly:Float) = log.recordStep(frame.toFloatArray(),model.decide(frame),0f,ly,0,
+                pos,20f,frame,if(onRoad) grid else null)
+            push(base,-1f)
+            val value=push(next,nextLy)
+            log.close()
+            check(tmp.readText().contains("\"ly\":-1.000"))
+            return value
+        } finally { log.close(); tmp.delete() }
+    }
+    val wall=base.copy(v8=base.v8.copy(wallAheadImmediate=.9f))
+    println("Same transition, next LY=-1 vs 0: ${sample(wall,-1f,false)} vs ${sample(wall,0f,false)}")
+    println("Unchanged position, no hazards, no revisit penalty, road: forward=${sample(base,-1f,true)}, stop=${sample(base,0f,true)}")
+}
+
+fun main(args: Array<String>) {
+    Locale.setDefault(Locale.US)
+    fun asset(name:String)=File(args[0],name)
+    val model=JevTraversalPolicy.fromJson(asset(JevTraversalPolicy.ASSET_PATH).readText())
+    val net=checkNotNull(TinyVisualTraversabilityNet.fromJson(asset(TinyVisualTraversabilityNet.ASSET_PATH).readText()))
+    val grid=checkNotNull(TeyvatTerrainCostGrid.fromBytes(asset(TeyvatTerrainCostGrid.ASSET_PATH).readBytes()))
+    compare(model)
+    edges(model,net)
+    heads(model)
+    repeatability(model)
+    tensors(net)
+    reward(model,grid)
+}
