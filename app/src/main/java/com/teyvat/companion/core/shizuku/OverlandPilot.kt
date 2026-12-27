@@ -83,7 +83,8 @@ internal class OverlandPilot(private val model: StallModel?) {
     }
 
     fun decide(core: NavigationCoreDecision, pos: NavPoint, target: NavPoint,
-               grid: TeyvatTerrainCostGrid?, heading: Double, snap: ScreenStateSnapshot): AgentActionProposal? {
+               grid: TeyvatTerrainCostGrid?, heading: Double, snap: ScreenStateSnapshot,
+               waypoint: VisualWaypoint? = null): AgentActionProposal? {
         val f = core.policyInput
         val base = core.arbitratedProposal
         if (!snap.isGamepadReady || !f.isOpenWorld || base.holdMs <= 0 || !heading.isFinite() ||
@@ -131,6 +132,24 @@ internal class OverlandPilot(private val model: StallModel?) {
         swimGoal = null
         if (grid != null && grid.classAtWorld(pos.x, pos.y) < TeyvatTerrainCostGrid.CLASS_SHALLOW_WATER)
             dryPos = pos
+
+        // A rejected visual target must never fall through to a blind escape or sprint.
+        if (waypoint != null) {
+            previousOrigin = null
+            escapeSteps = 0
+            if (waypoint.state == WaypointState.REJECT)
+                return stop("无可靠视觉航点，停止徒步 (${waypoint.reason})")
+            if (state == ProgressWatch.State.ESCAPE)
+                return stop("视觉航点未产生足够位移，停止徒步")
+            val error = core.bearingDeg.toDouble()
+            if (!error.isFinite()) return stop("视觉航向无效")
+            // A one-sector correction (18.3 degrees) can be tracked while moving.
+            if (waypoint.state == WaypointState.TURN || abs(error) > 22) {
+                val duration = (1000 * abs(error) / yawSpeed).toLong().coerceIn(115, 440)
+                return move("对准视觉通路", 0f, rx = .84f * sign(error).toFloat(), ms = duration)
+            }
+            return move("追踪视觉航点", -1f, sin(Math.toRadians(error)).toFloat(), ms = 620)
+        }
 
         if (state == ProgressWatch.State.ESCAPE) {
             alignedSteps = 0

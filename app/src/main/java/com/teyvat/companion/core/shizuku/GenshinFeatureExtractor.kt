@@ -146,7 +146,9 @@ data class GenshinFrameFeatures(
     val postureDiving: Float = 0f,
     val v7: JevV7MotionContext = JevV7MotionContext(),
     val v8: JevV8TacticalContext = JevV8TacticalContext(),
-    val extractMs: Long = 0L
+    val extractMs: Long = 0L,
+    // Runtime metadata only. The V8/V9 state ABI remains 64 floats.
+    val headingObserved: Boolean = false
 ) {
     val isOpenWorld: Boolean get() = openWorld >= 0.5f
     val isAirborne: Boolean get() = postureAirborne >= 0.5f
@@ -969,7 +971,8 @@ class GenshinFrameFeatureExtractor {
                 waterEntryRisk = waterEntryRisk,
                 criticalLowHpFlag = criticalLowHpFlag
             ),
-            extractMs = System.currentTimeMillis() - t0
+            extractMs = System.currentTimeMillis() - t0,
+            headingObserved = cyanCount >= 10
         )
     }
 

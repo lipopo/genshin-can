@@ -1,0 +1,106 @@
+package com.teyvat.companion.core.shizuku
+
+import kotlin.math.*
+
+enum class WaypointMode { OFF, SHADOW, ACTIVE }
+
+internal enum class WaypointState { TRACK, TURN, REJECT }
+
+internal data class WaypointCandidate(
+    val angleDeg: Double,
+    val score: Double,
+    val u: Float? = null,
+    val v: Float? = null
+)
+
+internal data class VisualWaypoint(
+    val state: WaypointState,
+    val reason: String,
+    val routeRad: Double,
+    val controlRad: Double,
+    val candidates: List<WaypointCandidate> = emptyList()
+)
+
+/** One instance per mission. Only a world bearing survives between consecutive observations. */
+internal class VisualWaypointPlanner {
+    private var lockedRad: Double? = null
+    private var lastHeading: Double? = null
+    private var lastTick = -1
+    private var lastTime = 0L
+
+    fun reset() {
+        lockedRad = null
+        lastHeading = null
+        lastTick = -1
+    }
+
+    private fun degrees(rad: Double) = Math.toDegrees(atan2(sin(rad), cos(rad)))
+
+    fun select(
+        tick: Int, timeMs: Long, heading: Double, route: Double,
+        vision: VisualTraversabilityPrediction?, lowerDrop: Float,
+        heatmap: FloatArray? = null, lowVisibility: Boolean = false, headingObserved: Boolean = true
+    ): VisualWaypoint {
+        fun reject(reason: String): VisualWaypoint {
+            reset()
+            return VisualWaypoint(WaypointState.REJECT, reason, route, route)
+        }
+        if (!heading.isFinite() || !route.isFinite() || vision == null ||
+            vision.sectorOpenness.size != 7 || vision.sectorOpenness.any { it !in 0f..1f } ||
+            listOf(lowerDrop, vision.groundWalkable, vision.deadWallRisk, vision.waterAheadRisk,
+                vision.dropoffRisk).any { it !in 0f..1f }) return reject("invalid")
+        if (!headingObserved) return reject("missing_heading")
+        if (lowVisibility) return reject("low_visibility")
+        val error = degrees(route - heading)
+        if (abs(error) > 55.0) {
+            reset()
+            return VisualWaypoint(WaypointState.TURN, "offscreen", route, route)
+        }
+        if (lowerDrop >= .15f || vision.dropoffRisk >= .48f) return reject("edge")
+        if (vision.waterAheadRisk >= .55f) return reject("water")
+        if (vision.deadWallRisk >= .60f || vision.groundWalkable < .30f) return reject("blocked")
+        if (tick != lastTick + 1 || timeMs - lastTime !in 1L..2000L ||
+            lastHeading?.let { abs(degrees(heading - it)) > 35 } == true) reset()
+        lastTime = timeMs
+        lastTick = tick
+        lastHeading = heading
+
+        // A small bonus within one sector prevents jitter without locking to a stale screen pixel.
+        fun stability(angle: Double) = if (lockedRad?.let {
+            abs(degrees(it - heading) - angle) < 13 && abs(degrees(it - route)) < 38
+        } == true) .065 else 0.0
+
+        val candidates = mutableListOf<WaypointCandidate>()
+        if (heatmap == null) {
+            // V4 measures angular openness only. Do not invent vertical coordinates or distances.
+            val sectors = vision.sectorOpenness
+            for (i in sectors.indices) {
+                val angle = (i - 3) * (55.0 / 3)
+                val adjacent = max(sectors.getOrElse(i - 1) { 0f }, sectors.getOrElse(i + 1) { 0f })
+                if (sectors[i] < .42f || adjacent < .32f || abs(angle - error) > 80) continue
+                val score = .75 * sectors[i] + .25 * adjacent - abs(angle - error) / 135 + stability(angle)
+                candidates += WaypointCandidate(angle, score)
+            }
+        } else {
+            // Categorical V5 output: 7 rows x 12 columns, plus "no visible waypoint".
+            if (heatmap.size != 85 || heatmap.any { it !in 0f..1f } ||
+                abs(heatmap.sum() - 1f) > .001f) return reject("invalid_heatmap")
+            if (heatmap.last() >= .35f) return reject("no_point")
+            for (i in 0 until 84) {
+                val u = (i % 12 + .5f) / 12
+                val v = (i / 12 + .5f) / 7
+                if (v !in 0.40f..0.87f || u !in 0.10f..0.90f || heatmap[i] < .15f ||
+                    heatmap[i] <= heatmap.last()) continue
+                // Approximate camera model using V4's +/-55 degree span. Verify on each device.
+                val angle = Math.toDegrees(atan((2 * u - 1) * tan(Math.toRadians(55.0))))
+                if (abs(angle - error) > 80) continue
+                candidates += WaypointCandidate(angle, heatmap[i] + stability(angle), u, v)
+            }
+        }
+        val best = candidates.maxByOrNull { it.score } ?: return reject("uncertain")
+        val bearing = heading + Math.toRadians(best.angleDeg)
+        lockedRad = bearing
+        return VisualWaypoint(WaypointState.TRACK, if (heatmap == null) "sector" else "heatmap",
+            route, bearing, candidates.sortedByDescending { it.score }.take(3))
+    }
+}

@@ -25,6 +25,32 @@ class DeviceFrameProbeTest {
     }
 
     @Test
+    fun shadowTraceLabelsUnappliedCommandsAndMasksHud() {
+        val file = File.createTempFile("waypoint", ".jsonl")
+        val bitmap = Bitmap.createBitmap(960, 600, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(android.graphics.Color.WHITE)
+            val session = WaypointSession(WaypointMode.SHADOW, null, file)
+            val vision = VisualTraversabilityPrediction(FloatArray(7) { .8f }, .8f, .1f, .1f)
+            val features = GenshinFrameFeatureExtractor().extract(bitmap)
+            val goal = session.observe(1, 900, 0.0, .3, bitmap, vision, features)
+            session.record("probe", 1, 1010, 900, NavPoint(1f, 1f), 0.0, goal, null, "stopped")
+            val row = org.json.JSONObject(file.readText())
+            assertEquals("SHADOW", row.getString("mode"))
+            assertEquals("stopped", row.getString("outcome"))
+            assertEquals(900, row.getInt("mono_ms"))
+            assertTrue(!row.has("command"))
+            val data = android.util.Base64.decode(row.getString("rgb48x28"), android.util.Base64.DEFAULT)
+            assertEquals(48 * 28 * 3, data.size)
+            assertEquals(255, data[3 * (48 * 14 + 24)].toInt() and 255)
+            assertTrue(data.takeLast(48 * 3 * 5).all { it == 0.toByte() })
+        } finally {
+            bitmap.recycle()
+            file.delete()
+        }
+    }
+
+    @Test
     fun replayFramesWithoutSendingInput() {
         val directory = System.getProperty("deviceFrames")
         assumeNotNull(directory)
@@ -58,6 +84,13 @@ class DeviceFrameProbeTest {
                 val f = extractor.extract(bitmap, prevLy = prior?.first ?: 0f, prevRx = prior?.second ?: 0f)
                 val pred = vision.predict(bitmap)
                 val heading = atan2(f.headingSin.toDouble(), f.headingCos.toDouble())
+                val goal = WaypointSession(WaypointMode.SHADOW, null, null).observe(
+                    1, 1000, heading, heading, bitmap, pred, f)
+                val masked = WaypointSession.maskedFrame(bitmap)
+                assertTrue(masked.takeLast(48 * 3 * 5).all { it == 0.toByte() })
+                println("WAYPOINT ${file.name} ${goal.reason} walk=${pred.groundWalkable} wall=${pred.deadWallRisk} " +
+                    "water=${pred.waterAheadRisk} drop=${pred.dropoffRisk} lower=${f.lowerDropoffRisk} " +
+                    "open=${pred.sectorOpenness.joinToString()}")
                 val fix = if (snap.isPlayable) localizer.localize(bitmap, NavPoint(0f, 0f), heading, forceGlobal = true) else null
                 val decision = core.decide(NavigationCoreInput(
                     f, pred, NavPoint(0f, 0f), NavPoint(100f, 0f), emptyList(), 0, null, heading, 0f, 0, 0f, 0, 0,

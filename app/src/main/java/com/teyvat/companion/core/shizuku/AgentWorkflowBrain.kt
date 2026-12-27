@@ -195,7 +195,10 @@ class AgentWorkflowBrain(
     private val leaseManager: ControlLeaseManager = com.teyvat.companion.core.agent.AgentControlHub.leaseManager,
     private val stallModel: StallModel? = null,
     private val replayPath: String = JevRlReplayLogger.DEFAULT_REPLAY_64D_PATH,
-    private val movementOnly: Boolean = false
+    private val movementOnly: Boolean = false,
+    private val waypointMode: WaypointMode = WaypointMode.OFF,
+    private val waypointModel: TinyVisualTraversabilityV5Net? = null,
+    private val waypointLog: java.io.File? = null
 ) {
     private val executor = SessionGamepad(executor, leaseManager)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -467,6 +470,8 @@ class AgentWorkflowBrain(
         val pivotGuard = PivotGuard()
         val pilot = if (mission == AgentMissionType.SMART_NAVIGATE && noTeleportOverland)
             OverlandPilot(stallModel) else null
+        val visualSession = if (pilot != null && waypointMode != WaypointMode.OFF)
+            WaypointSession(waypointMode, waypointModel, waypointLog) else null
         var missedFixes = 0
         var arrivalFixes = 0
         val liveSession = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
@@ -1107,11 +1112,21 @@ class AgentWorkflowBrain(
                             navOverrideTag = null
                         }
 
+                        val goal = if (navOverrideTag == null && !rawFeat.isSwimming && !rawFeat.isClimbing &&
+                            !rawFeat.isAirborne && !rawFeat.isGliding && !rawFeat.isDiving) {
+                            visualSession?.observe(tick, liveSession.observedMs, headingRadNow,
+                                desiredBearingRad, bmp, pred3d, rawFeat)
+                        } else {
+                            visualSession?.reset()
+                            null
+                        }
+                        val activeGoal = goal.takeIf { waypointMode == WaypointMode.ACTIVE }
+                        val controlRad = activeGoal?.controlRad ?: desiredBearingRad
                         val fusedFeat = fuse3dVisionIntoFeatures(
                             raw = rawFeat,
                             pred3d = pred3d,
                             hasGps = hasGps,
-                            desiredBearingRad = desiredBearingRad,
+                            desiredBearingRad = controlRad,
                             worldX = liveX,
                             prevRx = prevRx,
                             prevLy = prevLy,
@@ -1134,17 +1149,23 @@ class AgentWorkflowBrain(
                                 headingRad = headingRadNow, yawRateDeg = yawRateDeg,
                                 consecutiveBlockedTicks = consecutiveBlockedTicks, localRevisitDensity = localRevisitDensity,
                                 climbTicks = climbTicks, swimTicks = swimTicks, wallFollowTicksLeft = wallFollowTicksLeft,
-                                desiredBearingRad = desiredBearingRad,
-                                canLock = hasGps && navOverrideTag == null && pursuit.distToLookahead >= (if (pilot == null) 20f else 11f)
+                                desiredBearingRad = controlRad,
+                                canLock = activeGoal == null && hasGps && navOverrideTag == null &&
+                                    pursuit.distToLookahead >= (if (pilot == null) 20f else 11f)
                             )
                         )
                         val decision = core.rawPolicyDecision
                         val bearingDeg = core.bearingDeg
                         val action = if (pilot == null) core.arbitratedProposal else
-                            pilot.decide(core, position, target, terrainGrid, headingRadNow, snap)
+                            pilot.decide(core, position, target, terrainGrid, headingRadNow, snap, activeGoal)
+                        fun recordGoal(outcome: String) {
+                            if (goal != null) visualSession?.record(lease.leaseId, tick, observedAt,
+                                liveSession.observedMs, position, headingRadNow, goal, action, outcome)
+                        }
                         if (action == null) {
                             executor.gamepadReset()
                             replayLogger.discardPending()
+                            recordGoal("stopped")
                             val reason = pilot?.stopReason ?: "自主徒步已停止"
                             markStep("main_loop", WorkflowStepStatus.FAILED, reason)
                             finishWorkflow(reason, MissionOutcome.BLOCKED)
@@ -1175,6 +1196,7 @@ class AgentWorkflowBrain(
                         if (pivotGuard.wouldRepeat(finalLx, finalLy, finalRx)) {
                             executor.gamepadReset()
                             replayLogger.discardPending()
+                            recordGoal("pivot_limit")
                             val reason = "连续原地转向，已停止跑图，请检查小地图朝向和路径"
                             markStep("main_loop", WorkflowStepStatus.FAILED, reason)
                             finishWorkflow(reason, MissionOutcome.BLOCKED)
@@ -1186,8 +1208,13 @@ class AgentWorkflowBrain(
                             kotlin.math.abs(finalRx) > 0.05f &&
                             kotlin.math.abs(bearingDeg) in 9f..42f
                         if (pilot != null) {
-                            executor.gamepadSetState(lx = finalLx, ly = finalLy, rx = finalRx,
-                                rt = finalRt, dpad = action.dpad, buttonsMask = finalMask)
+                            try {
+                                executor.gamepadSetState(lx = finalLx, ly = finalLy, rx = finalRx,
+                                    rt = finalRt, dpad = action.dpad, buttonsMask = finalMask)
+                            } catch (blocked: IllegalStateException) {
+                                recordGoal("not_applied")
+                                throw blocked
+                            }
                             try {
                                 delay(action.holdMs)
                             } finally {
@@ -1204,6 +1231,7 @@ class AgentWorkflowBrain(
                             bearingDeg = bearingDeg,
                             useShortTurnPulse = useShortTurnPulse
                         )
+                        recordGoal("applied")
                         pivotGuard.record(finalLx, finalLy, finalRx)
                         // The replay schema has no D-pad channel. Do not label a swap as idle.
                         if (hasGps && action.dpad == 0) {
@@ -1245,6 +1273,7 @@ class AgentWorkflowBrain(
                 throw cancelled
             } catch (gateErr: IllegalStateException) {
                 if (!leaseManager.isValid(lease)) return
+                visualSession?.reset()
                 consecutiveGateRejects++
                 replayLogger.discardPending()
                 navigationCore.reset()

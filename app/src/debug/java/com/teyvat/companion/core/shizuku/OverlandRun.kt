@@ -38,7 +38,10 @@ object OverlandRun {
     }
 
     @JvmStatic fun main(args: Array<String>) {
-        require(args.size == 2)
+        require(args.size in 2..4)
+        val mode = WaypointMode.valueOf(args.getOrElse(2) { "OFF" })
+        val heatmap = args.getOrNull(3) == "heatmap"
+        require(!heatmap || mode != WaypointMode.OFF)
         val budget = args[0].toInt().also { require(it in 1..2000) }
         val dir = File(args[1]).canonicalFile
         require(dir.parent == "/data/local/tmp" && dir.name.matches(Regex("jev_walk_[0-9]+")) && dir.isDirectory)
@@ -54,7 +57,12 @@ object OverlandRun {
                 val bitmap = requireNotNull(BitmapFactory.decodeByteArray(atlas, 0, atlas.size))
                 val gps = MinimapLocalizer.fromBitmap(bitmap)
                 bitmap.recycle()
+                val waypointNet = if (heatmap) {
+                    TinyVisualTraversabilityV5Net.fromJson(String(bytes("models/jev_waypoint_v5.json")))
+                        .also { require(it.hasWaypointHead) }
+                } else null
                 AgentWorkflowBrain(io, GenshinFrameFeatureExtractor(), { policy }, { vision }, { planner }, { gps },
+                    waypointMode = mode, waypointModel = waypointNet, waypointLog = File(dir, "waypoints.jsonl"),
                     stallModel = StallModel.load(String(bytes(StallModel.ASSET))),
                     movementOnly = true, replayPath = File(dir, "trace.jsonl").path)
             }

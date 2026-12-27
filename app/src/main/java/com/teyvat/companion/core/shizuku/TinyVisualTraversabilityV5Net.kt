@@ -17,7 +17,8 @@ import kotlin.math.sqrt
 data class VisualTraversabilityV5Prediction(
     val traversability: VisualTraversabilityPrediction,
     val uncertainty: Float,
-    val calibratedConfidence: Float
+    val calibratedConfidence: Float,
+    val waypointProbabilities: FloatArray? = null
 )
 
 /**
@@ -43,8 +44,11 @@ class TinyVisualTraversabilityV5Net private constructor(
     private val conv3: ConvBn2d,
     private val fc: Linear,
     private val headTrav: Linear,
-    private val headLogVar: Linear
+    private val headLogVar: Linear,
+    private val waypointContext: Linear?,
+    private val waypointSpatial: Linear?
 ) {
+    val hasWaypointHead get() = waypointContext != null && waypointSpatial != null
     private val frameRing = ArrayDeque<FloatArray>()
 
     private class ConvBn2d(
@@ -116,7 +120,7 @@ class TinyVisualTraversabilityV5Net private constructor(
     }
 
     /** Stateful live-frame prediction maintaining the rolling `stackFrames` CHW ring buffer. */
-    fun predictBitmap(bitmap: Bitmap): VisualTraversabilityV5Prediction {
+    fun predictBitmap(bitmap: Bitmap, routeErrorRad: Double = 0.0): VisualTraversabilityV5Prediction {
         val scaled = if (bitmap.width == inW && bitmap.height == inH) {
             bitmap
         } else {
@@ -136,6 +140,11 @@ class TinyVisualTraversabilityV5Net private constructor(
         } finally {
             if (scaled !== bitmap) scaled.recycle()
         }
+        return predictFrame(frameChw, routeErrorRad)
+    }
+
+    internal fun predictFrame(frameChw: FloatArray, routeErrorRad: Double): VisualTraversabilityV5Prediction {
+        require(frameChw.size == 3 * inH * inW)
         frameRing.addLast(frameChw)
         while (frameRing.size > stackFrames) frameRing.removeFirst()
 
@@ -147,11 +156,11 @@ class TinyVisualTraversabilityV5Net private constructor(
             val src = if (fIdx < stackFrames - frameRing.size) first else frameRing.elementAt(fIdx - (stackFrames - frameRing.size))
             src.copyInto(stacked, fIdx * plane3)
         }
-        return predictStackedChw(stacked)
+        return predictStackedChw(stacked, routeErrorRad)
     }
 
     /** Stateless exact forward pass on `[3*stackFrames, inH, inW]` CHW float tensor for parity tests. */
-    fun predictStackedChw(chw: FloatArray): VisualTraversabilityV5Prediction {
+    fun predictStackedChw(chw: FloatArray, routeErrorRad: Double = 0.0): VisualTraversabilityV5Prediction {
         val t0 = System.currentTimeMillis()
         require(chw.size == stackFrames * 3 * inH * inW) { "Expected ${stackFrames * 3 * inH * inW} floats, got ${chw.size}" }
         val (h1, h1H, h1W) = conv1.forward(chw, inH, inW)
@@ -178,7 +187,21 @@ class TinyVisualTraversabilityV5Net private constructor(
             climbableLedgeScore = trav[11],
             inferMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
         )
-        return VisualTraversabilityV5Prediction(pred, uncertainty, confidence)
+        val points = if (waypointContext != null && waypointSpatial != null) {
+            require(h2W == 12 && h2H == 7 && h2.size == 48 * 84 && fcAct.size == 96)
+            val logits = waypointContext.forward(fcAct + floatArrayOf(
+                kotlin.math.sin(routeErrorRad).toFloat(), kotlin.math.cos(routeErrorRad).toFloat()))
+            for (i in 0 until 84) {
+                var local = waypointSpatial.b[0]
+                for (c in 0 until 48) local += h2[c * 84 + i] * waypointSpatial.w[c]
+                logits[i] += local
+            }
+            val max = logits.maxOrNull()!!
+            val probs = FloatArray(85) { exp(logits[it] - max) }
+            val sum = probs.sum()
+            FloatArray(85) { probs[it] / sum }
+        } else null
+        return VisualTraversabilityV5Prediction(pred, uncertainty, confidence, points)
     }
 
     companion object {
@@ -256,6 +279,17 @@ class TinyVisualTraversabilityV5Net private constructor(
             val inH = root["in_h"]?.jsonPrimitive?.int ?: 28
             val temp = root["temperature"]?.jsonPrimitive?.float ?: 1f
             val w = root["weights"]!!.jsonObject
+            val context = w["waypoint_context"]?.let { parseLinear(it.jsonObject) }
+            val spatial = w["waypoint_spatial"]?.let { parseLinear(it.jsonObject) }
+            if (context != null || spatial != null) {
+                require(root["version"]?.jsonPrimitive?.content == "jev-v5-waypoint-1")
+                require(stackFrames in 1..8 && inW == 48 && inH == 28)
+                require(context != null && context.outDim == 85 && context.w.size == 98 * 85)
+                require(spatial != null && spatial.outDim == 1 && spatial.w.size == 48)
+                require(listOf(context, spatial).all { head ->
+                    head.w.all { it.isFinite() } && head.b.all { it.isFinite() }
+                })
+            }
             return TinyVisualTraversabilityV5Net(
                 version = version,
                 stackFrames = stackFrames,
@@ -267,7 +301,9 @@ class TinyVisualTraversabilityV5Net private constructor(
                 conv3 = parseConvBn(w["conv3"]!!.jsonObject),
                 fc = parseLinear(w["fc"]!!.jsonObject),
                 headTrav = parseLinear(w["head_trav"]!!.jsonObject),
-                headLogVar = parseLinear(w["head_log_var"]!!.jsonObject)
+                headLogVar = parseLinear(w["head_log_var"]!!.jsonObject),
+                waypointContext = context,
+                waypointSpatial = spatial
             )
         }
     }

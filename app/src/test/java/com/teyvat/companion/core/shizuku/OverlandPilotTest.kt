@@ -7,6 +7,101 @@ import kotlin.math.*
 import org.junit.Test
 
 class OverlandPilotTest {
+    private val open = VisualTraversabilityPrediction(FloatArray(7) { .8f }, .8f, .1f, .1f)
+
+    @Test fun dimViewVetoesAnOpenSector() {
+        val dim = WaypointSession.lowVisibility(ByteArray(48 * 28 * 3) { 60 })
+        assertTrue(dim)
+        assertFalse(WaypointSession.lowVisibility(ByteArray(48 * 28 * 3) { 120 }))
+        val goal = VisualWaypointPlanner().select(1, 1000, 0.0, 0.0, open, 0f, lowVisibility = dim)
+        assertEquals(WaypointState.REJECT, goal.state)
+        assertEquals("low_visibility", goal.reason)
+    }
+
+    @Test fun optionalExportedHeatmapMatchesPython() {
+        val dir = System.getProperty("deviceFrames")?.let { java.io.File(it) }
+        val file = dir?.resolve("jev_waypoint_v5.json")
+        org.junit.Assume.assumeTrue(file?.isFile == true)
+        val net = TinyVisualTraversabilityV5Net.fromJson(requireNotNull(file).readText())
+        assertTrue(net.hasWaypointHead)
+        val expected = requireNotNull(dir).resolve("waypoint_parity.txt").readText().trim().split(" ")
+        val input = FloatArray(3 * net.stackFrames * 28 * 48) { (it % 256) / 127.5f - 1 }
+        val actual = requireNotNull(net.predictStackedChw(input, 0.4).waypointProbabilities)
+        assertEquals(85, expected.size)
+        actual.forEachIndexed { i, p -> assertEquals("waypoint $i", expected[i].toFloat(), p, 1e-5f) }
+    }
+
+    @Test fun directionConditionsSelectionAndWrapsAtPi() {
+        val planner = VisualWaypointPlanner()
+        assertEquals("missing_heading", planner.select(1, 1000, 0.0, 0.0, open, 0f,
+            headingObserved = false).reason)
+        val left = planner.select(1, 1000, 0.0, -.64, open, 0f)
+        val right = planner.select(2, 1800, 0.0, .64, open, 0f)
+        assertTrue(left.controlRad < 0 && right.controlRad > 0)
+        val wrapped = planner.select(3, 2500, Math.PI - .02, -Math.PI + .02, open, 0f)
+        assertEquals(WaypointState.TRACK, wrapped.state)
+        assertEquals(Math.PI - .02, wrapped.controlRad, .001)
+        assertNull(wrapped.candidates.first().v)
+    }
+
+    @Test fun leftBridgeEntranceActuallyTurnsLeftDespiteRightRoute() {
+        val bridge = open.copy(sectorOpenness = floatArrayOf(.7f,.96f,.54f,.1f,.1f,.1f,.1f))
+        val goal = VisualWaypointPlanner().select(1, 1000, 0.0, .31, bridge, 0f)
+        val p = NavPoint(0f, 0f)
+        val target = NavPoint(100f, 32f)
+        val policy = JevTraversalPolicy.fromJson(java.io.File("src/main/assets", JevTraversalPolicy.ASSET_PATH).readText())
+        val core = com.teyvat.companion.core.agent.UnifiedNavigationCore(policy).decide(
+            com.teyvat.companion.core.agent.NavigationCoreInput(
+                ground, bridge, p, target, emptyList(), 0, null, 0.0, 0f, 0, 0f, 0, 0,
+                desiredBearingRad = goal.controlRad, canLock = false))
+        assertTrue(core.policyInput.targetBearingNorm < 0 && core.bearingDeg < 0)
+        val action = requireNotNull(OverlandPilot(null).decide(core, p, target, null, 0.0, screen, goal))
+        assertTrue(action.rx < 0 && action.ly == 0f && action.buttonsMask == 0)
+    }
+
+    @Test fun adjacentSectorMovesWithoutPivotingAndStagnationStopsIt() {
+        val pilot = OverlandPilot(null)
+        val p = NavPoint(0f, 0f)
+        val goal = VisualWaypointPlanner().select(1, 1000, 0.0, .32, open, 0f)
+        val core = decision(Math.toDegrees(goal.controlRad).toFloat())
+        repeat(9) {
+            val move = requireNotNull(pilot.decide(core, p, p, null, 0.0, screen, goal))
+            assertTrue(move.ly < 0 && move.lx > .125f && move.rx == 0f)
+        }
+        assertNull(pilot.decide(core, p, p, null, 0.0, screen, goal))
+    }
+
+    @Test fun invalidOrRiskyGroundNeverFallsThroughToForward() {
+        val p = NavPoint(0f, 0f)
+        for (v in listOf(null, open.copy(deadWallRisk = .9f), open.copy(waterAheadRisk = .7f),
+                open.copy(dropoffRisk = .6f), open.copy(groundWalkable = Float.NaN),
+                open.copy(sectorOpenness = FloatArray(7) { if (it == 3) .9f else 0f }))) {
+            val goal = VisualWaypointPlanner().select(1, 1000, 0.0, 0.0, v, 0f)
+            assertEquals(WaypointState.REJECT, goal.state)
+            assertNull(OverlandPilot(null).decide(decision(0f), p, p, null, 0.0, screen, goal))
+        }
+    }
+
+    @Test fun heatmapChoosesVisiblePeakAndHonorsAbstention() {
+        val planner = VisualWaypointPlanner()
+        val scores = FloatArray(85).apply { this[4 * 12 + 3] = .7f; this[4 * 12 + 9] = .3f }
+        val point = planner.select(1, 1000, 0.0, .2, open, 0f, scores)
+        assertEquals(.29167f, point.candidates.first().u!!, .001f)
+        assertTrue(point.controlRad < 0)
+        scores[51] = .2f
+        scores[84] = .5f
+        assertEquals("no_point", planner.select(2, 2000, 0.0, .2, open, 0f, scores).reason)
+        assertEquals("invalid_heatmap", planner.select(3, 3000, 0.0, .2, open, 0f, FloatArray(85)).reason)
+        val turn = planner.select(4, 4000, 0.0, 2.1, open, 0f)
+        assertEquals(WaypointState.TURN, turn.state)
+    }
+
+    @Test fun gapDropsHysteresis() {
+        val planner = VisualWaypointPlanner()
+        planner.select(1, 1000, 0.0, 0.0, open, 0f)
+        assertEquals(0.0, planner.select(2, 1500, 0.0, .19, open, 0f).controlRad, .001)
+        assertTrue(planner.select(4, 2100, 0.0, .19, open, 0f).controlRad > 0)
+    }
     private val screen = ScreenStateSnapshot(GenshinScreenState.OPEN_WORLD_GAMEPAD,
         .95f, GenshinControlMode.XBOX_GAMEPAD)
     private val ground = GenshinFrameFeatures(

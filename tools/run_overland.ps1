@@ -3,9 +3,14 @@
 param(
     [Parameter(Mandatory)][string]$Serial,
     [ValidateRange(1,2000)][int]$Steps = 120,
+    [ValidateSet('OFF','SHADOW','ACTIVE')][string]$WaypointMode = 'OFF',
+    [switch]$Heatmap,
     [switch]$Run
 )
 $ErrorActionPreference = 'Stop'
+$mode = $WaypointMode.ToUpperInvariant()
+if ($Heatmap -and $mode -eq 'OFF') { throw 'Heatmap requires SHADOW or ACTIVE.' }
+$source = if ($Heatmap) { 'heatmap' } else { 'sectors' }
 $root = Split-Path -Parent $PSScriptRoot
 $apk = Join-Path $root 'app/build/outputs/apk/debug/app-debug.apk'
 
@@ -32,15 +37,18 @@ Invoke-GameDevice push $apk "$remote/runner.apk"
 Invoke-GameDevice shell "chmod 400 $remote/runner.apk"
 # CLASSPATH is intentionally a single debug APK. It provides the app code and the map/model assets.
 try {
-    Invoke-GameDevice shell "CLASSPATH=$remote/runner.apk app_process /system/bin com.teyvat.companion.core.shizuku.OverlandRun $Steps $remote" |
+    Invoke-GameDevice shell "CLASSPATH=$remote/runner.apk app_process /system/bin com.teyvat.companion.core.shizuku.OverlandRun $Steps $remote $mode $source" |
         Tee-Object -FilePath (Join-Path $output 'run.log')
 } finally {
     Invoke-GameDevice shell "touch $remote/stop"
     if ((Invoke-GameDevice shell "if test -f $remote/trace.jsonl; then echo yes; fi") -eq 'yes') {
         Invoke-GameDevice pull "$remote/trace.jsonl" (Join-Path $output 'trace.jsonl')
     }
+    if ((Invoke-GameDevice shell "if test -f $remote/waypoints.jsonl; then echo yes; fi") -eq 'yes') {
+        Invoke-GameDevice pull "$remote/waypoints.jsonl" (Join-Path $output 'waypoints.jsonl')
+    }
     # Only remove the exact files created for this run. Never remove installed app files.
     if ($remote -match '^/data/local/tmp/jev_walk_[0-9]+$') {
-        Invoke-GameDevice shell "rm -f $remote/runner.apk $remote/trace.jsonl"
+        Invoke-GameDevice shell "rm -f $remote/runner.apk $remote/trace.jsonl $remote/waypoints.jsonl"
     }
 }

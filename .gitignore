@@ -31,4 +31,5 @@ ml/artifacts/
 ml/**/*.pt
 ml/**/*.ts
 ml/**/*.jsonl
+app/src/debug/assets/models/jev_waypoint_v5.json
 *.pyc

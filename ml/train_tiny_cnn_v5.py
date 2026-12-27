@@ -38,12 +38,15 @@ class TinyVisualTraversabilityV5(nn.Module):
         self.head_log_var = nn.Linear(96, 1)  # heteroscedastic uncertainty for confidence calibration
         self.temperature = nn.Parameter(torch.ones(1))
 
-    def forward(self, x: torch.Tensor):
+    def encode(self, x: torch.Tensor):
         h = F.silu(self.bn1(self.conv1(x)))
-        h = F.silu(self.bn2(self.conv2(h)))
-        h = F.silu(self.bn3(self.conv3(h)))
+        spatial = F.silu(self.bn2(self.conv2(h)))
+        h = F.silu(self.bn3(self.conv3(spatial)))
         h = self.pool(h).flatten(1)
-        h = F.silu(self.fc(h))
+        return spatial, F.silu(self.fc(h))
+
+    def forward(self, x: torch.Tensor):
+        _, h = self.encode(x)
         trav = torch.sigmoid(self.head_trav(h) / torch.clamp(self.temperature, 0.25, 4.0))
         uncertainty = F.softplus(self.head_log_var(h)).squeeze(-1)
         return trav, uncertainty
@@ -142,6 +145,10 @@ def export_android_v5_json(model: TinyVisualTraversabilityV5, stack_frames: int,
             "head_log_var": lin(model.head_log_var),
         },
     }
+    if hasattr(model, "waypoint_context"):
+        payload["version"] = "jev-v5-waypoint-1"
+        payload["weights"].update(waypoint_context=lin(model.waypoint_context),
+                                  waypoint_spatial=lin(model.waypoint_spatial))
     path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf8")
 
 
