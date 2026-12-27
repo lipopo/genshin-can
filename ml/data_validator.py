@@ -12,6 +12,25 @@ def finite(x):
     return type(x) in (int, float) and math.isfinite(x) and abs(x) <= 3.4e38
 
 
+def stalled_targets(episode, minimum=8):
+    """Mark sustained failure runs, leaving observations available for temporal context."""
+    suppressed = set()
+    start = 0
+    for i, row in enumerate(episode):
+        s = row["s"]
+        pivot = abs(row["rx"]) > .55 and max(abs(row["lx"]), abs(row["ly"])) <= .125
+        loop = s[55] >= .8 and abs(s[56]) < .09
+        if (not row.get("overridden") or not (pivot or loop) or row["r"] > 0 or
+                row["terminated"] or s[23] >= .5):
+            start = i + 1
+            continue
+        if i - start + 1 == minimum:
+            suppressed.update(range(start, i + 1))
+        elif i - start + 1 > minimum:
+            suppressed.add(i)
+    return suppressed
+
+
 def _check(row):
     if not isinstance(row, dict) or any(k not in row for k in ("s", "s2", "r", "rx", "ly", "lx", "mask")):
         return "malformed_lines"

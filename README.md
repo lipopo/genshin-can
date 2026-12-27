@@ -4,6 +4,8 @@
 
 ## 决策系统与模型训练
 
+[自主徒步实测与调试入口](docs/OVERLAND_FIELD_TEST.md) 记录了风起地至须弥路线的现场问题、停滞预测、训练过滤和安全停机方法。
+
 第一次使用请从[项目运行与验收指南](docs/PROJECT_GUIDE.md)开始。训练前先读[数据采集、训练和模型验收](docs/MODEL_TRAINING.md)，再进入 [ML 工程](ml/README.md)。默认应用加载仓库自带的 Jev V8 与 Tiny CNN v4，离线实验室无需连接游戏。训练入口使用 [Colab CLI](ml/colab_job.py)，发布前请查看[回归报告](docs/PERFORMANCE_REPORT.md)和[已知限制](docs/KNOWN_LIMITATIONS.md)。
 
 ## 核心功能

@@ -18,6 +18,7 @@ import com.teyvat.companion.core.agent.ControlLeaseManager
 import com.teyvat.companion.core.agent.MissionOutcome
 import com.teyvat.companion.core.agent.NavigationCoreInput
 import com.teyvat.companion.core.agent.UnifiedNavigationCore
+import com.teyvat.companion.core.agent.sameCommand
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -191,7 +192,10 @@ class AgentWorkflowBrain(
     private val navPlannerProvider: () -> TeyvatNavigationPlanner?,
     private val minimapLocalizerProvider: () -> MinimapLocalizer?,
     private val genshinPackageProvider: () -> String = { "com.miHoYo.Yuanshen" },
-    private val leaseManager: ControlLeaseManager = com.teyvat.companion.core.agent.AgentControlHub.leaseManager
+    private val leaseManager: ControlLeaseManager = com.teyvat.companion.core.agent.AgentControlHub.leaseManager,
+    private val stallModel: StallModel? = null,
+    private val replayPath: String = JevRlReplayLogger.DEFAULT_REPLAY_64D_PATH,
+    private val movementOnly: Boolean = false
 ) {
     private val executor = SessionGamepad(executor, leaseManager)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -374,6 +378,7 @@ class AgentWorkflowBrain(
                 specialist = ActiveSpecialist.UI_INTERACTION,
                 statusLine = "处理「${snap.state.labelZh}」(#$entryAttempts)"
             )
+            if (movementOnly) break
             val actionDesc = uiSpecialist.handleBlockingState(snap, gamepadOk)
             incrementUiRecovery(actionDesc)
         }
@@ -389,6 +394,10 @@ class AgentWorkflowBrain(
         // =========================================================================
         markStep("verify_ctrl", WorkflowStepStatus.RUNNING, "检测当前交互模式 (触屏 vs 手柄)")
         var verifiedSnap = entryReadySnap
+        if (movementOnly && !verifiedSnap.isGamepadReady) {
+            finishWorkflow("需要手柄大世界画面", MissionOutcome.BLOCKED)
+            return
+        }
         val ensureGamepad: suspend () -> Boolean = {
             val ok = executor.gamepadIsConnected() || run {
                 logLine("正在连接内核级 UHID 虚拟 Xbox 手柄...")
@@ -456,6 +465,10 @@ class AgentWorkflowBrain(
         markStep("main_loop", WorkflowStepStatus.RUNNING, "进入实时监控 + 多专家协同执行")
         val navigationCore = UnifiedNavigationCore(traversalPolicyProvider())
         val pivotGuard = PivotGuard()
+        val pilot = if (mission == AgentMissionType.SMART_NAVIGATE && noTeleportOverland)
+            OverlandPilot(stallModel) else null
+        var missedFixes = 0
+        var arrivalFixes = 0
         val liveSession = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
         val visual3d = visual3dNetProvider()
         val planner = navPlannerProvider()
@@ -477,7 +490,11 @@ class AgentWorkflowBrain(
         var cruiseLockTicks = 0
 
         // Live 64D RL Experience Replay Logger (continuously collects real-device 64D transitions while running!)
-        val replayLogger = JevRlReplayLogger(JevRlReplayLogger.DEFAULT_REPLAY_64D_PATH).also { it.open() }
+        if (pilot != null && (planner == null || localizer == null)) {
+            finishWorkflow("缺少地形规划器或定位器，停止徒步", MissionOutcome.BLOCKED)
+            return
+        }
+        val replayLogger = JevRlReplayLogger(replayPath).also { it.open() }
 
         // Hardened overland navigation state: GPS stagnation + loop/revisit memory + 3D-CNN wall-follow + stamina gates
         val savedPrior = lastVerifiedPos
@@ -570,7 +587,14 @@ class AgentWorkflowBrain(
                     screenState = snap.state, controlMode = snap.controlMode, ticksExecuted = tick,
                     latencyText = latStr
                 )
-                val route = WorkflowBrainRouter.decideRoute(
+                if (movementOnly && (!snap.isGamepadReady || !cachedForeground ||
+                        (snap.combatEngaged && snap.activeHpRatio < .35f))) {
+                    executor.gamepadReset()
+                    finishWorkflow("界面变化、失去前台或战斗血量过低，停止徒步", MissionOutcome.BLOCKED)
+                    return
+                }
+                val route = if (movementOnly) WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP
+                    else WorkflowBrainRouter.decideRoute(
                     snapshot = snap,
                     mission = mission,
                     autoCombatEnabled = _snapshot.value.autoCombatEnabled,
@@ -703,7 +727,7 @@ class AgentWorkflowBrain(
                             }
                         }
 
-                        // 1. Periodic Minimap NCC real-time GPS localization (every 6 ticks, < 4ms!)
+                        // Overland actions require a fresh fix. Other missions retain the six-tick cadence.
                         val rawFeat = featureExtractor.extract(
                             bitmap = bmp,
                             targetBearingNorm = 0f,
@@ -718,7 +742,7 @@ class AgentWorkflowBrain(
                             continue
                         }
                         val headingRadNow = kotlin.math.atan2(rawFeat.headingSin.toDouble(), rawFeat.headingCos.toDouble())
-                        if (localizer != null && (tick - lastGpsTick >= 6 || !hasGps)) {
+                        if (localizer != null && (pilot != null || tick - lastGpsTick >= 6 || !hasGps)) {
                             // Always prefer local match around known prior (or persisted lastVerifiedPos) first,
                             // so valid Liyue/Sumeru matches (NCC 0.66-0.76 with minimap icons) are NEVER rejected!
                             val canTryLocal = hasGps || (!forceNextGlobalSnap && savedPrior != null)
@@ -756,7 +780,21 @@ class AgentWorkflowBrain(
                                     fix.ncc >= 0.82f
                                 }
                             )
+                            if (pilot != null && (!validFix || jumpDist > 48.0 || fix.ncc < .60f)) {
+                                executor.gamepadReset()
+                                replayLogger.discardPending()
+                                arrivalFixes = 0
+                                missedFixes++
+                                forceNextGlobalSnap = missedFixes >= 2
+                                if (missedFixes >= 8) {
+                                    finishWorkflow("无法可靠定位，已停止移动", MissionOutcome.BLOCKED)
+                                    return
+                                }
+                                delay(350)
+                                continue
+                            }
                             if (validFix) {
+                                missedFixes = 0
                                 lowNccStreak = if (fix.ncc < 0.48f) lowNccStreak + 1 else 0
                                 liveX = fix.pos.x
                                 liveY = fix.pos.y
@@ -809,7 +847,18 @@ class AgentWorkflowBrain(
                                 }
                                 // Check arrival!
                                 val distance = NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY))
-                                if (distance <= GuidedJevNavigator.ARRIVAL_RADIUS_UNITS) {
+                                if (pilot != null) {
+                                    arrivalFixes = if (distance <= 6f && fix.ncc >= .72f &&
+                                        !rawFeat.isClimbing && !rawFeat.isSwimming && !rawFeat.isAirborne &&
+                                        !rawFeat.isGliding && !rawFeat.isDiving) arrivalFixes + 1 else 0
+                                    if (arrivalFixes == 1) {
+                                        executor.gamepadReset()
+                                        replayLogger.discardPending()
+                                        delay(600)
+                                        continue
+                                    }
+                                }
+                                if (if (pilot != null) arrivalFixes >= 2 else distance <= GuidedJevNavigator.ARRIVAL_RADIUS_UNITS) {
                                     executor.gamepadReset()
                                     logLine("🎉 已抵达目的地：$targetName ($liveX, $liveY)!")
                                     if (mission == AgentMissionType.SMART_NAVIGATE || mission == AgentMissionType.DAILY_FULL_ROUTINE) {
@@ -850,7 +899,7 @@ class AgentWorkflowBrain(
                         while (wpIdx < waypoints.lastIndex) {
                             val wp = waypoints[wpIdx]
                             val d = kotlin.math.hypot((wp.x - liveX).toDouble(), (wp.y - liveY).toDouble())
-                            if (d < 24.0) wpIdx++ else break
+                            if (d < (if (pilot != null) 10.0 else 24.0)) wpIdx++ else break
                         }
 
                         // 2. Run Colab-distilled Tiny-CNN v2 3D Visual Traversability perception (~2ms, 12D global-depth!)
@@ -916,7 +965,7 @@ class AgentWorkflowBrain(
                             !(rawFeat.isClimbing && rawFeat.motionFlow >= 0.12f && climbTicks < 10 && rawFeat.v8.staminaClimbFeasible >= 0.30f) &&
                             (gpsStagnant || visualStagnant || loopStagnant || gpsNoProgressStagnant)
 
-                        if (isStagnant) {
+                        if (pilot == null && isStagnant) {
                             navigationCore.reset()
                             replayLogger.discardPending()
                             prevLy = 0f
@@ -1026,7 +1075,7 @@ class AgentWorkflowBrain(
                             wpIdx = wpIdx,
                             targetX = targetX,
                             targetY = targetY,
-                            lookaheadUnits = 55f
+                            lookaheadUnits = if (pilot != null) 14f else 55f
                         )
                         val gridLookahead = if (hasGps && terrainGrid != null) {
                             terrainGrid.sampleDirectionalLookahead(liveX, liveY, headingRadNow)
@@ -1086,15 +1135,24 @@ class AgentWorkflowBrain(
                                 consecutiveBlockedTicks = consecutiveBlockedTicks, localRevisitDensity = localRevisitDensity,
                                 climbTicks = climbTicks, swimTicks = swimTicks, wallFollowTicksLeft = wallFollowTicksLeft,
                                 desiredBearingRad = desiredBearingRad,
-                                canLock = hasGps && navOverrideTag == null && pursuit.distToLookahead >= 20f
+                                canLock = hasGps && navOverrideTag == null && pursuit.distToLookahead >= (if (pilot == null) 20f else 11f)
                             )
                         )
                         val decision = core.rawPolicyDecision
                         val bearingDeg = core.bearingDeg
-                        val modeNote = navOverrideTag ?: core.modeNote
+                        val action = if (pilot == null) core.arbitratedProposal else
+                            pilot.decide(core, position, target, terrainGrid, headingRadNow, snap)
+                        if (action == null) {
+                            executor.gamepadReset()
+                            replayLogger.discardPending()
+                            val reason = pilot?.stopReason ?: "自主徒步已停止"
+                            markStep("main_loop", WorkflowStepStatus.FAILED, reason)
+                            finishWorkflow(reason, MissionOutcome.BLOCKED)
+                            return
+                        }
+                        val modeNote = if (pilot != null) action.modeLabel else navOverrideTag ?: core.modeNote
                         cruiseLocked = core.cruiseLocked
                         cruiseLockTicks = if (cruiseLocked) cruiseLockTicks + 1 else 0
-                        val action = core.arbitratedProposal
                         val finalRx = action.rx
                         val finalLx = action.lx
                         val finalLy = action.ly
@@ -1122,12 +1180,22 @@ class AgentWorkflowBrain(
                             finishWorkflow(reason, MissionOutcome.BLOCKED)
                             return
                         }
-                        val useShortTurnPulse = !fusedFeat.isSwimming &&
+                        val useShortTurnPulse = pilot == null && !fusedFeat.isSwimming &&
                             !fusedFeat.isClimbing &&
                             !cruiseLocked &&
                             kotlin.math.abs(finalRx) > 0.05f &&
                             kotlin.math.abs(bearingDeg) in 9f..42f
-                        actuateWithPulseDamping(
+                        if (pilot != null) {
+                            executor.gamepadSetState(lx = finalLx, ly = finalLy, rx = finalRx,
+                                rt = finalRt, dpad = action.dpad, buttonsMask = finalMask)
+                            try {
+                                delay(action.holdMs)
+                            } finally {
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                    executor.gamepadReset()
+                                }
+                            }
+                        } else actuateWithPulseDamping(
                             lx = finalLx,
                             ly = finalLy,
                             rx = finalRx,
@@ -1137,13 +1205,15 @@ class AgentWorkflowBrain(
                             useShortTurnPulse = useShortTurnPulse
                         )
                         pivotGuard.record(finalLx, finalLy, finalRx)
-                        if (hasGps) {
+                        // The replay schema has no D-pad channel. Do not label a swap as idle.
+                        if (hasGps && action.dpad == 0) {
                             replayLogger.recordStep(
                                 stateVec = core.policyInput.toFloatArray(), decision = decision,
                                 outRx = finalRx, outLy = finalLy, outMask = finalMask, outLx = finalLx, outRt = finalRt,
                                 estPos = position, distToGoal = position.distanceTo(target), features = core.policyInput,
                                 terrainGrid = terrainGrid, sessionId = lease.leaseId, specialistId = "traversal_jev",
-                                overriddenByRules = core.overriddenByRules, obsTimestampMs = observedAt
+                                overriddenByRules = !action.sameCommand(core.rawProposal), obsTimestampMs = observedAt,
+                                actionDurationMs = if (pilot != null) action.holdMs else 340L
                             )
                         } else replayLogger.discardPending()
                         prevLy = finalLy
@@ -1350,7 +1420,7 @@ class AgentWorkflowBrain(
 
         // Corner-safe adaptive lookahead: shrink chord on sharp mountain bends (>= 22°) so she NEVER cuts corners into cliffs!
         val effectiveLookahead = if (kotlin.math.abs(nextTurnNorm) >= 0.25f) {
-            (lookaheadUnits * (1f - 0.60f * kotlin.math.abs(nextTurnNorm))).coerceIn(20f, lookaheadUnits)
+            (lookaheadUnits * (1f - 0.60f * kotlin.math.abs(nextTurnNorm))).coerceIn(minOf(20f, lookaheadUnits * .5f), lookaheadUnits)
         } else lookaheadUnits
 
         var lx = waypoints.last().x

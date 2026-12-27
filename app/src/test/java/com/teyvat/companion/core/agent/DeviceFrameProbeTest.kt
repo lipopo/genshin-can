@@ -67,7 +67,7 @@ class DeviceFrameProbeTest {
                     ActionGateContext(lease, true, snap.state, snap.confidence, snap.controlMode, false, 1000, 1050))
                 println("PROBE ${file.name} state=${snap.state} confidence=${snap.confidence} world=${f.isOpenWorld} " +
                     "headingDeg=${Math.round(Math.toDegrees(heading))} swim=${f.isSwimming} stamina=${f.staminaRatio} " +
-                    "hp=${f.hpRatio} hudHp=${snap.activeHpRatio} ncc=${fix?.ncc} wall=${pred.deadWallRisk} " +
+                    "party=${snap.partySlotHpRatios.joinToString()} hp=${f.hpRatio} hudHp=${snap.activeHpRatio} ncc=${fix?.ncc} wall=${pred.deadWallRisk} " +
                     "proposed=${decision.rawPolicyDecision.mode} allowed=${gated.allowed}")
                 if (snap.isPlayable && f.isOpenWorld) assertEquals(snap.activeHpRatio, f.hpRatio, 0f)
                 assertEquals(64, decision.policyInput.toFloatArray().size)

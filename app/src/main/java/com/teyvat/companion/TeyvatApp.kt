@@ -1,6 +1,7 @@
 package com.teyvat.companion
 
 import android.app.Application
+import com.teyvat.companion.core.shizuku.StallModel
 import com.teyvat.companion.core.network.NetworkClient
 import com.teyvat.companion.core.storage.MetadataStore
 import com.teyvat.companion.core.storage.TokenVault
@@ -85,7 +86,8 @@ class AppContainer(app: Application) {
         },
         visual3dNetProvider = { shizukuRepository.getOrLoadVisual3dNet() },
         navPlannerProvider = { shizukuRepository.getOrLoadNavigationPlanner() },
-        minimapLocalizerProvider = { shizukuRepository.getOrLoadMinimapLocalizer() }
+        minimapLocalizerProvider = { shizukuRepository.getOrLoadMinimapLocalizer() },
+        stallModel = app.assets.open(StallModel.ASSET).bufferedReader().use { StallModel.load(it.readText()) }
     )
 }
 

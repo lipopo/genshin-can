@@ -9,6 +9,24 @@ import kotlin.math.sin
 
 /** Read the full HUD band. A single scan line misses the left edge at critical HP. */
 internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
+    // Compression spreads the first few red pixels into the dark bar. Require a
+    // contiguous run at the HUD origin, so distant red scenery cannot inflate it.
+    var redRows = 0
+    var width = 0
+    for (y in (h * .922f).toInt() until (h * .933f).toInt()) {
+        var start = -1
+        for (x in (w * .40f).toInt() until (w * .448f).toInt()) {
+            val c = pixels[y * w + x]
+            val r = c shr 16 and 255
+            if (r > 157 && r - (c shr 8 and 255) > 85 && r - (c and 255) > 50) {
+                if (start < 0) start = x
+                if (start > w * .406f) break
+                if (x - start == 2) redRows++
+                width = maxOf(width, x - start + 1)
+            } else if (start >= 0) break
+        }
+    }
+    if (redRows >= 2) return (width / (w * .20f)).coerceIn(.02f, .26f)
     val stride = if (w < 640) 1 else 2
     var green = 0
     var red = 0

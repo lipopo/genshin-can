@@ -560,10 +560,11 @@ class GenshinScreenStateClassifier {
      * `y ≈ 0.278, 0.358, 0.438`).
      */
     private fun extractPartySlotHpRatios(pixels: IntArray, w: Int, h: Int): FloatArray {
-        val slotYs = floatArrayOf(0.285f, 0.365f, 0.445f)
+        // Xbox HUD health bars are below the name row; the HUD dims while idle.
+        val slotYs = floatArrayOf(.299f, .394f, .489f)
         val out = FloatArray(3)
-        val x0 = (w * 0.872f).toInt()
-        val x1 = (w * 0.930f).toInt()
+        val x0 = (w * .879f).toInt()
+        val x1 = (w * .924f).toInt()
         for (s in 0 until 3) {
             var bestFrac = 0f
             for (dy in -4..4 step 2) {
@@ -578,7 +579,9 @@ class GenshinScreenStateClassifier {
                     val g = (c shr 8) and 0xFF
                     val b = c and 0xFF
                     tot++
-                    if ((g > 145 && g - b > 45) || (r > 165 && r - g > 55 && r - b > 55)) filled++
+                    val green = g >= 110 && g - b > 55 && g - r > 18 && r >= 55
+                    val red = r >= 110 && r - g >= 34 && r - b >= 40
+                    if (green || red) filled++
                     x += 2
                 }
                 val f = if (tot > 0) filled.toFloat() / tot else 0f

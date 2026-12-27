@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from data_validator import validate_and_slice
+from data_validator import stalled_targets, validate_and_slice
 from checkpoint import TrainingState, fingerprint
 
 BUTTON_BITS = (128, 1, 8, 2)  # RB, A, X, B. RT is the last binary channel.
@@ -43,11 +43,14 @@ class EpisodeWindowDataset(Dataset):
                 continue  # no Monte Carlo return for an unfinished episode
             inputs = np.zeros((len(ep)+1, 64+ACT_DIM), dtype=np.float32)
             discounted = 0.
+            suppressed = stalled_targets(ep)
             for i in range(len(ep)-1, -1, -1):
                 row = ep[i]
                 inputs[i,:64] = row["s"]
                 inputs[i+1,64:] = action(row)
                 discounted = row["r"] + gamma*discounted
+                if i in suppressed:
+                    continue  # Preserve the transition in history, never imitate a sustained failure.
                 # A rule can change the movement without supplying a matching mode label.
                 mode = row.get("exec_mode", -1 if row.get("overridden") else row["m"])
                 self.samples.append((inputs, i, mode, row["r"], float(row["terminated"]), discounted,
