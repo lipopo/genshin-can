@@ -455,6 +455,7 @@ class AgentWorkflowBrain(
         // =========================================================================
         markStep("main_loop", WorkflowStepStatus.RUNNING, "进入实时监控 + 多专家协同执行")
         val navigationCore = UnifiedNavigationCore(traversalPolicyProvider())
+        val pivotGuard = PivotGuard()
         val liveSession = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
         val visual3d = visual3dNetProvider()
         val planner = navPlannerProvider()
@@ -577,6 +578,7 @@ class AgentWorkflowBrain(
                 )
 
                 if (route != WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP) {
+                    pivotGuard.reset()
                     replayLogger.discardPending()
                     navigationCore.reset()
                     cruiseLockTicks = 0
@@ -1112,6 +1114,14 @@ class AgentWorkflowBrain(
                             )
                         )
 
+                        if (pivotGuard.wouldRepeat(finalLx, finalLy, finalRx)) {
+                            executor.gamepadReset()
+                            replayLogger.discardPending()
+                            val reason = "连续原地转向，已停止跑图，请检查小地图朝向和路径"
+                            markStep("main_loop", WorkflowStepStatus.FAILED, reason)
+                            finishWorkflow(reason, MissionOutcome.BLOCKED)
+                            return
+                        }
                         val useShortTurnPulse = !fusedFeat.isSwimming &&
                             !fusedFeat.isClimbing &&
                             !cruiseLocked &&
@@ -1126,6 +1136,7 @@ class AgentWorkflowBrain(
                             bearingDeg = bearingDeg,
                             useShortTurnPulse = useShortTurnPulse
                         )
+                        pivotGuard.record(finalLx, finalLy, finalRx)
                         if (hasGps) {
                             replayLogger.recordStep(
                                 stateVec = core.policyInput.toFloatArray(), decision = decision,
@@ -1159,8 +1170,11 @@ class AgentWorkflowBrain(
                     }
                 }
                 consecutiveGateRejects = 0
+            } catch (cancelled: CancellationException) {
+                // CancellationException is also an IllegalStateException on the JVM.
+                throw cancelled
             } catch (gateErr: IllegalStateException) {
-                if (!leaseManager.isValid(lease)) throw CancellationException("控制权已切换")
+                if (!leaseManager.isValid(lease)) return
                 consecutiveGateRejects++
                 replayLogger.discardPending()
                 navigationCore.reset()
@@ -1293,6 +1307,8 @@ class AgentWorkflowBrain(
             executor.gamepadSetState(lx = lx, ly = ly, rx = if (useShortTurnPulse) 0f else rx, buttonsMask = heldMask)
             delay(340L - pulseMs)
         } else delay(340L)
+        // A pivot must not keep turning during the next capture, GPS search or inference.
+        if (PivotGuard.isPivot(lx, ly, rx) && !useShortTurnPulse) executor.gamepadReset()
     }
 
     private data class PurePursuitLookahead(

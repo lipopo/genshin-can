@@ -44,11 +44,18 @@ class DeviceFrameProbeTest {
         val manager = ControlLeaseManager()
         val gate = ActionGate(manager)
         val lease = manager.acquire("offline", "replay")
+        // Optional controls.csv rows: filename,previousLY,previousRX (no header).
+        val controls = File(directory, "controls.csv").takeIf { it.isFile }?.readLines()
+            ?.filter { it.isNotBlank() }?.associate { row ->
+                val (name, ly, rx) = row.split(',')
+                name to (ly.toFloat() to rx.toFloat())
+            }.orEmpty()
         for (file in files) {
             val bitmap = load(file, 1280)
             try {
                 val snap = classifier.classify(bitmap)
-                val f = extractor.extract(bitmap)
+                val prior = controls[file.name]
+                val f = extractor.extract(bitmap, prevLy = prior?.first ?: 0f, prevRx = prior?.second ?: 0f)
                 val pred = vision.predict(bitmap)
                 val heading = atan2(f.headingSin.toDouble(), f.headingCos.toDouble())
                 val fix = if (snap.isPlayable) localizer.localize(bitmap, NavPoint(0f, 0f), heading, forceGlobal = true) else null
@@ -59,6 +66,7 @@ class DeviceFrameProbeTest {
                 val gated = gate.evaluate(decision.rawProposal, decision.arbitratedProposal,
                     ActionGateContext(lease, true, snap.state, snap.confidence, snap.controlMode, false, 1000, 1050))
                 println("PROBE ${file.name} state=${snap.state} confidence=${snap.confidence} world=${f.isOpenWorld} " +
+                    "headingDeg=${Math.round(Math.toDegrees(heading))} swim=${f.isSwimming} stamina=${f.staminaRatio} " +
                     "hp=${f.hpRatio} hudHp=${snap.activeHpRatio} ncc=${fix?.ncc} wall=${pred.deadWallRisk} " +
                     "proposed=${decision.rawPolicyDecision.mode} allowed=${gated.allowed}")
                 if (snap.isPlayable && f.isOpenWorld) assertEquals(snap.activeHpRatio, f.hpRatio, 0f)

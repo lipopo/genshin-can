@@ -187,6 +187,7 @@ data class GenshinFrameFeatures(
  */
 class GenshinFrameFeatureExtractor {
 
+    private val headingFilter = StraightHeadingFilter()
     private var prevCenterLuma: IntArray? = null
     private var prevCenterRows: Int = 0
     private var prevCenterCols: Int = 0
@@ -196,6 +197,7 @@ class GenshinFrameFeatureExtractor {
     private var missingStaminaFrames: Int = 0
 
     fun reset() {
+        headingFilter.reset()
         prevCenterLuma = null
         prevCenterRows = 0
         prevCenterCols = 0
@@ -256,7 +258,7 @@ class GenshinFrameFeatureExtractor {
         bitmap: Bitmap,
         targetBearingNorm: Float = 0f,
         prevLy: Float = 0f,
-        @Suppress("UNUSED_PARAMETER") prevRx: Float = 0f
+        prevRx: Float = 0f
     ): GenshinFrameFeatures {
         val t0 = System.currentTimeMillis()
         val w = bitmap.width
@@ -264,7 +266,7 @@ class GenshinFrameFeatureExtractor {
         val pixels = IntArray(w * h)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
-        // 1. Minimap center cyan player arrow presence + 60° camera view cone heading
+        // 1. Minimap center cyan player arrow presence + camera view cone heading
         var cyanCount = 0
         val arrY0 = (h * 0.112f).toInt()
         val arrY1 = (h * 0.148f).toInt()
@@ -285,7 +287,13 @@ class GenshinFrameFeatureExtractor {
             ay++
         }
 
-        val (hSin, hCos) = if (cyanCount >= 10) {
+        val measuredCone = if (cyanCount >= 10) MinimapViewCone.estimate(pixels, w, h) else null
+        val cone = headingFilter.update(measuredCone, prevLy, prevRx)
+        val (hSin, hCos) = if (cone != null) {
+            val angle = Math.toRadians(cone.toDouble())
+            sin(angle).toFloat() to cos(angle).toFloat()
+        } else if (cyanCount >= 10) {
+            // Compatibility fallback for other HUD layouts and weak cone edges.
             val mcx = w * 0.1087f
             val mcy = h * 0.1302f
             val rMin = h * 0.025f
