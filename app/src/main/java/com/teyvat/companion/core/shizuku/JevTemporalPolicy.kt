@@ -37,9 +37,11 @@ class JevTemporalPolicy private constructor(
     val seqLen: Int,
     val stateDim: Int,
     val actDim: Int,
+    val visualGoalDim: Int,
     val hiddenDim: Int,
     private val inProj: Linear,
     private val inNorm: LayerNorm,
+    private val visualProj: Linear?,
     private val gruWeights: GruWeights?,
     private val tcnConv1: Conv1d?,
     private val tcnConv2: Conv1d?,
@@ -185,8 +187,22 @@ class JevTemporalPolicy private constructor(
         return decideWindow(window)
     }
 
+    val hasVisualGoalBranch: Boolean get() = visualProj != null && visualGoalDim == 10
+
     /** Stateless exact window inference (`[seqLen, 72]`, left zero-padded) for parity tests & replay. */
-    fun decideWindow(window: Array<FloatArray>): JevActionDecision {
+    fun decideWindow(window: Array<FloatArray>): JevActionDecision =
+        decideWindowWithVisualGoal(window, visualGoals = null, visualEnabled = false)
+
+    /**
+     * Stateless exact window inference with optional aligned 10D visual-goal residual branch:
+     * `x_t = base_t + enabled_t * W_visual(goal_features_10_t)` where `enabled_t = goal[8]` (`waypointValid`).
+     * When `visualEnabled == false` or `visualProj == null`, output is bit-for-bit identical to V9 baseline.
+     */
+    fun decideWindowWithVisualGoal(
+        window: Array<FloatArray>,
+        visualGoals: Array<FloatArray>?,
+        visualEnabled: Boolean = true
+    ): JevActionDecision {
         val t0 = System.nanoTime()
         if (window.isEmpty() || window.any { row -> row.size != stateDim + actDim || row.any { !it.isFinite() } }) {
             return neutralDecision(t0)
@@ -197,9 +213,19 @@ class JevTemporalPolicy private constructor(
             return neutralDecision(t0)
         }
 
-        // 1. Input projection: Linear -> LayerNorm -> SiLU for every timestep
+        // 1. Input projection: Linear -> LayerNorm -> SiLU (+ optional zero-init gated visual residual)
         val projSeq = Array(window.size) { t ->
-            siluVec(inNorm.forward(inProj.forward(window[t])))
+            val base = siluVec(inNorm.forward(inProj.forward(window[t])))
+            val vp = visualProj
+            if (visualEnabled && vp != null && visualGoals != null && t < visualGoals.size &&
+                visualGoals[t].size == visualGoalDim && visualGoals[t].all { it.isFinite() }
+            ) {
+                val gate = visualGoals[t][8].coerceIn(0f, 1f)
+                if (gate > 0f) {
+                    val delta = vp.forward(visualGoals[t])
+                    FloatArray(hiddenDim) { i -> base[i] + gate * delta[i] }
+                } else base
+            } else base
         }
 
         // 2. Temporal encoder
@@ -332,8 +358,10 @@ class JevTemporalPolicy private constructor(
             val seqLen = root["seq_len"]!!.jsonPrimitive.int
             val stateDim = root["state_dim"]?.jsonPrimitive?.int ?: 64
             val actDim = root["act_dim"]?.jsonPrimitive?.int ?: 8
+            val visualGoalDim = root["visual_goal_dim"]?.jsonPrimitive?.int ?: 0
             val hiddenDim = root["hidden_dim"]!!.jsonPrimitive.int
             val w = root["weights"]!!.jsonObject
+            val visualProj = w["visual_proj"]?.let { parseLinear(it.jsonObject) }
 
             val gru = if (encoder == "gru") {
                 val g = w["gru"]!!.jsonObject
@@ -355,9 +383,11 @@ class JevTemporalPolicy private constructor(
                 seqLen = seqLen,
                 stateDim = stateDim,
                 actDim = actDim,
+                visualGoalDim = visualGoalDim,
                 hiddenDim = hiddenDim,
                 inProj = parseLinear(w["in_proj"]!!.jsonObject),
                 inNorm = parseLayerNorm(w["in_norm"]!!.jsonObject),
+                visualProj = visualProj,
                 gruWeights = gru,
                 tcnConv1 = tcn1,
                 tcnConv2 = tcn2,

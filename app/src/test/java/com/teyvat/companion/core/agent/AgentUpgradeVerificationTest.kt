@@ -458,4 +458,110 @@ class AgentUpgradeVerificationTest {
         assertTrue("Must exit via BTN_A", mock.commands.any { (it.buttonsMask and UhidVirtualGamepad.BTN_A) != 0 })
         assertFalse("Must NEVER press BTN_B (更换) while exiting Settings!", mock.commands.any { (it.buttonsMask and UhidVirtualGamepad.BTN_B) != 0 })
     }
+
+    // =========================================================================
+    // 7. V9 Temporal Policy 10D Visual-Goal Residual Branch Invariance
+    // =========================================================================
+    @Test
+    fun v9VisualGoalBranch_preservesBaselineWhenDisabledOrInvalidMaskAndShiftsWhenValid() {
+        val resStream = javaClass.classLoader!!.getResourceAsStream("parity_v9_v5_fixtures.json")
+            ?: File("src/test/resources/parity_v9_v5_fixtures.json").inputStream()
+        val root = Json.parseToJsonElement(resStream.bufferedReader().readText()).jsonObject
+        val baseItem = root["v9_gru"]!!.jsonObject
+        val baseModelJson = baseItem["model"]!!.jsonObject
+        val baseWeights = baseModelJson["weights"]!!.jsonObject
+        val hiddenDim = baseModelJson["hidden_dim"]!!.jsonPrimitive.int
+
+        // Inject a non-zero 10D visual_proj into the real exported GRU JSON to verify gating math
+        val visW = List(hiddenDim) { r -> List(10) { c -> if ((r + c) % 2 == 0) 0.15f else -0.10f } }
+        val visB = List(hiddenDim) { 0.05f }
+        val patchedWeights = buildString {
+            append(baseWeights.toString().dropLast(1))
+            append(",\"visual_proj\":{\"w\":")
+            append(visW.joinToString(",", "[", "]") { row -> row.joinToString(",", "[", "]") })
+            append(",\"b\":")
+            append(visB.joinToString(",", "[", "]"))
+            append("}}")
+        }
+        val patchedJson = """{"version":"jev-v9-gru-visual-candidate","encoder":"gru","seq_len":${baseModelJson["seq_len"]},"state_dim":64,"act_dim":8,"visual_goal_dim":10,"hidden_dim":$hiddenDim,"weights":$patchedWeights}"""
+
+        val basePolicy = JevTemporalPolicy.fromJson(baseModelJson.toString())
+        val visPolicy = JevTemporalPolicy.fromJson(patchedJson)
+        assertFalse(basePolicy.hasVisualGoalBranch)
+        assertTrue(visPolicy.hasVisualGoalBranch)
+
+        val winArr = baseItem["window"]!!.jsonArray
+        val window = Array(winArr.size) { t ->
+            val row = winArr[t].jsonArray
+            FloatArray(row.size) { c -> row[c].jsonPrimitive.float }
+        }
+        val validGoals = Array(window.size) { floatArrayOf(0.5f, 0.866f, 0.35f, 0.65f, 0.9f, 0.1f, 0.4f, 0.2f, 1.0f, 1.0f) }
+        val invalidGoals = Array(window.size) { floatArrayOf(0.5f, 0.866f, 0.35f, 0.65f, 0.9f, 0.1f, 0.4f, 0.2f, 0.0f, 0.0f) }
+
+        val dBase = basePolicy.decideWindow(window)
+        val dDisabled = visPolicy.decideWindowWithVisualGoal(window, validGoals, visualEnabled = false)
+        val dInvalid = visPolicy.decideWindowWithVisualGoal(window, invalidGoals, visualEnabled = true)
+        val dActive = visPolicy.decideWindowWithVisualGoal(window, validGoals, visualEnabled = true)
+
+        assertEquals(dBase.rx, dDisabled.rx, 1e-6f)
+        assertEquals(dBase.ly, dDisabled.ly, 1e-6f)
+        assertEquals(dBase.rx, dInvalid.rx, 1e-6f)
+        assertEquals(dBase.ly, dInvalid.ly, 1e-6f)
+        assertTrue(
+            "Active valid 10D visual-goal branch must modulate policy output",
+            abs(dActive.rx - dBase.rx) > 1e-4f || abs(dActive.ly - dBase.ly) > 1e-4f || abs(dActive.stateValue - dBase.stateValue) > 1e-4f
+        )
+    }
+
+    // =========================================================================
+    // 8. Optional Real Colab-Trained V9 Parity & Latency Verification
+    // =========================================================================
+    @Test
+    fun optionalRealColabV9Exports_matchPythonProbeAndMeasureLatency() {
+        val baseDir = listOf(File("ml/artifacts/v9_real_64d_v2"), File("../ml/artifacts/v9_real_64d_v2"))
+            .firstOrNull { it.isDirectory }
+        org.junit.Assume.assumeNotNull(baseDir)
+        val targets = listOf("gru_bc_42", "tcn_bc_42", "mlp_bc_42", "gru_iql_42", "visual_branch/gru_bc_42")
+        for (rel in targets) {
+            val dir = File(baseDir, rel)
+            val modelFile = File(dir, "policy_android.json")
+            val metricsFile = File(dir, "metrics.json")
+            if (!modelFile.isFile || !metricsFile.isFile) continue
+            val policy = JevTemporalPolicy.fromJson(modelFile.readText())
+            val metrics = Json.parseToJsonElement(metricsFile.readText()).jsonObject
+            val probe = metrics["probe"]!!.jsonObject
+            val xArr = probe["x"]!!.jsonArray[0].jsonArray
+            val window = Array(xArr.size) { t ->
+                val row = xArr[t].jsonArray
+                FloatArray(row.size) { c -> row[c].jsonPrimitive.float }
+            }
+            val outputs = probe["outputs"]!!.jsonArray
+            val expAxes = outputs[1].jsonArray[0].jsonArray.map { it.jsonPrimitive.float }
+            val expBtn = outputs[2].jsonArray[0].jsonArray.map { it.jsonPrimitive.float }
+
+            // Warmup + 100 timed passes for P50/P95 latency
+            val latenciesUs = LongArray(100)
+            var dec = policy.decideWindow(window)
+            for (i in 0 until 100) {
+                val t0 = System.nanoTime()
+                dec = policy.decideWindow(window)
+                latenciesUs[i] = (System.nanoTime() - t0) / 1_000L
+            }
+            latenciesUs.sort()
+            val p50 = latenciesUs[50]
+            val p95 = latenciesUs[95]
+            val maxDiff = maxOf(
+                abs(dec.rx - expAxes[0]),
+                abs(dec.ly - expAxes[1]),
+                abs(dec.lx - expAxes[2]),
+                abs(dec.sprintProb - expBtn[0]),
+                abs(dec.jumpOrGlideProb - expBtn[1]),
+                abs(dec.interactProb - expBtn[2]),
+                abs(dec.dropOrAttackProb - expBtn[3]),
+                abs(dec.skillProb - expBtn[4])
+            )
+            println("REAL_V9_PARITY $rel maxAbsDiff=$maxDiff p50=${p50}us p95=${p95}us hasVisual=${policy.hasVisualGoalBranch}")
+            assertTrue("$rel parity diff $maxDiff exceeded 1e-4", maxDiff < 1e-4f)
+        }
+    }
 }

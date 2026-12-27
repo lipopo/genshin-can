@@ -147,6 +147,33 @@ class TrainingTests(unittest.TestCase):
         self.assertIn("conv1", v5_data["weights"])
         self.assertIn("head_log_var", v5_data["weights"])
 
+    def test_v9_visual_goal_branch_zero_init_invariance_and_export(self):
+        from train_jev_v9_temporal import VISUAL_GOAL_DIM, export_android_json
+
+        torch.manual_seed(7)
+        base = JevV9TemporalNet(hidden_dim=16, encoder="gru", use_visual_goal=False).eval()
+        vis = JevV9TemporalNet(hidden_dim=16, encoder="gru", use_visual_goal=True).eval()
+        vis.load_state_dict(base.state_dict(), strict=False)
+        x = torch.randn(2, 4, 72)
+        vg = torch.randn(2, 4, VISUAL_GOAL_DIM)
+        vg[..., 8] = 1.0  # waypointValid=1
+        with torch.no_grad():
+            o_base = base(x)
+            o_vis_zero = vis(x, vg)
+            for a, b in zip(o_base, o_vis_zero):
+                torch.testing.assert_close(a, b, atol=1e-6, rtol=0)
+            # With non-zero visual_proj and valid=0 mask, output must STILL match baseline identically
+            vis.visual_proj.weight.fill_(0.5)
+            vg_invalid = vg.clone()
+            vg_invalid[..., 8] = 0.0
+            for a, b in zip(o_base, vis(x, vg_invalid)):
+                torch.testing.assert_close(a, b, atol=1e-6, rtol=0)
+        out_p = self.root / "v9_visual.json"
+        export_android_json(vis, seq_len=4, path=out_p)
+        data = json.loads(out_p.read_text(encoding="utf8"))
+        self.assertEqual(data["visual_goal_dim"], VISUAL_GOAL_DIM)
+        self.assertIn("visual_proj", data["weights"])
+
 
 if __name__ == "__main__":
     unittest.main()
