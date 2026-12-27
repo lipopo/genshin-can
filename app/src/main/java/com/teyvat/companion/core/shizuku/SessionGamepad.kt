@@ -93,6 +93,7 @@ internal class SessionGamepad(
         }
         checkOwner()
         if (!run.navigation) run.observeUi(delegate)
+        val now = System.nanoTime() / 1_000_000L
         val activity = delegate.execShell(
             "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'", 1500L
         )
@@ -102,7 +103,6 @@ internal class SessionGamepad(
         checkOwner()
         val proposal = AgentActionProposal("live", 0, "gamepad", lx, ly, rx, rt, dpad, buttonsMask)
         val snap = run.snapshot
-        val now = System.nanoTime() / 1_000_000L
         val ctx = ActionGateContext(
             lease = run.lease, isAppForeground = foreground,
             screenState = snap?.state ?: GenshinScreenState.UNKNOWN,

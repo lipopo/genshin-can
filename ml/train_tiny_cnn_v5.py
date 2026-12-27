@@ -110,6 +110,41 @@ def metrics(model, loader, device):
             "sector_hit_pm1":((p[:,:7].argmax(1)-y[:,:7].argmax(1)).abs()<=1).float().mean().item()}
 
 
+def export_android_v5_json(model: TinyVisualTraversabilityV5, stack_frames: int, path: Path) -> None:
+    """Export candidate weights in the exact JSON schema read by Android TinyVisualTraversabilityV5Net.kt."""
+    def conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d):
+        return {
+            "w": conv.weight.detach().cpu().tolist(),
+            "b": conv.bias.detach().cpu().tolist(),
+            "k": conv.kernel_size[0],
+            "stride": conv.stride[0],
+            "pad": conv.padding[0],
+            "bn_w": bn.weight.detach().cpu().tolist(),
+            "bn_b": bn.bias.detach().cpu().tolist(),
+            "bn_mean": bn.running_mean.detach().cpu().tolist(),
+            "bn_var": bn.running_var.detach().cpu().tolist(),
+        }
+    def lin(layer: nn.Linear):
+        return {"w": layer.weight.detach().cpu().tolist(), "b": layer.bias.detach().cpu().tolist()}
+
+    payload = {
+        "version": "tiny-cnn-v5-multiframe-candidate",
+        "stack_frames": stack_frames,
+        "in_w": 48,
+        "in_h": 28,
+        "temperature": float(model.temperature.detach().cpu().item()),
+        "weights": {
+            "conv1": conv_bn(model.conv1, model.bn1),
+            "conv2": conv_bn(model.conv2, model.bn2),
+            "conv3": conv_bn(model.conv3, model.bn3),
+            "fc": lin(model.fc),
+            "head_trav": lin(model.head_trav),
+            "head_log_var": lin(model.head_log_var),
+        },
+    }
+    path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf8")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train an offline V5 visual candidate")
     parser.add_argument("--manifest", type=Path, required=True)
@@ -166,11 +201,12 @@ def main():
               "test":metrics(model,loaders["test"],device), "frames":args.stack_frames,
               "input":"oldest to newest, RGB 48x28, CHW, normalized [-1,1]"}
     torch.save(model.state_dict(),ckpt)
+    export_android_v5_json(model, args.stack_frames, folder/"vision_android.json")
     example = next(iter(loaders["test"]))[0][:1]
     model = model.cpu().eval()
     export = torch.jit.trace(model,example)
-    export.save(str(folder/"vision.ts"))
-    torch.testing.assert_close(model(example),torch.jit.load(str(folder/"vision.ts"))(example))
+    export.save(str(folder/"vision_ts.pt"))
+    torch.testing.assert_close(model(example),torch.jit.load(str(folder/"vision_ts.pt"))(example))
     (folder/"metrics.json").write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf8")
     print(folder, report["test"])
 

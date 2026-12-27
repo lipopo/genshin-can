@@ -34,6 +34,7 @@ data class AgentLabUiState(
     val trajectory: List<NavPoint> = emptyList(),
     val obstacles: List<SyntheticObstacle> = emptyList(),
     val nodes: List<SyntheticWorldNode> = emptyList(),
+    val macroDagNodes: List<TaskNode> = emptyList(),
     val pauseStack: List<InterruptedSkillFrame> = emptyList(),
     val memorySummary: List<String> = emptyList(),
     val evidenceLog: List<String> = emptyList(),
@@ -251,6 +252,7 @@ class AgentLabController(
             trajectory = runner.trajectory.toList(),
             obstacles = runner.env.obstacles.toList(),
             nodes = runner.env.nodes.map { it.copy() },
+            macroDagNodes = runner.macroGraph?.allNodes().orEmpty(),
             pauseStack = runner.memory.episodic.pauseStack.toList(),
             memorySummary = runner.memory.working.recent(8).map {
                 "(${it.position.x.toInt()},${it.position.y.toInt()}) ${it.actionLabel} R=${String.format(java.util.Locale.US, "%.2f", it.reward)}"

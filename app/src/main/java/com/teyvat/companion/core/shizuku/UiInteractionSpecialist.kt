@@ -129,37 +129,168 @@ class UiInteractionSpecialist(
     }
 
     /**
-     * Automatically switches Genshin Impact from Touch Mode (`触屏`) to Xbox Controller Mode (`手柄`)
-     * via calibrated ratio taps through Shizuku shell `input tap`:
-     * Paimon Icon -> Settings Gear -> Control Tab -> Control Type Dropdown -> Controller -> Close.
+     * Closed-loop, visually verified Touch (`触屏`) -> Xbox Controller (`手柄`) switching script.
+     *
+     * Calibrated directly on live 16:10 (2560x1600) Genshin CN Android screenshots:
+     * 1. Ensures UHID Xbox Wireless Controller is connected first so Genshin exposes `手柄` in `控制设备`.
+     * 2. Observes every screen transition (`OPEN_WORLD_TOUCH` -> `PAIMON_MENU` -> `SETTINGS_SCREEN`
+     *    -> `控制` -> `控制设备` -> `手柄` -> verifies `(B) 更换 / (A) 离开` Xbox badges inside Settings
+     *    -> exits via `BTN_A` / `KEYCODE_BACK` — NEVER `BTN_B`, which re-opens `更换`!).
+     * 3. Returns `true` ONLY when an Open World screenshot explicitly confirms `OPEN_WORLD_GAMEPAD`.
+     */
+    suspend fun switchTouchToGamepadVerified(
+        captureAndClassify: suspend () -> ScreenStateSnapshot?,
+        ensureGamepadConnected: suspend () -> Boolean,
+        maxSteps: Int = 12,
+        onProgress: (String) -> Unit = {}
+    ): Boolean {
+        val gamepadOk = ensureGamepadConnected()
+        if (!gamepadOk) {
+            onProgress("⚠ 虚拟 Xbox 手柄未连接，无法在原神内切换为手柄模式")
+            return false
+        }
+
+        var switchedInSettings = false
+        var justTappedGamepadOption = false
+        var settingsAttempts = 0
+
+        for (step in 1..maxSteps) {
+            val snap = captureAndClassify()
+            if (snap == null) {
+                delay(550L)
+                continue
+            }
+            when (snap.state) {
+                GenshinScreenState.OPEN_WORLD_GAMEPAD -> {
+                    onProgress("✓ 已核验进入「大世界 · Xbox 手柄」模式 (step=$step)")
+                    return true
+                }
+
+                GenshinScreenState.OPEN_WORLD_TOUCH -> {
+                    switchedInSettings = false
+                    justTappedGamepadOption = false
+                    onProgress("检测到「触屏模式」(#$step)：点击左上角派蒙图标打开菜单")
+                    tapScreenRatio(0.036f, 0.055f)
+                    delay(1050L)
+                }
+
+                GenshinScreenState.PAIMON_MENU -> {
+                    if (switchedInSettings) {
+                        onProgress("已切手柄，退出派蒙菜单返回大世界")
+                        tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
+                        delay(450L)
+                        executor.execShell("input keyevent 4", timeoutMs = 3000L)
+                        delay(800L)
+                    } else {
+                        onProgress("已在「派蒙菜单」：点击左下角齿轮图标进入设置")
+                        tapScreenRatio(0.030f, 0.852f)
+                        delay(1050L)
+                    }
+                }
+
+                GenshinScreenState.SETTINGS_SCREEN -> {
+                    if (snap.controlMode == GenshinControlMode.XBOX_GAMEPAD) {
+                        switchedInSettings = true
+                        justTappedGamepadOption = false
+                        onProgress("✓ 设置页已切换为「手柄」(检测到 A 离开/B 更换)，正在退出设置")
+                        // In Genshin CN Xbox UI, BTN_A = 离开 (NEVER press BTN_B, which triggers 更换!)
+                        tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
+                        delay(450L)
+                        executor.execShell("input keyevent 4", timeoutMs = 3000L)
+                        delay(850L)
+                    } else {
+                        settingsAttempts++
+                        if (settingsAttempts > 3) {
+                            // Re-ensure UHID connection in case Android hid the gamepad before Settings opened
+                            ensureGamepadConnected()
+                            settingsAttempts = 1
+                        }
+                        onProgress("已在「设置」页(当前触屏)：点「控制」→「控制设备」→ 选择「手柄」")
+                        // 1. Select `控制` tab on left list
+                        tapScreenRatio(0.115f, 0.160f)
+                        delay(550L)
+                        // 2. Open `控制设备` dropdown on top-right row
+                        tapScreenRatio(0.860f, 0.218f)
+                        delay(650L)
+                        // 3. Pick `手柄` (2nd item in dropdown)
+                        tapScreenRatio(0.860f, 0.326f)
+                        justTappedGamepadOption = true
+                        delay(950L)
+                    }
+                }
+
+                GenshinScreenState.LOADING_SCREEN,
+                GenshinScreenState.RECONNECTING_SERVER -> {
+                    delay(1200L)
+                }
+
+                GenshinScreenState.WORLD_MAP,
+                GenshinScreenState.ADVENTURER_HANDBOOK,
+                GenshinScreenState.REWARD_POPUP,
+                GenshinScreenState.DIALOG_NPC -> {
+                    handleBlockingState(snap, gamepadConnected = true)
+                    delay(500L)
+                }
+
+                GenshinScreenState.UNKNOWN -> {
+                    if (justTappedGamepadOption) {
+                        // Some versions display a confirmation dialog after selecting `手柄`
+                        onProgress("处理手柄切换确认弹窗")
+                        tapScreenRatio(0.615f, 0.655f)
+                        justTappedGamepadOption = false
+                        delay(750L)
+                    } else if (switchedInSettings) {
+                        tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
+                        delay(450L)
+                        executor.execShell("input keyevent 4", timeoutMs = 3000L)
+                        delay(700L)
+                    } else {
+                        // Close any stray menu safely via top-right X / back
+                        executor.execShell("input keyevent 4", timeoutMs = 3000L)
+                        delay(700L)
+                    }
+                }
+
+                else -> {
+                    delay(600L)
+                }
+            }
+        }
+        val finalSnap = captureAndClassify()
+        return finalSnap?.state == GenshinScreenState.OPEN_WORLD_GAMEPAD
+    }
+
+    /**
+     * Calibrated one-shot Touch -> Xbox Controller sequence (kept for legacy callers; prefer
+     * [switchTouchToGamepadVerified] whenever live frame capture is available).
      */
     suspend fun switchTouchToGamepadSequence(
         onProgress: (String) -> Unit = {}
     ): Boolean {
         onProgress("检测到触屏模式：打开派蒙菜单 → 设置 → 控制 → 切换「手柄」")
         // 1. Open Paimon Menu (top-left icon)
-        tapScreenRatio(0.040f, 0.055f)
+        tapScreenRatio(0.036f, 0.055f)
         delay(1100L)
-        // 2. Tap Settings gear icon on left vertical strip
-        tapScreenRatio(0.028f, 0.725f)
+        // 2. Tap Settings gear icon on bottom of left vertical strip (calibrated 0.852f!)
+        tapScreenRatio(0.030f, 0.852f)
         delay(1100L)
         // 3. Select Control (`控制`) category (top category in Settings left list)
-        tapScreenRatio(0.145f, 0.145f)
-        delay(700L)
-        // 4. Open Control Device (`控制设备`) dropdown (top-right first row)
-        tapScreenRatio(0.785f, 0.155f)
+        tapScreenRatio(0.115f, 0.160f)
         delay(650L)
-        // 5. Choose Controller (`手柄`) option in dropdown
-        tapScreenRatio(0.785f, 0.255f)
-        delay(850L)
-        // 6. Confirm popup if shown, then close Settings + Paimon menu
-        tapScreenRatio(0.615f, 0.655f)
+        // 4. Open Control Device (`控制设备`) dropdown (top-right first row, calibrated 0.860f, 0.218f!)
+        tapScreenRatio(0.860f, 0.218f)
         delay(650L)
-        tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 140L)
+        // 5. Choose Controller (`手柄`) option in dropdown (calibrated 0.860f, 0.326f!)
+        tapScreenRatio(0.860f, 0.326f)
+        delay(950L)
+        // 6. Close Settings -> Paimon Menu -> Open World via BTN_A (离开) + BACK (NEVER BTN_B = 更换!)
+        tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
         delay(500L)
+        executor.execShell("input keyevent 4", timeoutMs = 3000L)
+        delay(700L)
         tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
-        delay(600L)
-        tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
+        delay(500L)
+        executor.execShell("input keyevent 4", timeoutMs = 3000L)
         delay(700L)
         return true
     }

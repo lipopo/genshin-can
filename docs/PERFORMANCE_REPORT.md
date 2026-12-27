@@ -34,14 +34,21 @@
 
 ## 实测边界
 
-使用 [DeviceFrameProbeTest](../app/src/test/java/com/teyvat/companion/core/agent/DeviceFrameProbeTest.kt) 在 JVM 上重放同一台 Android 15 平板的 6 张真实截图，分辨率从 2560×1600 缩至 1280×800。测试使用当前仓库的分类器、特征、视觉模型、策略与模拟门禁。没有向设备发送模型动作。
+使用 [DeviceFrameProbeTest](../app/src/test/java/com/teyvat/companion/core/agent/DeviceFrameProbeTest.kt) 在 JVM 上重放离线真实平板截图（分辨率从 2560×1600 缩至 1280×800，使用当前仓库分类器、特征提取器、Tiny-CNN v4、MinimapLocalizer、V8 策略与模拟门禁，不向设备发送任何按键）：
 
-| 画面 | 样本数 | 观察 |
-|---|---:|---|
-| 加载、开门、月卡、奖励四个界面 | 4 | 均归为 UNKNOWN，未放行动作。尚不能正确细分界面 |
-| 夜间城镇触屏大世界 | 2 | 均识别为 OPEN_WORLD_TOUCH，生命值两条读取路径从 0% 与 3.79% 修正为一致的 3.79%。画面数字约 3.80% |
-| 同两帧的定位和策略 | 2 | 全图定位无有效匹配，原始策略建议 CLIMB_WALL。未设置实际路线，不能当作跑图成功或失败案例 |
+1. **历史 12 张大世界真机截图离线回归（本轮实测）**：
+   - `12 / 12` 全部准确识别为 `OPEN_WORLD_GAMEPAD`（置信度 `0.8575–0.97`）且 `world = true`；
+   - 修复低亮度教程遮罩下的暗红血条识别（`frame04_t20_20min.png` 实图血量 `4183 / 16732 = 25.0%`，修复前两条路径均误报 `0.0` 且 `world = false`，修复后双路径对齐为 `0.26` 且 `world = true`）；
+   - `MinimapLocalizer` 全图无先验匹配 `12 / 12` 全部锁定，实测 `NCC = 0.714–0.935`（均值 `0.81`）；
+   - 模拟手柄未连接时 `ActionGate` `12 / 12` 全部拦截（`allowed = false`）。
+2. **此前 6 张私有真机截图观察记录（待用新版分类器与夜间小地图补强后复测）**：
+   - 加载、开门、月卡、奖励四个界面此前归为 `UNKNOWN`（新版分类器已补齐暗色加载、夜间/黄昏开门、16:10 银蓝月卡与获得物品横幅并在 `AgentUpgradeVerificationTest` 通过回归，待真机原始截图复测）；
+   - 夜间城镇触屏大世界两帧此前全图定位无匹配（新版 `MinimapLocalizer` 已新增自动中心校准、金黄图标屏蔽、夜间亮度混合 NCC 与 4px 全局步长，待原图复测）。
 
-加入上述私有截图后执行 Android 单测共 62 项，59 项通过，3 项联网测试跳过。未提供截图时，设备画面测试额外跳过。调试 APK 构建通过，Lint 报告 0 错误、75 警告。Python 11 项单测验证数据、时序、断点与 CLI 调度，其中云端命令使用替身。合成数据上曾各运行 1 轮 MLP-BC、GRU-IQL、GRU-AWR、TCN-CQL 和视觉 V5。它们只能说明流程可以执行。
+当前默认 Android 单测共 67 项（63 项通过，0 失败，4 项跳过：3 项默认关闭的在线 API 冒烟测试 + 1 项需传 `-PdeviceFrames` 的真机截图探针），调试 APK 与 Lint 均 0 错误通过。Python / Colab GPU 侧已在现役 Tesla T4 会话 `jepa-p2d`（`PyTorch 2.14.1+cu130, CUDA: True`）实测跑通：
+- 全套 `ml/test_pipeline.py` 与 `ml/test_colab_job.py`（含 `export_android_json` / `export_android_v5_json` Schema 校验）全部通过；
+- 修复 Colab Jupyter Contents API 将二进制 `.ts` 当作 TypeScript 文本解码报 `HTTP 400` 的真实下载缺陷（统一改为 `policy_ts.pt` / `vision_ts.pt`）；
+- 通过 `ml/colab_job.py --session jepa-p2d` 端到端跑通 V9 GRU-IQL（5 轮 CUDA）与 V5 多帧视觉（5 轮 CUDA）合成训练并完整回传 `latest.pt / metrics.json / *.pt / *_ts.pt / *_android.json`；
+- 从真实 PyTorch 2.14.1 导出 `V9-GRU`、`V9-TCN`、`V9-MLP` 与完整 `48×28×9` `V5-CNN` 权重与前向基准，经 Android JVM `AgentUpgradeVerificationTest` 校验全通道误差 `< 1e-4`。
 
 设备已有的 4,430 条旧 64 维记录均缺会话、时间戳、横轴与显式终止字段，因此严格训练可用量为 0。该文件没有任何一条 `d=1` 记录。3,630 条样本中记录的生命值处于 0 到 30% 之间，需核查是否来自同一段低血量操作，避免把单一分布当作完整任务。没有提交、上传截图或原始回放。后续重点见[当前限制](KNOWN_LIMITATIONS.md)。

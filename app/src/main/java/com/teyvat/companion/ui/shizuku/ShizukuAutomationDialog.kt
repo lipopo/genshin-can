@@ -323,16 +323,16 @@ fun ShizukuAutomationDialog(
                                 Text("一键日常流")
                             }
                             OutlinedButton(
-                                onClick = { brain.startMission(AgentMissionType.COMBAT_SPECIALIST) },
+                                onClick = { brain.startMission(AgentMissionType.SWITCH_TO_GAMEPAD) },
                                 enabled = shizukuStatus.isReady && !brainSnap.running,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(0.95f)
                             ) {
-                                Text("自主战斗")
+                                Text("一键切手柄")
                             }
                             OutlinedButton(
                                 onClick = { brain.stop("中枢页面急停") },
                                 enabled = brainSnap.running,
-                                modifier = Modifier.weight(0.8f)
+                                modifier = Modifier.weight(0.75f)
                             ) {
                                 Text("急停")
                             }

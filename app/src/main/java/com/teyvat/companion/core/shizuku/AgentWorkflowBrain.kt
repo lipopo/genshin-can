@@ -74,6 +74,7 @@ data class AgentBrainSnapshot(
     val gpsText: String = "--",
     val jevTelemetry: String = "--",
     val vision3dText: String = "--",
+    val latencyText: String = "--",
     val steps: List<WorkflowStepState> = emptyList(),
     val recentLogs: List<String> = emptyList(),
     val ticksExecuted: Int = 0,
@@ -384,32 +385,49 @@ class AgentWorkflowBrain(
         markStep("clear_entry", WorkflowStepStatus.DONE, "已进入大世界 (${entryReadySnap.controlMode.labelZh})")
 
         // =========================================================================
-        // STEP 3: Control Mode Verification & Auto-Switch (Touch -> Xbox Controller)
+        // STEP 3: Control Mode Verification & Closed-Loop Auto-Switch (Touch -> Xbox Controller)
         // =========================================================================
         markStep("verify_ctrl", WorkflowStepStatus.RUNNING, "检测当前交互模式 (触屏 vs 手柄)")
         var verifiedSnap = entryReadySnap
-        if (verifiedSnap.needsSwitchToGamepad && gamepadOk) {
+        val ensureGamepad: suspend () -> Boolean = {
+            val ok = executor.gamepadIsConnected() || run {
+                logLine("正在连接内核级 UHID 虚拟 Xbox 手柄...")
+                val connected = executor.gamepadConnect()
+                if (connected) delay(750L)
+                connected
+            }
+            gamepadOk = ok
+            _snapshot.value = _snapshot.value.copy(gamepadConnected = ok)
+            ok
+        }
+        if (verifiedSnap.needsSwitchToGamepad || !verifiedSnap.isGamepadReady) {
             _snapshot.value = _snapshot.value.copy(
                 specialist = ActiveSpecialist.UI_INTERACTION,
-                statusLine = "检测到触屏模式，自动切至 Xbox 手柄"
+                statusLine = "检测到触屏模式，执行闭环切手柄脚本"
             )
-            uiSpecialist.switchTouchToGamepadSequence { msg -> logLine(msg) }
-            delay(1000L)
+            val switchedOk = uiSpecialist.switchTouchToGamepadVerified(
+                captureAndClassify = { captureAndClassify() },
+                ensureGamepadConnected = ensureGamepad,
+                onProgress = { msg ->
+                    _snapshot.value = _snapshot.value.copy(statusLine = msg)
+                    logLine(msg)
+                }
+            )
             verifiedSnap = captureAndClassify() ?: verifiedSnap
-            if (!verifiedSnap.isPlayable) {
-                uiSpecialist.handleBlockingState(verifiedSnap, gamepadOk)
-                verifiedSnap = captureAndClassify() ?: verifiedSnap
+            if (!switchedOk && !verifiedSnap.isGamepadReady) {
+                markStep("verify_ctrl", WorkflowStepStatus.FAILED, "未能切换至 Xbox 手柄 (${verifiedSnap.state.labelZh})")
+                finishWorkflow(
+                    "自动切手柄核验失败（当前：${verifiedSnap.state.labelZh}），请检查虚拟手柄接入或重试「切手柄」",
+                    MissionOutcome.BLOCKED
+                )
+                return
             }
         }
-        val ctrlNote = if (verifiedSnap.isGamepadReady) {
-            "已确认 Xbox 手柄模式"
-        } else {
-            "当前为 ${verifiedSnap.controlMode.labelZh}"
-        }
+        val ctrlNote = "已核验 Xbox 手柄模式"
         markStep("verify_ctrl", WorkflowStepStatus.DONE, ctrlNote)
 
         if (mission == AgentMissionType.SWITCH_TO_GAMEPAD) {
-            finishWorkflow("环境自检完成：$ctrlNote", if (gamepadOk && verifiedSnap.isGamepadReady) MissionOutcome.SUCCESS else MissionOutcome.BLOCKED)
+            finishWorkflow("环境自检完成：$ctrlNote", MissionOutcome.SUCCESS)
             return
         }
 
@@ -488,17 +506,22 @@ class AgentWorkflowBrain(
 
         var cachedForeground = true
         var lastForegroundCheckTick = 0
+        var consecutiveGateRejects = 0
+        var consecutiveLootTicks = 0
+        var lootCooldownUntilTick = 0
         var tick = 0
         var finalOutcome = MissionOutcome.TIMEOUT
         val liveMapId = savedPrior?.mapId ?: 2
         val liveLayer = savedPrior?.layer ?: 0
         val liveZ = savedPrior?.z ?: 0
+        val stageProfiler = com.teyvat.companion.core.agent.PerformanceProfiler()
         try {
         while (activeJob?.isActive == true && leaseManager.isValid(lease) && tick < maxTicks) {
             tick++
-            liveSession.beginFrame()
-            val observedAt = System.currentTimeMillis()
+            val tickStartNs = System.nanoTime()
+            val tCap0 = System.nanoTime()
             val frameBytes = captureJpegBytes()
+            stageProfiler.recordNs("Capture", System.nanoTime() - tCap0)
             if (frameBytes == null) {
                 replayLogger.discardPending()
                 navigationCore.reset()
@@ -507,7 +530,13 @@ class AgentWorkflowBrain(
                 delay(400L)
                 continue
             }
+            // Mark observation timestamp AFTER screencap returns so screencap IPC latency
+            // never prematurely ages out a freshly captured frame inside SessionGamepad/ActionGate!
+            liveSession.beginFrame()
+            val observedAt = System.currentTimeMillis()
+            val tDec0 = System.nanoTime()
             val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
+            stageProfiler.recordNs("Decode", System.nanoTime() - tDec0)
             if (bmp == null) {
                 replayLogger.discardPending()
                 navigationCore.reset()
@@ -520,17 +549,30 @@ class AgentWorkflowBrain(
                     cachedForeground = isPackageForeground(pkg)
                     lastForegroundCheckTick = tick
                 }
+                val tCls0 = System.nanoTime()
                 val snap = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
+                stageProfiler.recordNs("Classify", System.nanoTime() - tCls0)
                 liveSession.snapshot = snap
                 liveSession.navigation = snap.isPlayable
+                val perfSnap = if (tick % 8 == 0) stageProfiler.snapshot() else null
+                val latStr = if (perfSnap != null) {
+                    String.format(
+                        Locale.US,
+                        "cap=%.0fms dec=%.1fms cls=%.1fms",
+                        (perfSnap.stages["Capture"]?.p50Us ?: 0.0) / 1000.0,
+                        (perfSnap.stages["Decode"]?.p50Us ?: 0.0) / 1000.0,
+                        (perfSnap.stages["Classify"]?.p50Us ?: 0.0) / 1000.0
+                    )
+                } else _snapshot.value.latencyText
                 _snapshot.value = _snapshot.value.copy(
-                    screenState = snap.state, controlMode = snap.controlMode, ticksExecuted = tick
+                    screenState = snap.state, controlMode = snap.controlMode, ticksExecuted = tick,
+                    latencyText = latStr
                 )
                 val route = WorkflowBrainRouter.decideRoute(
                     snapshot = snap,
                     mission = mission,
                     autoCombatEnabled = _snapshot.value.autoCombatEnabled,
-                    autoLootEnabled = _snapshot.value.autoLootEnabled
+                    autoLootEnabled = _snapshot.value.autoLootEnabled && tick >= lootCooldownUntilTick
                 )
 
                 if (route != WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP) {
@@ -564,18 +606,23 @@ class AgentWorkflowBrain(
                     }
 
                     WorkflowBrainRouter.RouteAction.SWITCH_TOUCH_TO_GAMEPAD -> {
-                        // Hysteresis: require 5 consecutive Touch-mode frames before switching mid-run
-                        // (prevents false triggers during climbing/gliding/swimming HUD fadeouts)
+                        // Strong hysteresis (10 consecutive Touch-mode frames) before interrupting traversal
+                        // to open Settings mid-run (prevents false Paimon/Settings popups during climbing/gliding
+                        // HUD transitions when UHID controller is still connected!).
                         touchModeStreak++
-                        if (touchModeStreak >= 5) {
+                        if (touchModeStreak >= 10) {
                             touchModeStreak = 0
                             executor.gamepadReset()
                             _snapshot.value = _snapshot.value.copy(
                                 specialist = ActiveSpecialist.UI_INTERACTION,
-                                statusLine = "连续检测到触屏模式，自动切回手柄"
+                                statusLine = "连续检测到触屏模式，闭环切回手柄"
                             )
-                            uiSpecialist.switchTouchToGamepadSequence { msg -> logLine(msg) }
-                            incrementUiRecovery("触屏→手柄自动切换")
+                            val ok = uiSpecialist.switchTouchToGamepadVerified(
+                                captureAndClassify = { captureAndClassify() },
+                                ensureGamepadConnected = ensureGamepad,
+                                onProgress = { msg -> logLine(msg) }
+                            )
+                            incrementUiRecovery(if (ok) "触屏→手柄闭环切换成功" else "触屏→手柄切换待重试")
                         } else {
                             delay(220L)
                         }
@@ -610,6 +657,7 @@ class AgentWorkflowBrain(
                     }
 
                     WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
+                        consecutiveLootTicks++
                         executor.gamepadReset()
                         val cnt = _snapshot.value.lootInteractions + 1
                         _snapshot.value = _snapshot.value.copy(
@@ -617,17 +665,28 @@ class AgentWorkflowBrain(
                             lootInteractions = cnt,
                             statusLine = "自动拾取/交互 [X] (#$cnt)"
                         )
-                        val desc = uiSpecialist.collectLootInteract(gamepadOk, burstCount = 3)
+                        val desc = uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
                         logLine("✦ $desc")
+                        // Anti-stuck cooldown: if a prompt persists across 2 consecutive attempts
+                        // (e.g. NPC, cooking stove, bulletin board), cool down auto-loot for 25 ticks so
+                        // traversal NEVER loops spamming [X] in place!
+                        if (consecutiveLootTicks >= 2) {
+                            consecutiveLootTicks = 0
+                            lootCooldownUntilTick = tick + 25
+                            logLine("⏭ 连续交互未消失，暂停自动拾取 25 步继续跑图")
+                        }
                     }
 
                     WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP -> {
                         touchModeStreak = 0
+                        consecutiveLootTicks = 0
                         if (inCombatSession && combatSpecialist.isCombatCleared(snap, calmThreshold = 3)) {
                             inCombatSession = false
                             if (_snapshot.value.autoLootEnabled) {
                                 logLine("✓ 战斗清场完毕，自动拾取并切回「Jev跑图专家」")
                                 uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
+                                // Refresh frame on next tick so post-loot traversal never uses a stale observation
+                                continue
                             } else {
                                 logLine("✓ 战斗清场完毕，切回「Jev跑图专家」（自动拾取已关闭）")
                             }
@@ -700,7 +759,7 @@ class AgentWorkflowBrain(
                                     lastGpsMoveTick = tick
                                 }
                                 if (fix.ncc >= 0.80f) {
-                                    lastVerifiedPos = NavPoint(liveX, liveY)
+                                    lastVerifiedPos = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ)
                                 }
                                 gpsHistory.addLast(liveX to liveY)
                                 if (gpsHistory.size > 5) gpsHistory.removeFirst()
@@ -1090,6 +1149,22 @@ class AgentWorkflowBrain(
                         delay(450L)
                     }
                 }
+                consecutiveGateRejects = 0
+            } catch (gateErr: IllegalStateException) {
+                if (!leaseManager.isValid(lease)) throw CancellationException("控制权已切换")
+                consecutiveGateRejects++
+                replayLogger.discardPending()
+                navigationCore.reset()
+                runCatching { executor.gamepadReset() }
+                prevLy = 0f
+                prevRx = 0f
+                if (consecutiveGateRejects == 1 || consecutiveGateRejects % 5 == 0) {
+                    logLine("⏳ 门禁拦截已安全跳过(#$consecutiveGateRejects)：${gateErr.message ?: "状态待刷新"}")
+                }
+                if (consecutiveGateRejects >= 20) {
+                    throw gateErr
+                }
+                delay(220L)
             } finally {
                 bmp.recycle()
             }
@@ -1141,9 +1216,9 @@ class AgentWorkflowBrain(
         val scanDir = if (escapeCountInSpot % 2 == 1) 0.78f else -0.78f
         val session = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
         repeat(4) {
-            session.beginFrame()
             val current = captureAndClassify() ?: return bestHeading to bestScore
             if (!current.isGamepadReady) return bestHeading to bestScore
+            session.beginFrame()
             session.snapshot = current
             executor.gamepadSetState(lx = 0f, ly = 0f, rx = scanDir)
             delay(300L)

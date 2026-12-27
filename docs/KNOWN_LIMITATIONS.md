@@ -1,12 +1,18 @@
 # 当前限制与下一步
 
-## 真机验证优先级
+## 已在本轮补齐的能力（离线与端侧基础设施）
 
-1. **补足界面与定位样本**。本轮两帧触屏大世界分类正确，但城镇夜景均未定位，四个非大世界画面均被归为 UNKNOWN。先测不同亮度、画面比例、缩放和控制模式。稳定复现定位偏差后检查小地图裁剪、地图版本与缩放，再评估是否调整阈值。保持未知界面不操作。
-2. **采集可信的执行轨迹**。当前旧 64 维回放缺关键字段，新记录器使用独立文件。先抽查动作和下一帧的时间关系、计划与实际持键时长、轨迹切段和终点证据。缺失动作或收据不能自动补写。定点导航仍会使用航位推算，任务到达和实际采集必须分别验收。
-3. **验证控制通道**。三条自主跑图的手柄写入增加会话、前台、连接与画面校验。地图点击、其他触屏脚本和手柄演示仍有各自入口。当前没有测量真实手柄时延、断连释放、长时间温控或系统调度。切换任务、丢帧、游戏退后台和手动停止都要实测。
-4. **分清当前控制器与训练候选**。V8 为单帧策略，模式与按键头独立，场景中规则接管比例很高。先做动作来源和失败类型分层统计，比较 BC、改进规则和旧策略，再决定是否优先训练时序模型。V9、V5 已有离线训练与导出，Android 还需要推理适配、预处理和数值对照。
-5. **扩展覆盖面**。视觉 v4 资产记录的训练样本为 622 帧。补充未见路线、天气、地下地图、水面反光、可穿越细栏杆和窄门。离线实验室主要改变起点，现有结果不能代表游戏中的泛化率。新增地图布局、障碍尺度、延迟与失败时机，再开展长程评测。
+1. **非大世界画面分类扩展**：`GenshinScreenStateClassifier` 已补齐暗色元素条/暖白加载屏 (`LOADING_SCREEN`)、黄昏与星空夜间登录门 (`TITLE_OR_DOOR`)、16:10 银蓝空月祝福 (`WELKIN_MOON`) 与深灰获得物品条幅 (`REWARD_POPUP`)，同时保持真正未知画面归入 `UNKNOWN` 拒绝操作（由 `AgentUpgradeVerificationTest` 回归验证）。
+2. **小地图定位夜间/城镇与偏移适配**：`MinimapLocalizer` 已支持基于青色玩家箭头质心自动校准小地图中心（适配 16:9 / 16:10 / 20:9 及触屏/手柄偏移）、屏蔽城镇金黄 NPC/商店标记与黑框、夜间暗蓝色调下采用 RGB+亮度混合 NCC，并将全局粗搜步长加密至 4 图集像素。
+3. **宏观任务图真闭环与多地形泛化**：`HierarchicalAgentRunner` 现由 `TaskGraph + PriorityScheduler + ResourceManager + ReplanningManager` 实时驱动日常前置核查、采集阶段推进、空点动态重规划与时间预算扣减；新增 `MULTI_TERRAIN_GENERALIZATION` 预设覆盖随机窄门双柱、侧翼水域与动态异常时机。
+4. **V9 时序（GRU/TCN/MLP）与 V5 多帧视觉 Android 端推理器与数值对齐**：新增纯 Kotlin [JevTemporalPolicy.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/JevTemporalPolicy.kt) 与 [TinyVisualTraversabilityV5Net.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/TinyVisualTraversabilityV5Net.kt)，在 `ml/train_jev_v9_temporal.py` 与 `ml/train_tiny_cnn_v5.py` 增加 `policy_android.json` / `vision_android.json` 候选导出，并经 `ml/verify_v9_v5_parity.py` 与 Android JVM 单测验证 4 种架构数值误差均 `< 1e-4`（生产权重 V8/V4 保持不变）。
+5. **旁路手柄控制收口与阶段耗时遥测**：`ShizukuAutomationRepository.executeGamepadSequence` 纳入 `AgentControlHub.leaseManager` 排他租约与非有限值拦截；`AgentWorkflowBrain` 接入 `PerformanceProfiler` 实时统计 Capture / Decode / Classify 阶段耗时（`AgentBrainSnapshot.latencyText`）。
+
+## 仍需真机授权数据与云端 GPU 完成的事项
+
+1. **真机画面回归样本验收**：上述画面分类与夜间/城镇小地图改进已通过合成与纹理回归测试，仍需使用真机授权截图通过 `DeviceFrameProbeTest -PdeviceFrames=...` 逐帧复核不同地区、天气与缩放下的实测命中率。
+2. **采集新格式 64D 真机轨迹并启动 Colab 训练**：旧有 4,430 条设备回放缺少 `session`/`ts`/`lx`/`terminated` 字段，严格校验可用量为 0；需使用新版记录器采集涵盖多地形/多姿态的新格式 64D 轨迹及多天气/困难负样本视觉帧后，再通过 `ml/colab_job.py` 在 Colab GPU 上训练真正超越 V8/V4 基线的 V9/V5 候选权重。
+3. **真机端到端延迟与长时稳定性实测**：离线 JVM 决策核心仅需 ~0.8 ms，真机侧的实际截图/解码/手柄写入 P50/P95、断连释放、前后台切换与长时间温控仍需在真机授权环境实测验证。
 
 ## 判定规则
 

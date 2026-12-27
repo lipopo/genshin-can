@@ -122,6 +122,31 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(b.completion_bonus, 15.)
         self.assertEqual(compute_transition_reward(s, 0., -1., None, s).completion_bonus, 0.)
 
+    def test_android_candidate_json_exports_valid_schema(self):
+        from train_jev_v9_temporal import export_android_json
+        from train_tiny_cnn_v5 import TinyVisualTraversabilityV5, export_android_v5_json
+
+        for enc in ("gru", "tcn", "mlp"):
+            net = JevV9TemporalNet(hidden_dim=16, encoder=enc).eval()
+            out_p = self.root / f"v9_{enc}.json"
+            export_android_json(net, seq_len=4, path=out_p)
+            data = json.loads(out_p.read_text(encoding="utf8"))
+            self.assertEqual(data["encoder"], enc)
+            self.assertEqual(data["hidden_dim"], 16)
+            self.assertIn("in_proj", data["weights"])
+            if enc == "gru":
+                self.assertIn("gru", data["weights"])
+            elif enc == "tcn":
+                self.assertIn("tcn_conv1", data["weights"])
+
+        v5 = TinyVisualTraversabilityV5(stack_frames=3).eval()
+        v5_p = self.root / "v5.json"
+        export_android_v5_json(v5, stack_frames=3, path=v5_p)
+        v5_data = json.loads(v5_p.read_text(encoding="utf8"))
+        self.assertEqual(v5_data["stack_frames"], 3)
+        self.assertIn("conv1", v5_data["weights"])
+        self.assertIn("head_log_var", v5_data["weights"])
+
 
 if __name__ == "__main__":
     unittest.main()

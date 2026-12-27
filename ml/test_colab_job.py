@@ -46,7 +46,7 @@ class ColabTests(unittest.TestCase):
 
     def test_created_session_always_released(self):
         calls = self.commands([])
-        self.assertEqual([a[1] for a in calls], ["new","upload","exec"]+["download"]*4+["stop"])
+        self.assertEqual([a[1] for a in calls], ["new","upload","exec"]+["download"]*5+["stop"])
         self.assertEqual(len(set(a[3] for a in calls)), 1)
 
     def test_reuse_and_dry_run(self):

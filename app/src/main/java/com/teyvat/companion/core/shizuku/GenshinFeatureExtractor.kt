@@ -21,8 +21,10 @@ internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
             val g = pixel shr 8 and 255
             val b = pixel and 255
             when {
-                g > 170 && r > 90 && b < 110 && g > r -> green++
-                r > 180 && g < 105 && b < 105 -> red++
+                (g > 170 && r > 90 && b < 110 && g > r) ||
+                    (g > 125 && r > 65 && b < 85 && (g - r) > 25 && (g - b) > 55) -> green++
+                (r > 180 && g < 105 && b < 105) ||
+                    (r > 115 && g < 75 && b < 75 && (r - g) > 55 && (r - b) > 55) -> red++
                 else -> continue
             }
             first = minOf(first, x)

@@ -168,6 +168,54 @@ def evaluate(model, loader, device):
             "score": sum(mae)/3 + 1-bit_hits/bit_count + (1-correct/labeled if labeled else 0.)}
 
 
+def export_android_json(model: JevV9TemporalNet, seq_len: int, path: Path) -> None:
+    """Export candidate weights in the exact JSON schema read by Android JevTemporalPolicy.kt."""
+    def lin(layer: nn.Linear):
+        return {"w": layer.weight.detach().cpu().tolist(), "b": layer.bias.detach().cpu().tolist()}
+    def ln(layer: nn.LayerNorm):
+        return {"g": layer.weight.detach().cpu().tolist(), "b": layer.bias.detach().cpu().tolist()}
+
+    weights = {
+        "in_proj": lin(model.input[0]),
+        "in_norm": ln(model.input[1]),
+        "res_fc1": lin(model.residual[0]),
+        "res_fc2": lin(model.residual[2]),
+        "res_norm": ln(model.norm),
+        "head_mode": lin(model.mode),
+        "ctrl_fc1": lin(model.control[0]),
+        "ctrl_fc2": lin(model.control[2]),
+        "head_value": lin(model.value),
+    }
+    if model.kind == "gru":
+        weights["gru"] = {
+            "w_ih": model.temporal.weight_ih_l0.detach().cpu().tolist(),
+            "w_hh": model.temporal.weight_hh_l0.detach().cpu().tolist(),
+            "b_ih": model.temporal.bias_ih_l0.detach().cpu().tolist(),
+            "b_hh": model.temporal.bias_hh_l0.detach().cpu().tolist(),
+        }
+    elif model.kind == "tcn":
+        weights["tcn_conv1"] = {
+            "w": model.temporal[1].weight.detach().cpu().tolist(),
+            "b": model.temporal[1].bias.detach().cpu().tolist(),
+            "kernel": 3,
+        }
+        weights["tcn_conv2"] = {
+            "w": model.temporal[4].weight.detach().cpu().tolist(),
+            "b": model.temporal[4].bias.detach().cpu().tolist(),
+            "kernel": 3,
+        }
+    payload = {
+        "version": f"jev-v9-{model.kind}-candidate",
+        "encoder": model.kind,
+        "seq_len": seq_len,
+        "state_dim": 64,
+        "act_dim": ACT_DIM,
+        "hidden_dim": model.input[0].out_features,
+        "weights": weights,
+    }
+    path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf8")
+
+
 class Export(nn.Module):
     def __init__(self, net):
         super().__init__()
@@ -237,12 +285,13 @@ def train(args):
         print(f"epoch={epoch} loss={total/len(loaders['train']):.5f} val_score={val['score']:.5f}")
     model.load_state_dict(state.best_weights)
     torch.save(model.state_dict(), folder/"policy.pt")
+    export_android_json(model, args.seq_len, folder/"policy_android.json")
     metrics = {k: evaluate(model, loaders[k], device) for k in ("val","test")}
     example = next(iter(loaders["test"]))[0][:1,:-1].contiguous()
     export = Export(model.cpu().eval())
     compiled = torch.jit.trace(export, example)
-    compiled.save(str(folder/"policy.ts"))
-    replay = torch.jit.load(str(folder/"policy.ts"))
+    compiled.save(str(folder/"policy_ts.pt"))
+    replay = torch.jit.load(str(folder/"policy_ts.pt"))
     with torch.no_grad():
         outputs = export(example)
         for expected, actual in zip(outputs, replay(example)):

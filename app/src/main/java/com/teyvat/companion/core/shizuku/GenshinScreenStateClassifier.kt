@@ -141,13 +141,32 @@ class GenshinScreenStateClassifier {
         val meanLum = if (globalCnt > 0) sumLum.toFloat() / globalCnt else 128f
         val whiteFrac = if (globalCnt > 0) brightWhite.toFloat() / globalCnt else 0f
         val blackFrac = if (globalCnt > 0) nearBlack.toFloat() / globalCnt else 0f
+        // Warm cream-white Genshin loading screen (r,g,b >= 218, low chroma) & dark-slate night loading screen (lum 14..48, low chroma)
+        val creamWhiteFrac = fracPixels(pixels, w, h, 0.08f, 0.92f, 0.08f, 0.92f, stepG) { r, g, b ->
+            r > 218 && g > 212 && b > 200 && abs(r - b) < 28
+        }
+        val darkSlateLoadFrac = fracPixels(pixels, w, h, 0.08f, 0.92f, 0.08f, 0.92f, stepG) { r, g, b ->
+            val lum = (299 * r + 587 * g + 114 * b) / 1000
+            val sat = maxOf(r, maxOf(g, b)) - minOf(r, minOf(g, b))
+            lum in 12..46 && sat < 22
+        }
+        val centerElementIcons = fracPixels(pixels, w, h, 0.30f, 0.70f, 0.43f, 0.57f, 3) { r, g, b ->
+            val lum = (299 * r + 587 * g + 114 * b) / 1000
+            lum in 120..215 && abs(r - b) < 26
+        }
 
-        if (whiteFrac > 0.78f || blackFrac > 0.85f) {
+        if (whiteFrac > 0.74f || blackFrac > 0.82f || creamWhiteFrac > 0.72f ||
+            (darkSlateLoadFrac > 0.74f && centerElementIcons > 0.012f)
+        ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.LOADING_SCREEN,
-                confidence = 0.96f,
+                confidence = 0.95f,
                 controlMode = GenshinControlMode.UNKNOWN,
-                detail = if (whiteFrac > 0.78f) "白屏加载中" else "黑屏过场加载中",
+                detail = when {
+                    whiteFrac > 0.74f || creamWhiteFrac > 0.72f -> "亮色加载界面"
+                    darkSlateLoadFrac > 0.74f -> "暗色元素条加载界面"
+                    else -> "黑屏过场加载中"
+                },
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             )
         }
@@ -182,22 +201,22 @@ class GenshinScreenStateClassifier {
             )
         }
 
-        // 4. Welkin Moon daily reward screen ("领取今日空月祝福奖励": dark backdrop + centered blue/violet moon + bottom gold text + confirm button)
-        val welkinMoonBlue = fracPixels(pixels, w, h, 0.36f, 0.64f, 0.18f, 0.68f, 5) { r, g, b ->
-            b > 135 && b > r + 20 && g > 85
+        // 4. Welkin Moon daily reward screen ("领取今日空月祝福奖励": dark/starry backdrop + centered blue/violet/silver moon + bottom cream-gold prompt)
+        val welkinMoonBlue = fracPixels(pixels, w, h, 0.34f, 0.66f, 0.16f, 0.68f, 5) { r, g, b ->
+            (b > 125 && b > r + 14 && g > 80) || (b > 170 && g > 165 && r > 155 && b >= r)
         }
-        val welkinBottomGold = fracPixels(pixels, w, h, 0.43f, 0.57f, 0.81f, 0.87f, 2) { r, g, b ->
-            r > 180 && g > 145 && b < 135 && (r - b) > 55
+        val welkinBottomGold = fracPixels(pixels, w, h, 0.36f, 0.64f, 0.76f, 0.90f, 2) { r, g, b ->
+            r > 170 && g > 140 && b < 155 && (r - b) > 32
         }
-        val welkinTopRightDark = fracPixels(pixels, w, h, 0.78f, 0.96f, 0.15f, 0.45f, 6) { r, g, b ->
-            (299 * r + 587 * g + 114 * b) / 1000 < 55
+        val welkinTopRightDark = fracPixels(pixels, w, h, 0.76f, 0.96f, 0.12f, 0.48f, 6) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 62
         }
-        if (!minimapPresent && outerDark > 0.62f && welkinTopRightDark > 0.65f &&
-            welkinMoonBlue > 0.12f && welkinBottomGold > 0.015f
+        if (!minimapPresent && outerDark > 0.50f && welkinTopRightDark > 0.55f &&
+            welkinMoonBlue > 0.08f && welkinBottomGold > 0.010f
         ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.WELKIN_MOON,
-                confidence = 0.93f,
+                confidence = 0.92f,
                 controlMode = GenshinControlMode.UNKNOWN,
                 detail = "检测到「空月祝福」每日领取界面",
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
@@ -250,13 +269,69 @@ class GenshinScreenStateClassifier {
         }
 
         // 6. Non-Open-World UI Screens (no minimap)
-        // 6a. Paimon Menu: left vertical dark-slate panel [0..0.24w] + cream/white buttons + avatar header
+        // 6a. Settings Screen (`设置`): frosted translucent left list + cream horizontal option pills on right
+        // (`x=0.32..0.96, y=0.20..0.90`) + gold Settings gear at top-left (`x=0.02..0.075, y=0.015..0.085`),
+        // OR legacy dark-slate sidebar with right settings panel.
+        // Also detects live Xbox vs Touch mode INSIDE Settings via bottom-right `(B) 更换 / (A) 离开` badges!
         val leftSidebarDark = fracPixels(pixels, w, h, 0.02f, 0.22f, 0.18f, 0.88f, 5) { r, g, b ->
             r in 36..82 && g in 40..88 && b in 50..104 && abs(b - r) < 35
         }
         val leftSidebarIcons = fracPixels(pixels, w, h, 0.02f, 0.22f, 0.35f, 0.85f, 4) { r, g, b ->
             r > 195 && g > 185 && b > 165
         }
+        val settingsRightPills = fracPixels(pixels, w, h, 0.32f, 0.96f, 0.20f, 0.90f, 5) { r, g, b ->
+            r in 185..238 && g in 180..232 && b in 165..222 && r >= b - 8
+        }
+        val settingsTopLeftGearGold = fracPixels(pixels, w, h, 0.02f, 0.075f, 0.015f, 0.085f, 2) { r, g, b ->
+            r > 170 && g > 145 && b < 155 && (r - b) > 25
+        }
+        val settingsLeftFrosted = fracPixels(pixels, w, h, 0.04f, 0.24f, 0.18f, 0.88f, 5) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 150
+        }
+        val settingsXboxBRed = fracPixels(pixels, w, h, 0.785f, 0.825f, 0.920f, 0.975f, 2) { r, g, b ->
+            r > 125 && r > g + 35 && r > b + 35
+        }
+        val settingsXboxAGreen = fracPixels(pixels, w, h, 0.882f, 0.918f, 0.920f, 0.975f, 2) { r, g, b ->
+            g > 110 && g > r + 20 && g > b + 20
+        }
+        val settingsControlMode = if (settingsXboxBRed > 0.015f && settingsXboxAGreen > 0.015f) {
+            GenshinControlMode.XBOX_GAMEPAD
+        } else {
+            GenshinControlMode.TOUCH_SCREEN
+        }
+        if (settingsRightPills > 0.48f && settingsTopLeftGearGold > 0.12f && settingsLeftFrosted > 0.35f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.SETTINGS_SCREEN,
+                confidence = 0.90f,
+                controlMode = settingsControlMode,
+                detail = if (settingsControlMode == GenshinControlMode.XBOX_GAMEPAD) {
+                    "检测到系统「设置」界面 (当前控制设备=手柄)"
+                } else {
+                    "检测到系统「设置」界面 (当前控制设备=触屏)"
+                },
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
+        // 6a-2. Paimon Menu (`派蒙菜单`): narrow dark-slate left icon strip (`x=0.005..0.055`) + translucent
+        // beige grid panel (`x=0.07..0.45`), OR legacy dark sidebar. Checked BEFORE Title/Door so bright
+        // sky on the right half of Paimon Menu never false-triggers TITLE_OR_DOOR!
+        val paimonLeftStrip = fracPixels(pixels, w, h, 0.005f, 0.055f, 0.30f, 0.92f, 4) { r, g, b ->
+            r in 45..130 && g in 50..135 && b in 60..150 && b >= r - 6
+        }
+        val paimonMidPanel = fracPixels(pixels, w, h, 0.07f, 0.45f, 0.36f, 0.86f, 5) { r, g, b ->
+            r in 100..220 && g in 100..220 && b in 95..215 && abs(r - b) < 32
+        }
+        if (paimonLeftStrip > 0.65f && paimonMidPanel > 0.62f && settingsRightPills < 0.35f) {
+            return ScreenStateSnapshot(
+                state = GenshinScreenState.PAIMON_MENU,
+                confidence = 0.88f,
+                controlMode = GenshinControlMode.UNKNOWN,
+                detail = "检测到「派蒙菜单」",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
         if (leftSidebarDark > 0.50f && leftSidebarIcons in 0.04f..0.32f) {
             // Distinguish Settings screen (right side has uniform dark-cream/slate list panel) vs Paimon menu
             val rightSettingsPanel = fracPixels(pixels, w, h, 0.28f, 0.94f, 0.14f, 0.88f, 6) { r, g, b ->
@@ -269,7 +344,7 @@ class GenshinScreenStateClassifier {
                 return ScreenStateSnapshot(
                     state = GenshinScreenState.SETTINGS_SCREEN,
                     confidence = 0.86f,
-                    controlMode = GenshinControlMode.UNKNOWN,
+                    controlMode = settingsControlMode,
                     detail = "检测到系统「设置」界面",
                     classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 )
@@ -352,27 +427,56 @@ class GenshinScreenStateClassifier {
             )
         }
 
-        // 6f. Reward / Notice popup (dark outer backdrop + golden-bordered center banner)
-        val rewardGoldBorder = fracPixels(pixels, w, h, 0.25f, 0.75f, 0.25f, 0.75f, 4) { r, g, b ->
-            r > 195 && g > 160 && b < 120 && (r - b) > 75
+        // 6f. Reward / Obtain-Item / Notice popup:
+        //     Case 1: dark outer backdrop + golden/champagne border or title
+        //     Case 2: Genshin "获得物品" dark slate horizontal banner (y=0.26..0.72) + bright item tiles + dimmed top/bottom
+        val rewardGoldBorder = fracPixels(pixels, w, h, 0.22f, 0.78f, 0.22f, 0.78f, 4) { r, g, b ->
+            r > 185 && g > 152 && b < 145 && (r - b) > 45
         }
-        if (outerDark > 0.55f && rewardGoldBorder > 0.025f) {
+        val rewardDarkRibbon = fracPixels(pixels, w, h, 0.12f, 0.88f, 0.28f, 0.68f, 5) { r, g, b ->
+            r in 26..78 && g in 32..86 && b in 44..104 && (b - r) in 4..36
+        }
+        val rewardTopDim = fracPixels(pixels, w, h, 0.10f, 0.90f, 0.04f, 0.18f, 6) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 72
+        }
+        val rewardBottomDim = fracPixels(pixels, w, h, 0.10f, 0.90f, 0.80f, 0.95f, 6) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 72
+        }
+        val rewardCenterCards = fracPixels(pixels, w, h, 0.30f, 0.70f, 0.38f, 0.62f, 4) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 > 135
+        }
+        if ((outerDark > 0.48f && rewardGoldBorder > 0.018f) ||
+            (rewardTopDim > 0.55f && rewardBottomDim > 0.55f && rewardDarkRibbon > 0.35f &&
+                (rewardGoldBorder > 0.008f || rewardCenterCards > 0.06f))
+        ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.REWARD_POPUP,
-                confidence = 0.82f,
+                confidence = 0.84f,
                 controlMode = GenshinControlMode.UNKNOWN,
-                detail = "检测到奖励/活动系统弹窗",
+                detail = "检测到奖励/获得物品系统弹窗",
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             )
         }
 
-        // 6g. Title / Login Door (very bright sky clouds + golden-white stone bridge)
-        if (meanLum > 185f && whiteFrac > 0.28f) {
+        // 6g. Title / Login Door (supports Day bright clouds, Dusk warm peach sky, AND Night starry Celestia bridge!)
+        val doorBottomPrompt = fracPixels(pixels, w, h, 0.36f, 0.64f, 0.80f, 0.93f, 3) { r, g, b ->
+            r > 205 && g > 200 && b > 185
+        }
+        val doorCenterBridgeBright = fracPixels(pixels, w, h, 0.38f, 0.62f, 0.35f, 0.78f, 4) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 > 155
+        }
+        val doorSkyBlueOrDusk = fracPixels(pixels, w, h, 0.08f, 0.92f, 0.04f, 0.36f, 6) { r, g, b ->
+            (b > r + 16 && b > 65) || // Day or starry night sky
+                (r > 165 && g > 110 && b > 95 && r > b + 20) // Dusk/sunset sky
+        }
+        val doorDayMatch = meanLum > 168f && (whiteFrac > 0.22f || creamWhiteFrac > 0.28f)
+        val doorTwilightMatch = doorSkyBlueOrDusk > 0.45f && doorCenterBridgeBright > 0.14f && doorBottomPrompt > 0.012f && outerDark < 0.45f
+        if (doorDayMatch || doorTwilightMatch) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.TITLE_OR_DOOR,
-                confidence = 0.78f,
+                confidence = if (doorDayMatch) 0.82f else 0.79f,
                 controlMode = GenshinControlMode.UNKNOWN,
-                detail = "检测到启动登录/开门界面",
+                detail = if (doorDayMatch) "检测到启动登录/开门界面(日间)" else "检测到启动登录/开门界面(黄昏/夜间)",
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             )
         }
@@ -400,8 +504,9 @@ class GenshinScreenStateClassifier {
         val rtWhite = fracPixels(pixels, w, h, 0.958f, 0.996f, 0.696f, 0.742f, 2) { r, g, b ->
             r > 165 && g > 165 && b > 165 && abs(r - b) < 28
         }
-        // Colored Y (yellow), B (red), A (green) letter circles in x=0.888..0.934, y=0.802..0.878
-        val diamondColored = fracPixels(pixels, w, h, 0.888f, 0.934f, 0.802f, 0.878f, 2) { r, g, b ->
+        // Colored Y (yellow), B (red), A (green) letter circles in x=0.870..0.935, y=0.800..0.920
+        // (Covers BOTH standing Y/B/A diamond AND climbing/gliding/swimming lower-left A/B badges!)
+        val diamondColored = fracPixels(pixels, w, h, 0.870f, 0.935f, 0.800f, 0.920f, 2) { r, g, b ->
             (r > 120 && g > 105 && b < 72 && (r - b) > 50) || // yellow Y
                 (r > 125 && g < 80 && b < 80 && (r - g) > 45) || // red B
                 (g > 115 && r < 95 && b < 85 && (g - b) > 35) // green A
@@ -415,12 +520,20 @@ class GenshinScreenStateClassifier {
             (r + g + b) / 3 > 150
         }
 
+        // Touch Screen mode ALSO renders a white chat speech bubble at bottom-left (`selectChatWhite`),
+        // and sunlit stone floors/snow/sky can light up `lbWhite` even with ZERO Xbox HUD buttons.
+        // Therefore `lbWhite` and `selectChatWhite` may only reinforce genuine Xbox-exclusive cues
+        // (`RB`/`RT` shoulder pills or colored `Y`/`B`/`A` badges, including dimmed climbing A/B >= 0.0045f).
+        val hasPrimaryXboxCue = rbWhite > 0.10f || rtWhite > 0.12f || diamondColored > 0.0045f
         var score = 0f
         if (rbWhite > 0.10f) score += 0.35f
         if (rtWhite > 0.12f) score += 0.35f
-        if (diamondColored > 0.010f) score += 0.25f
+        if (diamondColored > 0.0045f) score += 0.25f
         if (lbWhite > 0.12f) score += 0.30f
         if (selectChatWhite > 0.14f) score += 0.25f
+        if (!hasPrimaryXboxCue) {
+            score = score.coerceAtMost(0.32f)
+        }
         return score.coerceIn(0f, 1f)
     }
 
@@ -492,7 +605,8 @@ class GenshinScreenStateClassifier {
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-                if (r > 205 && g in 45..105 && b in 45..105 && (r - g) > 105) {
+                // Pure crimson enemy HP bars (`g ≈ b`, unlike orange/gold autumn maple leaves or lanterns!)
+                if (r > 212 && g in 48..95 && b in 48..95 && abs(g - b) < 18 && (r - g) > 120) {
                     redTotal++
                     if (x < midX) redLeft++ else redRight++
                 }
@@ -500,7 +614,7 @@ class GenshinScreenStateClassifier {
             }
             y += 4
         }
-        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.45f else 0f
+        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.32f else 0f
         val mmScore = (mmRed / 0.045f).coerceIn(0f, 1f)
         val barScore = (redTotal / 28f).coerceIn(0f, 1f)
         val score = (0.55f * mmScore + 0.55f * barScore + hpDrop).coerceIn(0f, 1f)
@@ -515,20 +629,30 @@ class GenshinScreenStateClassifier {
     /**
      * Detects the floating right-center `[X]` / pickup / talk interact prompt pill
      * (`x ≈ 0.58..0.74`, `y ≈ 0.46..0.64`).
+     *
+     * Guarded against natural dark rock/tree shadows next to sunlit snow/stone:
+     * - Pill backdrop must be neutral dark slate (`abs(r-b) < 26`, not brown bark/soil).
+     * - White label text must stay within text density (`0.02..0.24`, not a bright ground slab).
+     * - In Xbox Controller mode, REQUIRES the saturated blue `(X)` button badge (`b - r > 75`).
      */
     private fun detectLootInteractPrompt(pixels: IntArray, w: Int, h: Int, isXbox: Boolean): Boolean {
-        val pillDark = fracPixels(pixels, w, h, 0.58f, 0.72f, 0.48f, 0.62f, 3) { r, g, b ->
-            (299 * r + 587 * g + 114 * b) / 1000 in 18..68
+        val pillSlate = fracPixels(pixels, w, h, 0.58f, 0.72f, 0.48f, 0.62f, 3) { r, g, b ->
+            val lum = (299 * r + 587 * g + 114 * b) / 1000
+            lum in 18..68 && abs(r - b) < 26 && abs(r - g) < 22
         }
         val pillWhite = fracPixels(pixels, w, h, 0.58f, 0.72f, 0.48f, 0.62f, 3) { r, g, b ->
             r > 225 && g > 225 && b > 225
         }
         val blueX = if (isXbox) {
             fracPixels(pixels, w, h, 0.57f, 0.63f, 0.48f, 0.62f, 2) { r, g, b ->
-                b > 170 && g > 110 && r < 110
+                b > 175 && g in 100..205 && r < 90 && (b - r) > 95
             }
         } else 0f
-        return (pillDark > 0.14f && pillWhite > 0.04f) || (blueX > 0.015f && pillWhite > 0.03f)
+        return if (isXbox) {
+            blueX > 0.018f && pillSlate in 0.10f..0.38f && pillWhite in 0.018f..0.22f
+        } else {
+            pillSlate in 0.14f..0.38f && pillWhite in 0.025f..0.22f
+        }
     }
 
     private fun detectSkillEReady(pixels: IntArray, w: Int, h: Int): Boolean {

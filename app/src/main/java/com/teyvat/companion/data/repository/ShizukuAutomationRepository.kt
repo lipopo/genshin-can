@@ -958,6 +958,8 @@ class ShizukuAutomationRepository(
         label: String,
         steps: List<GamepadActionStep>
     ): Result<Int> = withContext(Dispatchers.IO) {
+        val leaseMgr = com.teyvat.companion.core.agent.AgentControlHub.leaseManager
+        val lease = leaseMgr.acquire("GamepadSequence", "seq:$label")
         try {
             requireReady()
             if (!executor.gamepadIsConnected()) {
@@ -967,13 +969,20 @@ class ShizukuAutomationRepository(
             }
             var executed = 0
             for (step in steps) {
+                if (!leaseMgr.isValid(lease)) {
+                    throw CancellationException("控制权已切换，中止手柄动作序列")
+                }
+                require(
+                    step.lx.isFinite() && step.ly.isFinite() && step.rx.isFinite() &&
+                        step.ry.isFinite() && step.lt.isFinite() && step.rt.isFinite()
+                ) { "检测到非有限摇杆/扳机数值（第 ${executed + 1} 步）" }
                 val ok = executor.gamepadSetState(
-                    lx = step.lx,
-                    ly = step.ly,
-                    rx = step.rx,
-                    ry = step.ry,
-                    lt = step.lt,
-                    rt = step.rt,
+                    lx = step.lx.coerceIn(-1f, 1f),
+                    ly = step.ly.coerceIn(-1f, 1f),
+                    rx = step.rx.coerceIn(-1f, 1f),
+                    ry = step.ry.coerceIn(-1f, 1f),
+                    lt = step.lt.coerceIn(0f, 1f),
+                    rt = step.rt.coerceIn(0f, 1f),
                     dpad = step.dpad,
                     buttonsMask = step.buttonsMask
                 )
@@ -981,17 +990,21 @@ class ShizukuAutomationRepository(
                 executed++
                 delay(step.durationMs.coerceIn(30L, 15_000L))
             }
-            executor.gamepadReset()
-            recordLog(label, true, "已通过 UHID Xbox 手柄执行 $executed 段连续摇杆/按键动作并回中")
+            if (leaseMgr.isValid(lease)) {
+                executor.gamepadReset()
+            }
+            recordLog(label, true, "已通过受控 UHID Xbox 手柄执行 $executed 段连续摇杆/按键动作并回中")
             Result.success(executed)
         } catch (ce: CancellationException) {
-            runCatching { executor.gamepadReset() }
+            if (leaseMgr.isValid(lease)) runCatching { executor.gamepadReset() }
             recordLog(label, true, "手柄动作序列已中止并安全回中")
             throw ce
         } catch (t: Throwable) {
-            runCatching { executor.gamepadReset() }
+            if (leaseMgr.isValid(lease)) runCatching { executor.gamepadReset() }
             recordLog(label, false, t.message ?: "执行失败")
             Result.failure(t)
+        } finally {
+            leaseMgr.release(lease)
         }
     }
 

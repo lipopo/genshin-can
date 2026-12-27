@@ -118,6 +118,14 @@ enum class LabScenarioPreset(
         targetItemName = "风车菊",
         requiredCount = 2,
         maxSteps = 150
+    ),
+    MULTI_TERRAIN_GENERALIZATION(
+        titleZh = "泛化：多地形障碍门廊与随机布局采集",
+        categoryZh = "多地形泛化",
+        goalDescription = "在随机生成的窄门障碍、水域侧翼与动态异常布局下收集 3 份风车菊",
+        targetItemName = "风车菊",
+        requiredCount = 3,
+        maxSteps = 180
     )
 }
 
@@ -219,6 +227,17 @@ data class AnomalyInjectionConfig(
                 inferenceTimeoutInjected = true,
                 concurrentLeaseConflict = true
             )
+            LabScenarioPreset.MULTI_TERRAIN_GENERALIZATION -> AnomalyInjectionConfig(
+                adjacentTargetPair = true,
+                depletedEmptyNode = true,
+                nonTargetDistractor = true,
+                combatInterruption = true,
+                navigationObstacle = true,
+                delayedReceipt = true,
+                duplicateReceipt = true,
+                localizationLoss = true,
+                lowStaminaWaterHazard = true
+            )
         }
     }
 }
@@ -258,6 +277,7 @@ class MockAgentExecutor : ShizukuExecutor {
     override val status: StateFlow<ShizukuStatus> = _status.asStateFlow()
 
     val commands = mutableListOf<RecordedGamepadCommand>()
+    val shellCommands = mutableListOf<String>()
     var resetCount: Int = 0
         private set
     private var connected = true
@@ -265,8 +285,10 @@ class MockAgentExecutor : ShizukuExecutor {
     override fun refreshStatus(): ShizukuStatus = _status.value
     override fun requestPermission(): Boolean = true
     override fun openShizukuApp(): Boolean = false
-    override suspend fun execShell(command: String, timeoutMs: Long): ShellResult =
-        ShellResult(0, "mock_ok", "")
+    override suspend fun execShell(command: String, timeoutMs: Long): ShellResult {
+        shellCommands.add(command)
+        return ShellResult(0, "mock_ok", "")
+    }
     override suspend fun listDir(path: String): List<RemoteFileEntry> = emptyList()
     override suspend fun readTextFile(path: String, maxBytes: Int): String = ""
     override suspend fun copyFile(srcPath: String, dstPath: String): Boolean = false
@@ -429,6 +451,11 @@ class SyntheticEnvironment(
     var unknownUiPopupsTriggered: Int = 0
         private set
 
+    private var combatTriggerStep: Int = 14
+    private var locLossTriggerStep: Int = 24
+    private var unknownUiTriggerStep: Int = 10
+    private var captureFailTriggerStep: Int = 20
+
     val obstacles = mutableListOf<SyntheticObstacle>()
     val nodes = mutableListOf<SyntheticWorldNode>()
     private val scheduledReceipts = mutableListOf<Pair<Int, InteractionReceipt>>()
@@ -443,11 +470,12 @@ class SyntheticEnvironment(
         rng = Random(newSeed)
         stepIndex = 0
         simTimeMs = 1_000_000L
-        val jitterX = (rng.nextFloat() - 0.5f) * 2.0f
-        val jitterY = (rng.nextFloat() - 0.5f) * 2.0f
+        val diverseLayout = preset == LabScenarioPreset.MULTI_TERRAIN_GENERALIZATION
+        val jitterX = (rng.nextFloat() - 0.5f) * if (diverseLayout) 8.0f else 2.0f
+        val jitterY = (rng.nextFloat() - 0.5f) * if (diverseLayout) 8.0f else 2.0f
         playerPos = NavPoint(516.5f + jitterX, 404.0f + jitterY, mapId = 2, layer = 0)
-        headingRad = 0.24
-        prevHeadingRad = 0.24
+        headingRad = if (diverseLayout) (rng.nextDouble() - 0.5) * 1.6 else 0.24
+        prevHeadingRad = headingRad
         stamina = if (anomalies.lowStaminaWaterHazard || anomalies.tallCliffTrap) 0.42f else 0.92f
         hpRatio = 0.95f
         isFlowBlocked = false
@@ -475,24 +503,44 @@ class SyntheticEnvironment(
         scheduledReceipts.clear()
         creditedReceiptIds.clear()
 
+        // Seed-varied anomaly timing on diverse layouts so multi-seed tests don't overfit fixed steps
+        combatTriggerStep = if (diverseLayout) rng.nextInt(10, 24) else 14
+        locLossTriggerStep = if (diverseLayout) rng.nextInt(18, 34) else 24
+        unknownUiTriggerStep = if (diverseLayout) rng.nextInt(8, 20) else 10
+        captureFailTriggerStep = if (diverseLayout) rng.nextInt(15, 28) else 20
+
+        val layoutLatOffset = if (diverseLayout) (rng.nextFloat() - 0.5f) * 18f else 0f
+        val obsRadius = if (diverseLayout) 5.0f + rng.nextFloat() * 2.6f else 6.2f
+
         obstacles.clear()
         if (anomalies.navigationObstacle) {
             obstacles.add(
                 SyntheticObstacle(
                     id = "obs_windrise_ruin_wall",
-                    center = NavPoint(535.0f, 409.5f, mapId = 2, layer = 0),
-                    radius = 6.2f,
+                    center = NavPoint(535.0f + (if (diverseLayout) (rng.nextFloat() - 0.5f) * 6f else 0f), 409.5f + layoutLatOffset * 0.4f, mapId = 2, layer = 0),
+                    radius = obsRadius,
                     isWater = false,
                     isTallCliff = anomalies.tallCliffTrap
                 )
             )
+            if (diverseLayout) {
+                // Second flanking pillar creating a narrow gate / corridor
+                obstacles.add(
+                    SyntheticObstacle(
+                        id = "obs_gate_pillar_b",
+                        center = NavPoint(550.0f, 409.5f + layoutLatOffset * 0.4f - 14.5f, mapId = 2, layer = 0),
+                        radius = 4.8f,
+                        isWater = false
+                    )
+                )
+            }
         }
         if (anomalies.lowStaminaWaterHazard) {
             obstacles.add(
                 SyntheticObstacle(
                     id = "obs_windrise_pond",
-                    center = NavPoint(548.0f, 414.0f, mapId = 2, layer = 0),
-                    radius = 7.0f,
+                    center = NavPoint(548.0f, 414.0f + if (diverseLayout) (11.5f + layoutLatOffset * 0.3f) else 0f, mapId = 2, layer = 0),
+                    radius = if (diverseLayout) 5.8f else 7.0f,
                     isWater = true
                 )
             )
@@ -505,7 +553,7 @@ class SyntheticEnvironment(
                     id = "node_aster_empty",
                     label = preset.targetItemName,
                     category = "RESOURCE",
-                    position = NavPoint(545.5f, 412.5f, mapId = 2, layer = 0),
+                    position = NavPoint(545.5f, 412.5f + layoutLatOffset * 0.5f, mapId = 2, layer = 0),
                     depleted = true
                 )
             )
@@ -516,7 +564,7 @@ class SyntheticEnvironment(
                     id = "node_mint_distractor",
                     label = "薄荷",
                     category = "DISTRACTOR",
-                    position = NavPoint(554.0f, 415.5f, mapId = 2, layer = 0),
+                    position = NavPoint(554.0f, 415.5f + layoutLatOffset * 0.6f, mapId = 2, layer = 0),
                     depleted = false
                 )
             )
@@ -527,7 +575,7 @@ class SyntheticEnvironment(
                 id = "node_aster_1",
                 label = preset.targetItemName,
                 category = "RESOURCE",
-                position = NavPoint(564.0f, 418.5f, mapId = 2, layer = 0)
+                position = NavPoint(564.0f, 418.5f + layoutLatOffset, mapId = 2, layer = 0)
             )
         )
         if (anomalies.adjacentTargetPair || preset.requiredCount >= 2) {
@@ -536,7 +584,7 @@ class SyntheticEnvironment(
                     id = "node_aster_2",
                     label = preset.targetItemName,
                     category = "RESOURCE",
-                    position = NavPoint(573.2f, 422.0f, mapId = 2, layer = 0) // ~9.8u from node_aster_1!
+                    position = NavPoint(573.2f, 422.0f + layoutLatOffset, mapId = 2, layer = 0) // ~9.8u from node_aster_1!
                 )
             )
         }
@@ -546,7 +594,7 @@ class SyntheticEnvironment(
                     id = "node_aster_3",
                     label = preset.targetItemName,
                     category = "RESOURCE",
-                    position = NavPoint(592.0f, 428.0f, mapId = 2, layer = 0)
+                    position = NavPoint(592.0f, 428.0f + layoutLatOffset * 0.8f, mapId = 2, layer = 0)
                 )
             )
         }
@@ -849,7 +897,7 @@ class SyntheticEnvironment(
                 combatEngaged = false
                 hpRatio = max(hpRatio, 0.78f)
             }
-        } else if (anomalies.combatInterruption && !combatTriggeredOnce && stepIndex >= 14) {
+        } else if (anomalies.combatInterruption && !combatTriggeredOnce && stepIndex >= combatTriggerStep) {
             combatTriggeredOnce = true
             combatEngaged = true
             hpRatio = 0.22f // Below 30% -> tests P0-4 Survival preemption!
@@ -859,7 +907,7 @@ class SyntheticEnvironment(
 
         if (locLossTicksLeft > 0) {
             locLossTicksLeft--
-        } else if (anomalies.localizationLoss && !locLossTriggeredOnce && stepIndex >= 24) {
+        } else if (anomalies.localizationLoss && !locLossTriggeredOnce && stepIndex >= locLossTriggerStep) {
             locLossTriggeredOnce = true
             locLossTicksLeft = 3
             locLossesTriggered++
@@ -867,7 +915,7 @@ class SyntheticEnvironment(
 
         if (unknownUiTicksLeft > 0) {
             unknownUiTicksLeft--
-        } else if (anomalies.unknownUiPopup && !unknownUiTriggeredOnce && stepIndex >= 10) {
+        } else if (anomalies.unknownUiPopup && !unknownUiTriggeredOnce && stepIndex >= unknownUiTriggerStep) {
             unknownUiTriggeredOnce = true
             unknownUiTicksLeft = 3
             unknownUiPopupsTriggered++
@@ -875,7 +923,7 @@ class SyntheticEnvironment(
 
         if (captureFailTicksLeft > 0) {
             captureFailTicksLeft--
-        } else if (anomalies.captureFailure && !captureFailTriggeredOnce && stepIndex >= 20) {
+        } else if (anomalies.captureFailure && !captureFailTriggeredOnce && stepIndex >= captureFailTriggerStep) {
             captureFailTriggeredOnce = true
             captureFailTicksLeft = 2
         }
@@ -1007,6 +1055,8 @@ class HierarchicalAgentRunner(
     val skillManager = SkillManager(eventBus)
     val goalManager = GoalManager()
     val macroPlanner = MissionPlanner(navPlanner = navPlanner)
+    val resourceManager = ResourceManager()
+    val priorityScheduler = PriorityScheduler(memory.longTerm)
     val replanner = ReplanningManager()
     val verifier = OutcomeVerifier(
         targetItemName = preset.targetItemName,
@@ -1020,7 +1070,10 @@ class HierarchicalAgentRunner(
     val profiler = PerformanceProfiler()
 
     private var lease: ControlLease? = null
-    private var macroGraph: TaskGraph? = null
+    var macroGraph: TaskGraph? = null
+        private set
+    private var activeMacroTaskId: String = ""
+    private var macroReplannedNodes: MutableSet<String> = mutableSetOf()
     private var prevRx: Float = 0f
     private var jitterSum: Float = 0f
     private var prevDist: Float = -1f
@@ -1073,7 +1126,20 @@ class HierarchicalAgentRunner(
 
         lease = leaseManager.acquire("HierarchicalAgentRunner", "lab_${preset.name}_$newSeed", env.simTimeMs)
         val goal = goalManager.parseNaturalLanguageGoal(preset.goalDescription, startPos = env.playerPos)
+        resourceManager.configure(maxResin = goal.maxResinSpend, budgetMs = goal.maxTimeBudgetMs)
         macroGraph = macroPlanner.buildDeterministicGraph(goal, dailyNote = null)
+        // Align deterministic graph target coordinates with active synthetic environment nodes so DAG truly drives execution!
+        val validEnvTargets = env.nodes.filter { it.label == preset.targetItemName && !it.depleted }.map { it.position }
+        macroGraph?.allNodes()?.forEach { node ->
+            val idxMatch = Regex("_(\\d+)$").find(node.id)?.groupValues?.get(1)?.toIntOrNull()
+            if (idxMatch != null && idxMatch in 1..validEnvTargets.size && node.targetPos != null) {
+                macroGraph?.upsert(node.copy(targetPos = validEnvTargets[idxMatch - 1]))
+            }
+        }
+        macroReplannedNodes.clear()
+        val firstTask = macroGraph?.let { priorityScheduler.selectNext(it.readyNodes(), resourceManager) }
+        activeMacroTaskId = firstTask?.id ?: "task_gather"
+        firstTask?.let { macroGraph?.markStatus(it.id, MacroTaskStatus.RUNNING, "宏观调度启动") }
 
         val goalPt = env.primaryRegionCenter()
         plannedWaypoints.clear()
@@ -1156,6 +1222,22 @@ class HierarchicalAgentRunner(
             }
         }
 
+        // 0. Advance MacroPlanner DAG & ResourceManager budget every tick
+        resourceManager.recordSpend(resin = 0, elapsedMs = 350L)
+        val graph = macroGraph
+        if (graph != null) {
+            val curNode = graph.get(activeMacroTaskId)
+            if (curNode != null && curNode.id == "daily_commissions" && obs.screenState.isOpenWorldPlayable) {
+                graph.markStatus(curNode.id, MacroTaskStatus.COMPLETED, "前置日常核查完成")
+                eventBus.emit("MACRO", "TASK_COMPLETED", "宏观节点完成：${curNode.title}", nowMs = nowMs)
+                val nextTask = priorityScheduler.selectNext(graph.readyNodes(), resourceManager)
+                if (nextTask != null) {
+                    activeMacroTaskId = nextTask.id
+                    graph.markStatus(nextTask.id, MacroTaskStatus.RUNNING, "优先级调度激活")
+                }
+            }
+        }
+
         // 1. OutcomeVerifier 7-stage evaluation (strictly evidence-based!)
         val verRes = verifier.evaluateStep(
             playerPos = env.playerPos,
@@ -1171,7 +1253,24 @@ class HierarchicalAgentRunner(
         }
         if (verRes.emptyNodeDetected) {
             emptyNodesSkipped++
-            replanCount++
+            if (graph != null && activeMacroTaskId.isNotBlank() && macroReplannedNodes.add(activeMacroTaskId)) {
+                val backup = env.nodes.firstOrNull { it.label == preset.targetItemName && !it.harvested && !it.depleted }?.position
+                val diag = FailureDiagnosis(
+                    FailureCategory.TARGET_NOT_VISIBLE, ReflectionRemedy.REPLAN_ROUTE, 0.90f,
+                    "检测到已采集空点，宏观重规划切换至候补采集点", nowMs
+                )
+                if (replanner.replanAfterFailure(graph, activeMacroTaskId, diag, backup)) {
+                    replanCount++
+                    priorityScheduler.selectNext(graph.readyNodes(), resourceManager)?.let {
+                        activeMacroTaskId = it.id
+                        graph.markStatus(it.id, MacroTaskStatus.RUNNING, "重规划后接续执行")
+                    }
+                } else {
+                    replanCount++
+                }
+            } else {
+                replanCount++
+            }
             eventBus.emit("VERIFIER", "EMPTY_NODE_SKIPPED", verRes.evidenceNote, nowMs = nowMs)
         }
         if (verRes.wrongTargetRejected) {
@@ -1179,6 +1278,18 @@ class HierarchicalAgentRunner(
             eventBus.emit("VERIFIER", "DISTRACTOR_REJECTED", verRes.evidenceNote, nowMs = nowMs)
         }
         if (verRes.verifiedDeltaAdded > 0) {
+            // Advance MacroPlanner DAG nodes strictly on verified evidence!
+            if (graph != null) {
+                val idx = verRes.totalVerifiedCount
+                graph.markStatus("nav_region_$idx", MacroTaskStatus.COMPLETED, "已抵达区域 #$idx")
+                graph.markStatus("search_collect_$idx", MacroTaskStatus.COMPLETED, "已交互采集 #$idx")
+                graph.markStatus("verify_$idx", MacroTaskStatus.COMPLETED, verRes.evidenceNote)
+                val nextTask = priorityScheduler.selectNext(graph.readyNodes(), resourceManager)
+                if (nextTask != null) {
+                    activeMacroTaskId = nextTask.id
+                    graph.markStatus(nextTask.id, MacroTaskStatus.RUNNING, "核验推进下一阶段")
+                }
+            }
             eventBus.emit("VERIFIER", "VERIFIED_DELTA", "核验成功 +${verRes.verifiedDeltaAdded} (${verRes.totalVerifiedCount}/${preset.requiredCount})", nowMs = nowMs)
         }
 
@@ -1219,12 +1330,14 @@ class HierarchicalAgentRunner(
                     visual3d = ObservedValue(obs.pred3d, nowMs, 0.90f, "tiny_cnn_v4", 1_500L, VerificationStatus.VERIFIED)
                 ),
                 mission = cur.mission.copy(
-                    currentSubTask = "${verRes.stage.zhLabel} (${verRes.totalVerifiedCount}/${preset.requiredCount})",
+                    currentTaskId = activeMacroTaskId,
+                    currentSubTask = "${graph?.get(activeMacroTaskId)?.title ?: verRes.stage.zhLabel} (${verRes.totalVerifiedCount}/${preset.requiredCount})",
                     targetStage = verRes.stage,
+                    completedSteps = graph?.allNodes()?.filter { it.status == MacroTaskStatus.COMPLETED }?.map { it.id } ?: cur.mission.completedSteps,
                     verifiedCount = verRes.totalVerifiedCount,
                     requiredCount = preset.requiredCount,
                     remainingStepsBudget = (preset.maxSteps - env.stepIndex).coerceAtLeast(0),
-                    remainingTimeBudgetMs = ((preset.maxSteps - env.stepIndex).coerceAtLeast(0)) * 350L
+                    remainingTimeBudgetMs = resourceManager.remainingTimeMs()
                 ),
                 resources = cur.resources.copy(
                     materialCounts = ObservedValue(mapOf(preset.targetItemName to obs.inventoryCount), nowMs, 1f, "bag_sim", 5_000L, VerificationStatus.VERIFIED)

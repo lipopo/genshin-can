@@ -175,6 +175,36 @@ fun AgentLabDialog(
                     LabMissionAndWorldCard(state)
                 }
 
+                // 2.5 Live MacroPlanner TaskGraph DAG Status
+                if (state.macroDagNodes.isNotEmpty()) {
+                    item {
+                        LabCard(title = "宏观任务图 DAG 实时推进状态 (${state.macroDagNodes.count { it.status == com.teyvat.companion.core.agent.MacroTaskStatus.COMPLETED }}/${state.macroDagNodes.size})") {
+                            state.macroDagNodes.forEach { node ->
+                                val badge = when (node.status) {
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.COMPLETED -> "✓ 已完成"
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.RUNNING -> "▶ 执行中"
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.FAILED -> "✕ 失败"
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.SKIPPED -> "↷ 已重规划跳过"
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.BLOCKED -> "⊘ 阻塞"
+                                    else -> "○ 待就绪"
+                                }
+                                val col = when (node.status) {
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.COMPLETED -> LuckyGreen
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.RUNNING -> CelestialGold
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.FAILED,
+                                    com.teyvat.companion.core.agent.MacroTaskStatus.BLOCKED -> UnluckyRed
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Text(
+                                    text = "$badge · ${node.title}" + if (node.evidenceNote.isNotBlank()) " [${node.evidenceNote}]" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = col
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // 3. 2D Spatial Map: Planned Path, Live Trajectory, Obstacles, Target & Distractor Nodes
                 item {
                     LabSpatialMapCard(state)

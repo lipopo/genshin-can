@@ -294,17 +294,21 @@ class FloatingAgentOverlayService : Service() {
         panel.addView(infoBox)
         panel.addView(vSpace(dp(7)))
 
-        // 3. Quick Action 2x3 Button Grid
+        // 3. Quick Action 2x3 Button Grid (auto-collapse panel when launching missions so it never occludes
+        // Paimon Settings touch targets or Tiny-CNN left-sector vision!)
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row1.addView(makeActionBtn("✦ 一键日常", "#B8862D", "#121520") {
+            setExpanded(false)
             brain().startMission(AgentMissionType.DAILY_FULL_ROUTINE)
         })
         row1.addView(hSpace(dp(6)))
         row1.addView(makeActionBtn("🗺 智能跑图", "#1E4B6E", "#E8F4FF") {
+            setExpanded(false)
             brain().startMission(AgentMissionType.SMART_NAVIGATE)
         })
         row1.addView(hSpace(dp(6)))
         row1.addView(makeActionBtn("⚔ 自主战斗", "#6E2331", "#FFE8EC") {
+            setExpanded(false)
             brain().startMission(AgentMissionType.COMBAT_SPECIALIST)
         })
         panel.addView(row1)
@@ -312,10 +316,12 @@ class FloatingAgentOverlayService : Service() {
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row2.addView(makeActionBtn("✋ 拾取对话", "#245447", "#E6FFF6") {
+            setExpanded(false)
             brain().startMission(AgentMissionType.LOOT_AND_DIALOG)
         })
         row2.addView(hSpace(dp(6)))
         row2.addView(makeActionBtn("🎮 切手柄", "#3A3268", "#EFEAFF") {
+            setExpanded(false)
             brain().startMission(AgentMissionType.SWITCH_TO_GAMEPAD)
         })
         row2.addView(hSpace(dp(6)))

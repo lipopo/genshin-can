@@ -54,29 +54,135 @@ class MinimapLocalizer(
         // Only surface Teyvat mainland is covered by the surface minimap atlas
         if (priorPos.mapId != 2 || priorPos.layer != 0) return null
 
-        val mcx = fw * 0.1087f
-        val mcy = fh * 0.1338f
-        val scaleFrom1280 = fw / 1280f
-        // 1 atlas pixel (4 map units) = 2.0 pixels on a 1280px frame
-        val framePxPerAtlasPx = (unitsPerAtlasPx / MINIMAP_UNITS_PER_PX_1280) * scaleFrom1280
+        // Auto-calibrate exact minimap center from the bright cyan player arrow centroid across
+        // 16:9 / 16:10 / 20:9 aspect ratios and Touch vs Gamepad HUD offsets!
+        val (mcx, mcy) = detectMinimapCenter(frameBitmap, fw, fh)
+        val baseScaleFrom1280 = fw / 1280f
+        val heightScaleFrom800 = fh / 800f
+        // Primary scale uses calibrated wilderness 1.0x width scale (fast path: < 8ms).
+        // If wilderness NCC < 0.72f, probe aspect-ratio fallback and major-city zoom levels
+        // (Genshin zooms the minimap ~3.0x inside Mondstadt/Liyue/Inazuma/Sumeru/Fontaine cities
+        // and ~2.0x near city gates/villages).
+        val secondaryScale = if (abs(baseScaleFrom1280 - heightScaleFrom800) > 0.04f) {
+            heightScaleFrom800
+        } else {
+            baseScaleFrom1280 * 0.92f
+        }
+        val candidates = if (abs(baseScaleFrom1280 - heightScaleFrom800) > 0.04f || !forceGlobal) {
+            arrayOf(
+                baseScaleFrom1280 to 1.0f,
+                secondaryScale to 1.0f,
+                baseScaleFrom1280 to 3.0f,
+                baseScaleFrom1280 to 2.0f
+            )
+        } else {
+            arrayOf(
+                baseScaleFrom1280 to 1.0f,
+                baseScaleFrom1280 to 3.0f,
+                baseScaleFrom1280 to 2.0f
+            )
+        }
 
-        // Build sparse cone-masked terrain ring sample list (stride 2 atlas px -> ~160 high-signal samples!)
-        val maxR = 16
+        var overallBest: MinimapFix? = null
+        for ((idx, cand) in candidates.withIndex()) {
+            val (scaleVal, zoomFactor) = cand
+            val fix = localizeAtScale(
+                frameBitmap = frameBitmap,
+                fw = fw,
+                fh = fh,
+                mcx = mcx,
+                mcy = mcy,
+                scaleVal = scaleVal,
+                zoomFactor = zoomFactor,
+                priorPos = priorPos,
+                headingRad = headingRad,
+                searchRadiusUnits = searchRadiusUnits,
+                forceGlobal = forceGlobal,
+                t0 = t0
+            )
+            if (fix != null && (overallBest == null || fix.ncc > overallBest.ncc)) {
+                overallBest = fix
+            }
+            // Fast path: strong wilderness lock skips secondary & city-zoom sweeps
+            if (zoomFactor == 1.0f && overallBest != null && overallBest.ncc >= 0.72f) break
+            if (zoomFactor >= 2.5f && overallBest != null && overallBest.ncc >= 0.78f) break
+        }
+        return overallBest
+    }
+
+    private fun detectMinimapCenter(frameBitmap: Bitmap, fw: Int, fh: Int): Pair<Float, Float> {
+        val defaultX = fw * 0.1087f
+        val defaultY = fh * 0.1338f
+        val x0 = (fw * 0.065f).toInt().coerceIn(0, fw - 1)
+        val x1 = (fw * 0.155f).toInt().coerceIn(x0 + 1, fw)
+        val y0 = (fh * 0.080f).toInt().coerceIn(0, fh - 1)
+        val y1 = (fh * 0.200f).toInt().coerceIn(y0 + 1, fh)
+        var sumX = 0L
+        var sumY = 0L
+        var hits = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val c = frameBitmap.getPixel(x, y)
+                val r = Color.red(c)
+                val g = Color.green(c)
+                val b = Color.blue(c)
+                if (b > 195 && g > 180 && r < 115 && (b - r) > 90) {
+                    sumX += x
+                    sumY += y
+                    hits++
+                }
+                x += 2
+            }
+            y += 2
+        }
+        if (hits < 8) return defaultX to defaultY
+        val cx = sumX.toFloat() / hits
+        val cy = sumY.toFloat() / hits
+        // Guard against outlier cyan sky/water pixels far from expected minimap anchor
+        return if (hypot(cx - defaultX, cy - defaultY) <= fw * 0.032f) cx to cy else defaultX to defaultY
+    }
+
+    private fun localizeAtScale(
+        frameBitmap: Bitmap,
+        fw: Int,
+        fh: Int,
+        mcx: Float,
+        mcy: Float,
+        scaleVal: Float,
+        zoomFactor: Float,
+        priorPos: NavPoint,
+        headingRad: Double,
+        searchRadiusUnits: Float,
+        forceGlobal: Boolean,
+        t0: Long
+    ): MinimapFix? {
+        // 1 atlas pixel (4 map units) = 2.0 * zoomFactor pixels on a 1280px frame
+        val atlasPxTo1280Px = (unitsPerAtlasPx / MINIMAP_UNITS_PER_PX_1280) * zoomFactor
+        val framePxPerAtlasPx = atlasPxTo1280Px * scaleVal
+
+        // Build sparse cone-masked terrain ring sample list
+        val maxR = kotlin.math.floor(65f / atlasPxTo1280Px).toInt().coerceIn(7, 32)
+        val sampleStep = if (zoomFactor >= 1.6f) 1 else 2
+        val isCityZoom = zoomFactor >= 1.6f
         val dxList = IntArray(400)
         val dyList = IntArray(400)
         val prList = FloatArray(400)
         val pgList = FloatArray(400)
         val pbList = FloatArray(400)
+        val plList = FloatArray(400)
         var count = 0
         var sumPr = 0f
         var sumPg = 0f
         var sumPb = 0f
+        var sumPl = 0f
 
         var dy = -maxR
         while (dy <= maxR) {
             var dx = -maxR
             while (dx <= maxR) {
-                val rPx1280 = hypot(dx.toFloat(), dy.toFloat()) * (unitsPerAtlasPx / MINIMAP_UNITS_PER_PX_1280)
+                val rPx1280 = hypot(dx.toFloat(), dy.toFloat()) * atlasPxTo1280Px
                 if (rPx1280 in 16f..65f) {
                     val ang = atan2(dy.toDouble(), dx.toDouble())
                     val da = abs(GuidedJevNavigator.normalizeAnglePi(ang - headingRad))
@@ -88,24 +194,35 @@ class MinimapLocalizer(
                             val r = Color.red(c)
                             val g = Color.green(c)
                             val b = Color.blue(c)
-                            val isIcon = (b > 180 && g > 165 && r < 130) || (r > 215 && g > 215 && b > 215)
+                            val cMax = maxOf(r, g, b)
+                            val cMin = minOf(r, g, b)
+                            // Mask cyan player/waypoint icons, white icons, gold/yellow town NPC/shop/quest markers,
+                            // black rim border, and (in zoomed city minimaps) dark-grey circular shop/smith/restaurant badges
+                            val isIcon = (b > 180 && g > 165 && r < 130) ||
+                                (r > 215 && g > 215 && b > 215) ||
+                                (r > 188 && g > 152 && b < 112 && (r - b) > 75) ||
+                                (r < 20 && g < 20 && b < 20) ||
+                                (isCityZoom && cMax < 95 && (cMax - cMin) < 18)
                             if (!isIcon && count < dxList.size) {
+                                val lum = 0.299f * r + 0.587f * g + 0.114f * b
                                 dxList[count] = dx
                                 dyList[count] = dy
                                 prList[count] = r.toFloat()
                                 pgList[count] = g.toFloat()
                                 pbList[count] = b.toFloat()
+                                plList[count] = lum
                                 sumPr += r
                                 sumPg += g
                                 sumPb += b
+                                sumPl += lum
                                 count++
                             }
                         }
                     }
                 }
-                dx += 2
+                dx += sampleStep
             }
-            dy += 2
+            dy += sampleStep
         }
 
         if (count < 36) return null
@@ -113,16 +230,23 @@ class MinimapLocalizer(
         val meanPr = sumPr / count
         val meanPg = sumPg / count
         val meanPb = sumPb / count
+        val meanPl = sumPl / count
         // Combat aggro paints a bright red glow over the minimap (meanR >> meanG/B) — drop R weight so G+B terrain keeps NCC >= 0.85!
         val rWeight = if (meanPr > meanPg + 16f && meanPr > meanPb + 35f) 0.15f else 1.0f
+        // Nighttime / indoor dark-blue tint reduces raw RGB color contrast; boost illumination-invariant luma blend when dark!
+        val isNightTinted = meanPl < 82f || (meanPb > meanPr + 14f && meanPl < 105f)
         var pNormSq = 0f
+        var lNormSq = 0f
         for (i in 0 until count) {
             prList[i] = (prList[i] - meanPr) * rWeight
             pgList[i] -= meanPg
             pbList[i] -= meanPb
+            plList[i] -= meanPl
             pNormSq += prList[i] * prList[i] + pgList[i] * pgList[i] + pbList[i] * pbList[i]
+            lNormSq += plList[i] * plList[i]
         }
         val pNorm = sqrt(pNormSq)
+        val lNorm = sqrt(lNormSq)
         if (pNorm < 1e-3f) return null
 
         val priorAx = ((priorPos.x - minX) / unitsPerAtlasPx).roundToInt()
@@ -134,27 +258,47 @@ class MinimapLocalizer(
             var sR = 0f
             var sG = 0f
             var sB = 0f
+            var sL = 0f
             for (i in 0 until count) {
                 val idx = (ay + dyList[i]) * atlasW + (ax + dxList[i])
-                sR += atlasR[idx]
-                sG += atlasG[idx]
-                sB += atlasB[idx]
+                val ar = atlasR[idx]
+                val ag = atlasG[idx]
+                val ab = atlasB[idx]
+                sR += ar
+                sG += ag
+                sB += ab
+                if (isNightTinted) sL += (0.299f * ar + 0.587f * ag + 0.114f * ab)
             }
             val mR = sR / count
             val mG = sG / count
             val mB = sB / count
+            val mL = if (isNightTinted) sL / count else 0f
             var dot = 0f
             var rNormSq = 0f
+            var dotL = 0f
+            var rLNormSq = 0f
             for (i in 0 until count) {
                 val idx = (ay + dyList[i]) * atlasW + (ax + dxList[i])
-                val rr = (atlasR[idx] - mR) * rWeight
-                val rg = atlasG[idx] - mG
-                val rb = atlasB[idx] - mB
+                val ar = atlasR[idx]
+                val ag = atlasG[idx]
+                val ab = atlasB[idx]
+                val rr = (ar - mR) * rWeight
+                val rg = ag - mG
+                val rb = ab - mB
                 dot += prList[i] * rr + pgList[i] * rg + pbList[i] * rb
                 rNormSq += rr * rr + rg * rg + rb * rb
+                if (isNightTinted) {
+                    val rl = (0.299f * ar + 0.587f * ag + 0.114f * ab) - mL
+                    dotL += plList[i] * rl
+                    rLNormSq += rl * rl
+                }
             }
             val denom = pNorm * sqrt(rNormSq)
-            return if (denom > 1e-4f) dot / denom else -1f
+            val rgbNcc = if (denom > 1e-4f) dot / denom else -1f
+            if (!isNightTinted || lNorm < 1e-3f) return rgbNcc
+            val denomL = lNorm * sqrt(rLNormSq)
+            val lumaNcc = if (denomL > 1e-4f) dotL / denomL else rgbNcc
+            return 0.65f * rgbNcc + 0.35f * lumaNcc
         }
 
         // Coarse search (stride 2 atlas px = 8 map units)
@@ -190,35 +334,85 @@ class MinimapLocalizer(
             }
         }
 
-        // Global coarse-to-fine fallback if local window didn't lock strongly (real matches score 0.76-0.94!)
+        // Global coarse-to-fine fallback if local window didn't lock strongly
         if (forceGlobal || bestNcc < 0.68f) {
             var gBestNcc = bestNcc
             var gBestAx = bestAx
             var gBestAy = bestAy
-            var ay = maxR + 4
-            while (ay < atlasH - maxR - 4) {
-                var ax = maxR + 4
-                while (ax < atlasW - maxR - 4) {
-                    val sc = evalNcc(ax, ay)
-                    if (sc > gBestNcc) {
-                        gBestNcc = sc
-                        gBestAx = ax
-                        gBestAy = ay
+
+            if (isCityZoom) {
+                // In 2x-3x zoomed city minimaps, street peaks are only ±1..2 atlas px wide so stride-4
+                // can step right over the true 0.86+ peak! Sweep stride-2 around all major Teyvat city/town
+                // hubs first (covers 14 cities in ~15k evals -> < 12ms!), or full stride-2 on small test atlases.
+                if (atlasW <= 420 && atlasH <= 420) {
+                    var ay = maxR + 2
+                    while (ay < atlasH - maxR - 2) {
+                        var ax = maxR + 2
+                        while (ax < atlasW - maxR - 2) {
+                            val sc = evalNcc(ax, ay)
+                            if (sc > gBestNcc) {
+                                gBestNcc = sc
+                                gBestAx = ax
+                                gBestAy = ay
+                            }
+                            ax += 2
+                        }
+                        ay += 2
                     }
-                    ax += 8
+                } else {
+                    for (hub in CITY_ZOOM_HUBS) {
+                        val hx = ((hub.first - minX) / unitsPerAtlasPx).roundToInt()
+                        val hy = ((hub.second - minY) / unitsPerAtlasPx).roundToInt()
+                        val rHub = 64
+                        val yMin = (hy - rHub).coerceAtLeast(maxR + 2)
+                        val yMax = (hy + rHub).coerceAtMost(atlasH - maxR - 2)
+                        val xMin = (hx - rHub).coerceAtLeast(maxR + 2)
+                        val xMax = (hx + rHub).coerceAtMost(atlasW - maxR - 2)
+                        var ay = yMin
+                        while (ay <= yMax) {
+                            var ax = xMin
+                            while (ax <= xMax) {
+                                val sc = evalNcc(ax, ay)
+                                if (sc > gBestNcc) {
+                                    gBestNcc = sc
+                                    gBestAx = ax
+                                    gBestAy = ay
+                                }
+                                ax += 2
+                            }
+                            ay += 2
+                        }
+                    }
                 }
-                ay += 8
-            }
-            if (gBestNcc > bestNcc) {
-                val mAx = gBestAx
-                val mAy = gBestAy
-                for (oy2 in -8..8 step 2) {
-                    for (ox2 in -8..8 step 2) {
-                        val sc = evalNcc(mAx + ox2, mAy + oy2)
+            } else {
+                var ay = maxR + 4
+                while (ay < atlasH - maxR - 4) {
+                    var ax = maxR + 4
+                    while (ax < atlasW - maxR - 4) {
+                        val sc = evalNcc(ax, ay)
                         if (sc > gBestNcc) {
                             gBestNcc = sc
-                            gBestAx = mAx + ox2
-                            gBestAy = mAy + oy2
+                            gBestAx = ax
+                            gBestAy = ay
+                        }
+                        ax += 4
+                    }
+                    ay += 4
+                }
+            }
+
+            if (gBestNcc > bestNcc) {
+                if (!isCityZoom) {
+                    val mAx = gBestAx
+                    val mAy = gBestAy
+                    for (oy2 in -4..4 step 2) {
+                        for (ox2 in -4..4 step 2) {
+                            val sc = evalNcc(mAx + ox2, mAy + oy2)
+                            if (sc > gBestNcc) {
+                                gBestNcc = sc
+                                gBestAx = mAx + ox2
+                                gBestAy = mAy + oy2
+                            }
                         }
                     }
                 }
@@ -234,7 +428,12 @@ class MinimapLocalizer(
                         }
                     }
                 }
-                if (gBestNcc >= 0.70f && gBestNcc > bestNcc + 0.05f) {
+                val acceptGlobalThreshold = when {
+                    isCityZoom -> 0.74f
+                    isNightTinted -> 0.60f
+                    else -> 0.68f
+                }
+                if (gBestNcc >= acceptGlobalThreshold && gBestNcc > bestNcc + 0.04f) {
                     bestNcc = gBestNcc
                     bestAx = gBestAx
                     bestAy = gBestAy
@@ -243,7 +442,8 @@ class MinimapLocalizer(
         }
 
         val dtMs = System.currentTimeMillis() - t0
-        if (bestNcc < MIN_CONFIDENCE_NCC) return null
+        val minAcceptNcc = if (isCityZoom) 0.66f else MIN_CONFIDENCE_NCC
+        if (bestNcc < minAcceptNcc) return null
         val matchedPos = NavPoint(
             x = minX + bestAx * unitsPerAtlasPx,
             y = minY + bestAy * unitsPerAtlasPx,
@@ -262,6 +462,25 @@ class MinimapLocalizer(
         const val MINIMAP_UNITS_PER_PX_1280 = 2.0f
         const val MIN_CONFIDENCE_NCC = 0.54f
         private val CONE_EXCLUDE_RAD = Math.toRadians(42.0)
+
+        /** Calibrated world centers of Teyvat cities/towns where Genshin zooms the minimap 2x-3x. */
+        private val CITY_ZOOM_HUBS = arrayOf(
+            65f to 59f,       // 蒙德城
+            -990f to 2818f,   // 璃月港 (北+南)
+            -1017f to 2996f,  // 璃月港·吃虎岩
+            -3632f to 2683f,  // 须弥城
+            -3395f to 3910f,  // 奥摩斯港
+            -3042f to 3148f,  // 化城郭
+            -4358f to -895f,  // 枫丹廷
+            -2397f to 49f,    // 翘英庄
+            -3158f to -153f,  // 遗珑埠
+            -1075f to 1450f,  // 望舒客栈
+            -1572f to 571f,   // 轻策庄
+            86f to 537f,      // 清泉镇
+            -359f to 467f,    // 晨曦酒庄
+            -4394f to 3744f,  // 喀万驿
+            -3443f to 3452f   // 维摩庄
+        )
 
         fun fromJpegBytes(bytes: ByteArray): MinimapLocalizer? {
             if (bytes.isEmpty()) return null

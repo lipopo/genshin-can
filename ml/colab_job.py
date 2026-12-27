@@ -95,7 +95,7 @@ def command(args):
                "--seed", str(args.seed), "--out-dir", "out"]
     if args.resume:
         params += ["--resume", "resume.pt"]
-    return params, folder, ["latest.pt", "metrics.json", prefix+".pt", prefix+".ts"]
+    return params, folder, ["latest.pt", "metrics.json", prefix+".pt", prefix+"_ts.pt", prefix+"_android.json"]
 
 
 def remote_code(root, args, params):
