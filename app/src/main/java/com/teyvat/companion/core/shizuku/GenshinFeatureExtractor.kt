@@ -212,6 +212,7 @@ class GenshinFrameFeatureExtractor {
     private var prevCenterRows: Int = 0
     private var prevCenterCols: Int = 0
     private var prevWasGliding: Boolean = false
+    private var prevWasClimbing: Boolean = false
     private var prevHpRatio: Float = -1f
     private var lastKnownStamina: Float = 1f
     private var missingStaminaFrames: Int = 0
@@ -222,6 +223,7 @@ class GenshinFrameFeatureExtractor {
         prevCenterRows = 0
         prevCenterCols = 0
         prevWasGliding = false
+        prevWasClimbing = false
         prevHpRatio = -1f
         lastKnownStamina = 1f
         missingStaminaFrames = 0
@@ -861,6 +863,7 @@ class GenshinFrameFeatureExtractor {
             when {
                 rbWhite >= 0.045f && rtWhite < 0.022f -> {
                     prevWasGliding = false
+                    prevWasClimbing = false
                     if (bWhite >= 0.035f && lowerWaterRatio > 0.42f) {
                         postureDiving = 1f
                     } else {
@@ -868,18 +871,27 @@ class GenshinFrameFeatureExtractor {
                     }
                 }
                 rbWhite < 0.022f && rtWhite < 0.022f -> {
-                    val solidWallAhead = upperWallRatio > 0.42f || (clear[2] < 0.48f && upperWallRatio > 0.25f)
-                    val looksLikeWall = solidWallAhead || ((clear[2] < 0.58f || upperWallRatio > 0.30f) && !prevWasGliding)
-                    if (looksLikeWall) {
+                    val isClimb = classifyHiddenRbRtAsClimbing(
+                        upperWallRatio = upperWallRatio,
+                        clearCenter = clear[2],
+                        closeWallCenter = closeWall[1],
+                        lowerDropoffRisk = lowerDropoffRisk,
+                        prevWasClimbing = prevWasClimbing,
+                        prevWasGliding = prevWasGliding
+                    )
+                    if (isClimb) {
                         postureClimbing = 1f
+                        prevWasClimbing = true
                         prevWasGliding = false
                     } else {
                         postureGliding = 1f
                         prevWasGliding = true
+                        prevWasClimbing = false
                     }
                 }
                 else -> {
                     prevWasGliding = false
+                    prevWasClimbing = false
                     // Real-device Xbox HUD truth: B disappears ONLY when genuinely airborne (immune to nighttime blue rocks!)
                     if (bWhite < 0.025f) {
                         postureAirborne = 1f
@@ -888,6 +900,7 @@ class GenshinFrameFeatureExtractor {
             }
         } else {
             prevWasGliding = false
+            prevWasClimbing = false
         }
 
         // Smooth stamina memory: never jump instantaneously from 0.15 -> 1.00 when the bar fades out,
@@ -1004,4 +1017,33 @@ class GenshinFrameFeatureExtractor {
         }
         return white.toFloat() / tot.coerceAtLeast(1)
     }
+}
+
+/**
+ * Classifies Xbox-HUD hidden-(RB, RT) posture into CLIMBING vs GLIDING with symmetric hysteresis.
+ * Prevents green/mossy cliff faces (high green ratio -> elevated clearCenter) from oscillating
+ * back and forth between climbing and gliding while still letting genuine open-air gliding stick.
+ */
+internal fun classifyHiddenRbRtAsClimbing(
+    upperWallRatio: Float,
+    clearCenter: Float,
+    closeWallCenter: Float,
+    lowerDropoffRisk: Float,
+    prevWasClimbing: Boolean,
+    prevWasGliding: Boolean
+): Boolean {
+    val solidWallAhead = upperWallRatio > 0.42f ||
+        (clearCenter < 0.48f && upperWallRatio > 0.25f) ||
+        (closeWallCenter > 0.55f && lowerDropoffRisk < 0.12f)
+    if (solidWallAhead) return true
+    if (prevWasClimbing) {
+        // Stay in CLIMBING until clear open air / drop-off appears (prevents mossy-cliff flicker)
+        val clearlyOpenAir = lowerDropoffRisk >= 0.14f ||
+            (clearCenter >= 0.68f && upperWallRatio < 0.18f && closeWallCenter < 0.30f)
+        return !clearlyOpenAir
+    }
+    if (prevWasGliding) {
+        return false
+    }
+    return clearCenter < 0.58f || upperWallRatio > 0.30f || (closeWallCenter > 0.48f && lowerDropoffRisk < 0.10f)
 }

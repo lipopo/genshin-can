@@ -74,6 +74,10 @@ internal class OverlandPilot(private val model: StallModel?) {
     private var lastJump = -10
     private var step = 0
     private var swapRequested = false
+    private var cliffAnchor: NavPoint? = null
+    private var lastCliffPosture = 0 // 0=other, 1=climb, 2=glide
+    private var climbGlideFlickers = 0
+    private var climbStagnantTicks = 0
     var stopReason = "自主徒步已停止"
         private set
 
@@ -109,11 +113,43 @@ internal class OverlandPilot(private val model: StallModel?) {
             return base.copy(source = "overland", modeLabel = label, reason = label,
                 lx = lx, ly = ly, rx = rx, rt = 0f, buttonsMask = mask, holdMs = ms)
         }
-        if (f.isDiving || f.isGliding || f.isAirborne) return base.copy(holdMs = 320)
+        if (f.isDiving) {
+            lastCliffPosture = 0
+            climbGlideFlickers = 0
+            climbStagnantTicks = 0
+            return base.copy(holdMs = 320)
+        }
+        if (f.isClimbing || f.isGliding) {
+            val curPosture = if (f.isClimbing) 1 else 2
+            val movedFromCliff = cliffAnchor?.distanceTo(pos)?.let { it >= 15f } ?: true
+            if (movedFromCliff) {
+                cliffAnchor = pos
+                climbGlideFlickers = 0
+                climbStagnantTicks = 0
+            } else {
+                if (lastCliffPosture != 0 && lastCliffPosture != curPosture) {
+                    climbGlideFlickers++
+                }
+                if (f.isClimbing) climbStagnantTicks++
+            }
+            lastCliffPosture = curPosture
+            if (climbGlideFlickers >= 4) {
+                return stop("崖壁攀爬/滑翔姿态抖动且无进展，停止徒步")
+            }
+        } else {
+            lastCliffPosture = 0
+            climbGlideFlickers = 0
+            climbStagnantTicks = 0
+            cliffAnchor = null
+        }
+        if (f.isGliding || f.isAirborne) return base.copy(holdMs = 320)
         if (f.isClimbing) {
             escapeSteps = 0
             // Never order a blind drop from height.
             if (f.staminaRatio < .16f) return stop("攀爬体力过低，停止继续爬升")
+            if (watch.attempts >= 2 || climbStagnantTicks >= 30) {
+                return stop("攀爬受阻无进展，停止继续消耗体力")
+            }
             return if (state == ProgressWatch.State.ESCAPE)
                 move("攀爬侧移", -.15f, if (watch.attempts % 2 == 1) 1f else -1f)
             else move("攀爬登顶", ms = 1150)

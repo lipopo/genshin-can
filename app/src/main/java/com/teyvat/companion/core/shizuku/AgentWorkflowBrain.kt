@@ -1607,6 +1607,12 @@ class AgentWorkflowBrain(
             )
         }
         val five = pred3d.toFiveSectors()
+        // When RB+RT are hidden on a mossy/green cliff, raw RGB may mislabel climbing as gliding
+        // even though Tiny-CNN clearly sees a dead wall with no cliff dropoff beneath.
+        val overrideMossyCliffClimb = raw.isGliding &&
+            cnnWall >= 0.52f &&
+            cnnDrop < 0.18f &&
+            raw.lowerDropoffRisk < 0.12f
         // Blend 65% learned 3D-CNN depth openness + 35% legacy sky/horizon cues for rock-solid stability
         return raw.copy(
             targetBearingNorm = bearingNorm,
@@ -1618,6 +1624,8 @@ class AgentWorkflowBrain(
             upperWallRatio = fusedUpperWall,
             lowerDropoffRisk = 0.60f * pred3d.dropoffRisk + 0.40f * raw.lowerDropoffRisk,
             roadAheadCenter = maxOf(raw.roadAheadCenter, pred3d.groundWalkable * 0.85f),
+            postureGliding = if (overrideMossyCliffClimb) 0f else raw.postureGliding,
+            postureClimbing = if (overrideMossyCliffClimb) 1f else raw.postureClimbing,
             postureDiving = if (hasGps && worldX > -2400f) 0f else raw.postureDiving,
             v7 = v7Ctx,
             v8 = v8Ctx

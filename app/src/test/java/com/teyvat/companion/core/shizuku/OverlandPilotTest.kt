@@ -214,4 +214,73 @@ class OverlandPilotTest {
         assertTrue(model.risk(.24f) < .1)
         assertEquals(model.risk(-.15f), model.risk(.15f), 0.0)
     }
+
+    @Test fun climbGlideHysteresisResistsMossyCliffFlicker() {
+        // Already climbing a mossy green cliff (clearCenter=0.54, upperWall=0.20, lDrop=0.01):
+        // must remain CLIMBING instead of flipping to GLIDING.
+        assertTrue(
+            classifyHiddenRbRtAsClimbing(
+                upperWallRatio = 0.20f,
+                clearCenter = 0.54f,
+                closeWallCenter = 0.35f,
+                lowerDropoffRisk = 0.01f,
+                prevWasClimbing = true,
+                prevWasGliding = false
+            )
+        )
+        // Genuine jump into open valley with dropoff transitions to GLIDING.
+        assertFalse(
+            classifyHiddenRbRtAsClimbing(
+                upperWallRatio = 0.05f,
+                clearCenter = 0.78f,
+                closeWallCenter = 0.10f,
+                lowerDropoffRisk = 0.22f,
+                prevWasClimbing = true,
+                prevWasGliding = false
+            )
+        )
+        // Already gliding in open air stays GLIDING on minor horizon fluctuations.
+        assertFalse(
+            classifyHiddenRbRtAsClimbing(
+                upperWallRatio = 0.28f,
+                clearCenter = 0.52f,
+                closeWallCenter = 0.20f,
+                lowerDropoffRisk = 0.18f,
+                prevWasClimbing = false,
+                prevWasGliding = true
+            )
+        )
+    }
+
+    @Test fun overlandPilotStopsOnClimbGlideFlickerAndStagnantClimb() {
+        val p = NavPoint(-3236f, 200f)
+        val target = NavPoint(-1100f, 200f)
+        val climbing = ground.copy(postureClimbing = 1f, staminaRatio = 0.55f)
+        val gliding = ground.copy(postureGliding = 1f, staminaRatio = 0.55f)
+
+        // Repeated climb <-> glide oscillation at the same cliff anchor stops cleanly.
+        val flickerPilot = OverlandPilot(null)
+        var stoppedOnFlicker = false
+        for (i in 0..10) {
+            val feat = if (i % 2 == 0) climbing else gliding
+            if (flickerPilot.decide(decision(10f, feat), p, target, null, 0.0, screen) == null) {
+                stoppedOnFlicker = true
+                break
+            }
+        }
+        assertTrue("Expected climb/glide flicker guard to stop", stoppedOnFlicker)
+        assertTrue(flickerPilot.stopReason.contains("姿态抖动"))
+
+        // Prolonged stationary climbing stops within 35 ticks instead of burning 138 ticks.
+        val climbPilot = OverlandPilot(null)
+        var stoppedOnStagnant = false
+        for (i in 1..35) {
+            if (climbPilot.decide(decision(0f, climbing), p, target, null, 0.0, screen) == null) {
+                stoppedOnStagnant = true
+                break
+            }
+        }
+        assertTrue("Expected stagnant climb guard to stop", stoppedOnStagnant)
+        assertTrue(climbPilot.stopReason.contains("攀爬受阻"))
+    }
 }
