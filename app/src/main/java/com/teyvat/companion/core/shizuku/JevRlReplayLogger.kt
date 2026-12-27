@@ -4,7 +4,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -58,7 +59,9 @@ data class ExecutedStepAction(
     val execLx: Float,
     val execMask: Int,
     val actionDurationMs: Long,
-    val overriddenByRules: Boolean
+    val overriddenByRules: Boolean,
+    val execRt: Float = 0f,
+    val rawRt: Float = 0f
 )
 
 data class ReplayValidationReport(
@@ -122,6 +125,8 @@ class JevRlReplayLogger(
         loggedTransitions = 0
     }
 
+    fun discardPending() = resetPendingState()
+
     private fun resetPendingState() {
         prevState = null
         prevFeatures = null
@@ -159,7 +164,8 @@ class JevRlReplayLogger(
         overriddenByRules: Boolean = false,
         terminated: Boolean = done,
         truncated: Boolean = false,
-        terminationReason: EpisodeTerminationReason = if (done) EpisodeTerminationReason.NATURAL_TERMINATION else EpisodeTerminationReason.RUNNING
+        terminationReason: EpisodeTerminationReason = if (done) EpisodeTerminationReason.NATURAL_TERMINATION else EpisodeTerminationReason.RUNNING,
+        outRt: Float = decision.nativeRtTrigger
     ): Float {
         val curAction = ExecutedStepAction(
             rawModeIdx = decision.mode.ordinal,
@@ -171,6 +177,8 @@ class JevRlReplayLogger(
             execLy = outLy,
             execLx = outLx,
             execMask = outMask,
+            execRt = outRt,
+            rawRt = decision.nativeRtTrigger,
             actionDurationMs = actionDurationMs,
             overriddenByRules = overriddenByRules
         )
@@ -202,7 +210,6 @@ class JevRlReplayLogger(
             stepReward = breakdown.total
             lastRewardBreakdown = breakdown
             episodeReturn += stepReward
-            loggedTransitions++
             writeTransition(
                 s = sT,
                 action = aT,
@@ -274,7 +281,6 @@ class JevRlReplayLogger(
         val reward = breakdown.total
         lastRewardBreakdown = breakdown
         episodeReturn += reward
-        loggedTransitions++
         writeTransition(
             s = sT,
             action = aT,
@@ -317,6 +323,8 @@ class JevRlReplayLogger(
         specialistId: String
     ) {
         val w = writer ?: return
+        if (s.size != 64 || s2.size != 64 || s.any { !it.isFinite() } || s2.any { !it.isFinite() } ||
+            !reward.isFinite() || obsTs <= 0 || nextObsTs <= obsTs || (terminated && truncated)) return
         runCatching {
             val sb = StringBuilder(1024)
             sb.append("{\"s\":[")
@@ -325,6 +333,8 @@ class JevRlReplayLogger(
                 sb.append(String.format(Locale.US, "%.3f", sanitize(s[i])))
             }
             sb.append("],\"m\":").append(action.rawModeIdx)
+            sb.append(",\"rt\":").append(action.execRt)
+            sb.append(",\"raw_rt\":").append(action.rawRt)
             sb.append(
                 String.format(
                     Locale.US,
@@ -352,10 +362,11 @@ class JevRlReplayLogger(
             sb.append(",\"reason\":\"").append(reason.name).append("\"")
             sb.append(",\"ts\":").append(obsTs)
             sb.append(",\"ts2\":").append(nextObsTs)
-            sb.append(",\"session\":\"").append(sessionId.replace("\"", "")).append("\"")
-            sb.append(",\"specialist\":\"").append(specialistId.replace("\"", "")).append("\"")
+            sb.append(",\"session\":").append(kotlinx.serialization.json.JsonPrimitive(sessionId))
+            sb.append(",\"specialist\":").append(kotlinx.serialization.json.JsonPrimitive(specialistId))
             sb.append("}\n")
             w.write(sb.toString())
+            loggedTransitions++
             if (loggedTransitions % 10 == 0 || terminated || truncated) w.flush()
         }
     }
@@ -363,7 +374,7 @@ class JevRlReplayLogger(
     companion object {
         const val DEFAULT_REPLAY_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay.jsonl"
         const val DEFAULT_REPLAY_44D_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay_44d.jsonl"
-        const val DEFAULT_REPLAY_64D_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay_64d.jsonl"
+        const val DEFAULT_REPLAY_64D_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay_64d_v2.jsonl"
 
         private fun sanitize(v: Float): Float = if (v.isFinite()) v else 0f
 
@@ -497,38 +508,44 @@ class JevRlReplayLogger(
                     malformed++
                     continue
                 }
-                val s = obj["s"]?.jsonArray
-                val s2 = obj["s2"]?.jsonArray
-                val r = obj["r"]?.jsonPrimitive?.floatOrNull
-                val rx = obj["rx"]?.jsonPrimitive?.floatOrNull
-                val ly = obj["ly"]?.jsonPrimitive?.floatOrNull
+                val s = obj["s"] as? JsonArray
+                val s2 = obj["s2"] as? JsonArray
+                val r = (obj["r"] as? JsonPrimitive)?.floatOrNull
+                val rx = (obj["rx"] as? JsonPrimitive)?.floatOrNull
+                val ly = (obj["ly"] as? JsonPrimitive)?.floatOrNull
                 if (s == null || s2 == null || s.size != s2.size || s.isEmpty() || r == null || rx == null || ly == null) {
                     malformed++
                     continue
                 }
                 val allFinite = r.isFinite() && rx.isFinite() && ly.isFinite() &&
-                    s.all { it.jsonPrimitive.floatOrNull?.isFinite() == true } &&
-                    s2.all { it.jsonPrimitive.floatOrNull?.isFinite() == true }
+                    s.all { (it as? JsonPrimitive)?.floatOrNull?.isFinite() == true } &&
+                    s2.all { (it as? JsonPrimitive)?.floatOrNull?.isFinite() == true }
                 if (!allFinite) {
                     nonFinite++
                     continue
                 }
-                val ts = obj["ts"]?.jsonPrimitive?.longOrNull
-                val ts2 = obj["ts2"]?.jsonPrimitive?.longOrNull
-                val session = obj["session"]?.jsonPrimitive?.content
+                val ts = (obj["ts"] as? JsonPrimitive)?.longOrNull
+                val ts2 = (obj["ts2"] as? JsonPrimitive)?.longOrNull
+                val session = (obj["session"] as? JsonPrimitive)?.content
                 if (ts != null && ts2 != null) {
-                    if (ts2 < ts) tsErrors++
+                    if (ts2 <= ts) tsErrors++
                     if (session != null && session == lastSession && lastTs2 > 0L && ts < lastTs2) {
                         tsErrors++
                     }
                     lastTs2 = ts2
                     lastSession = session
                 }
-                val terminated = obj["terminated"]?.jsonPrimitive?.booleanOrNull ?: false
-                val truncated = obj["truncated"]?.jsonPrimitive?.booleanOrNull ?: false
+                val terminated = (obj["terminated"] as? JsonPrimitive)?.booleanOrNull ?: false
+                val truncated = (obj["truncated"] as? JsonPrimitive)?.booleanOrNull ?: false
                 if (terminated && truncated) stitchErrors++
 
                 dims[s.size] = (dims[s.size] ?: 0) + 1
+                if (terminated && truncated || ts != null && ts2 != null && ts2 <= ts) continue
+                if (s.size != 64 || ts == null || ts2 == null || session.isNullOrBlank() ||
+                    rx !in -1f..1f || ly !in -1f..1f) {
+                    malformed++
+                    continue
+                }
                 valid++
             }
             val ok = valid > 0 && malformed == 0 && nonFinite == 0 && tsErrors == 0 && stitchErrors == 0

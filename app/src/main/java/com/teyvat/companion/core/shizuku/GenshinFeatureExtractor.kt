@@ -7,6 +7,33 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+/** Read the full HUD band. A single scan line misses the left edge at critical HP. */
+internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
+    val stride = if (w < 640) 1 else 2
+    var green = 0
+    var red = 0
+    var first = w
+    var last = -1
+    for (y in (h * .905f).toInt() until (h * .945f).toInt() step stride) {
+        for (x in (w * .39f).toInt() until (w * .61f).toInt() step stride) {
+            val pixel = pixels[y * w + x]
+            val r = pixel shr 16 and 255
+            val g = pixel shr 8 and 255
+            val b = pixel and 255
+            when {
+                g > 170 && r > 90 && b < 110 && g > r -> green++
+                r > 180 && g < 105 && b < 105 -> red++
+                else -> continue
+            }
+            first = minOf(first, x)
+            last = maxOf(last, x)
+        }
+    }
+    if (green + red < if (stride == 1) 4 else 6) return 0f
+    val widthRatio = ((last - first + stride) / (w * .165f)).coerceIn(.03f, 1f)
+    return if (red > green * 2) widthRatio.coerceAtMost(.26f) else widthRatio
+}
+
 /**
  * Compact 28-dimensional 3D/2.5D structured state extracted from a single Genshin Impact frame
  * in Native Xbox Controller mode (`设置 → 控制 → 控制设备 → 手柄`).
@@ -580,48 +607,11 @@ class GenshinFrameFeatureExtractor {
         ) 1f else 0f
 
         // 8. Native Controller HUD Status + Resolution-Independent Calibrated HP & Stamina Detection!
-        var hpPx = 0
-        var lowHpRedPx = 0
-        var hpMinX = w
-        var hpMaxX = -1
-        val hpY0 = (h * 0.905f).toInt()
-        val hpY1 = (h * 0.945f).toInt()
-        val hpX0 = (w * 0.39f).toInt()
-        val hpX1 = (w * 0.61f).toInt()
-        var hy = hpY0
-        while (hy < hpY1) {
-            val rowOff = hy * w
-            var hx = hpX0
-            while (hx < hpX1) {
-                val c = pixels[rowOff + hx]
-                val r = Color.red(c)
-                val g = Color.green(c)
-                val b = Color.blue(c)
-                if (g > 170 && r > 90 && b < 110) {
-                    hpPx++
-                    if (hx < hpMinX) hpMinX = hx
-                    if (hx > hpMaxX) hpMaxX = hx
-                } else if (r > 180 && g < 105 && b < 105) {
-                    // Low HP (< 25%) in Genshin turns the HP bar bright red!
-                    lowHpRedPx++
-                    if (hx < hpMinX) hpMinX = hx
-                    if (hx > hpMaxX) hpMaxX = hx
-                }
-                hx += 2
-            }
-            hy += 2
-        }
+        val hpRatio = readActiveHpRatio(pixels, w, h)
         val aWhite = whiteRatio(pixels, w, h, 0.87f, 0.93f, 0.88f, 0.96f)
         val rbWhiteEarly = whiteRatio(pixels, w, h, 0.93f, 0.99f, 0.59f, 0.66f)
-        val totalHpPx = hpPx + lowHpRedPx
         // Keep openWorld=1 even at 1% HP while swimming (when A is hidden and only RB + cyan minimap arrow show!)
-        val openWorld = if (cyanCount >= 15 && (totalHpPx >= 6 || aWhite > 0.03f || rbWhiteEarly > 0.035f)) 1f else 0f
-        // Scale-invariant horizontal bar width ratio (full bar ≈ 0.165 * w on both 16:9 and 16:10!)
-        val hpBarSpan = if (hpMaxX >= hpMinX) (hpMaxX - hpMinX + 2).toFloat() else 0f
-        val hpRatio = if (totalHpPx >= 6) {
-            val spanRatio = (hpBarSpan / (0.165f * w)).coerceIn(0.03f, 1f)
-            if (lowHpRedPx > hpPx * 2) spanRatio.coerceAtMost(0.26f) else spanRatio
-        } else 0f
+        val openWorld = if (cyanCount >= 15 && (hpRatio > 0f || aWhite > 0.03f || rbWhiteEarly > 0.035f)) 1f else 0f
 
         // Scale-invariant curved stamina arc detector (covers full arc y: 0.36..0.64, x: 0.545..0.610!)
         var yellowOrangePx = 0
@@ -879,7 +869,7 @@ class GenshinFrameFeatureExtractor {
             rawStaminaRatio
         } else if (postureSwimming >= 0.5f || postureClimbing >= 0.5f || postureGliding >= 0.5f) {
             missingStaminaFrames++
-            val decayed = (lastKnownStamina - 0.035f).coerceAtLeast(0.18f)
+            val decayed = (lastKnownStamina - 0.035f).coerceAtLeast(0f)
             lastKnownStamina = decayed
             decayed
         } else {

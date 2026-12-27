@@ -82,7 +82,13 @@ data class VisualTraversabilityPrediction(
             sumW += w
             weightedAz += w * ((i - 3) / 3f)
         }
-        return if (sumW > 1e-6f) (weightedAz / sumW).coerceIn(-1f, 1f) else 0f
+        val steer = if (sumW > 1e-6f) (weightedAz / sumW).coerceIn(-1f, 1f) else 0f
+        // Do not steer into a closed gap between two open corridors.
+        if (kotlin.math.abs(steer) < 0.25f && sectorOpenness[3] < 0.25f) {
+            val best = logits.indices.maxByOrNull { logits[it] } ?: 3
+            if (sectorOpenness[best] >= 0.50f) return (best - 3) / 3f
+        }
+        return steer
     }
 
     /**

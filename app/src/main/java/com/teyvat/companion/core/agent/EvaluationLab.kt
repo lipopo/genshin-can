@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -693,7 +694,7 @@ class SyntheticEnvironment(
                 cnnGroundWalkable = pred3d.groundWalkable,
                 cnnCenterOpenness = pred3d.centerOpenness,
                 cnnDropoffRisk = pred3d.dropoffRisk,
-                cnnLeftMinusRightOpen = pred3d.leftOpenness - pred3d.rightOpenness,
+                cnnLeftMinusRightOpen = pred3d.rightOpenness - pred3d.leftOpenness,
                 closeWallLeft = leftWallRisk,
                 closeWallRight = rightWallRisk,
                 waterEntryRisk = waterRisk,
@@ -918,7 +919,8 @@ data class LabStepTrace(
     val evidenceNote: String,
     val inferenceUs: Long,
     val endToEndUs: Long,
-    val activeAnomalies: List<String>
+    val activeAnomalies: List<String>,
+    val policyInput: FloatArray
 )
 
 /**
@@ -1029,6 +1031,11 @@ class HierarchicalAgentRunner(
     private var stuckTicks: Int = 0
     private var consecutiveBlocked: Int = 0
     private var invalidGateActions: Int = 0
+    private var initialInventory = 0
+    private var resolvedSkills = 0
+    private var successfulSkills = 0
+    private var repeatedFailures = 0
+    private var lastFailed: SkillId? = null
     private var overriddenSteps: Int = 0
     private var locConfSum: Float = 0f
     private var replanCount: Int = 0
@@ -1081,6 +1088,11 @@ class HierarchicalAgentRunner(
         stuckTicks = 0
         consecutiveBlocked = 0
         invalidGateActions = 0
+        initialInventory = env.inventoryCount
+        successfulSkills = 0
+        resolvedSkills = 0
+        repeatedFailures = 0
+        lastFailed = null
         overriddenSteps = 0
         locConfSum = 0f
         replanCount = 0
@@ -1244,7 +1256,7 @@ class HierarchicalAgentRunner(
             waypointIndex = 0,
             terrainGrid = null,
             headingRad = env.headingRad,
-            yawRateDeg = Math.toDegrees(env.headingRad - env.prevHeadingRad).toFloat(),
+            yawRateDeg = Math.toDegrees(UnifiedNavigationCore.normalizeAngle(env.headingRad - env.prevHeadingRad)).toFloat(),
             consecutiveBlockedTicks = consecutiveBlocked,
             localRevisitDensity = revisitDensity,
             climbTicks = if (env.isClimbing) 2 else 0,
@@ -1260,7 +1272,7 @@ class HierarchicalAgentRunner(
             d
         }
 
-        // In JEV_V8_RAW or LEGACY_RULE_ONLY ablation modes, let navigation bypass full SkillManager arbitration during traversal
+        // Share one stateful decision per frame across all skills and diagnostics.
         val skillOut = if (currentOutcome == MissionOutcome.SUCCESS) {
             SkillTickOutput(SkillId.VERIFICATION, SkillExecutionStatus.SUCCEEDED, AgentActionProposal.neutral("complete"), "任务已验证完成")
         } else {
@@ -1273,7 +1285,7 @@ class HierarchicalAgentRunner(
                 activeHpRatio = env.hpRatio,
                 confidence = obs.screenConfidence
             )
-            val tickOut = skillManager.dispatchTick(
+            skillManager.dispatchTick(
                 SkillExecutionContext(
                     world = world,
                     navInput = navInput,
@@ -1281,17 +1293,25 @@ class HierarchicalAgentRunner(
                     verifier = verifier,
                     memory = memory,
                     navCore = navCore,
+                    navigationDecision = rawCoreDec,
                     combatSpecialist = combatSpecialist,
                     targetNode = activeTargetNode,
                     nowMs = nowMs
                 )
             )
-            // Keep NavigationSkill strictly faithful to selected variant (RAW / LEGACY / NO_VISION / NO_MEMORY / FULL)
-            if (tickOut.skillId == SkillId.NAVIGATION) {
-                tickOut.copy(actionProposal = rawCoreDec.arbitratedProposal)
-            } else {
-                tickOut
+        }
+        when (skillOut.status) {
+            SkillExecutionStatus.SUCCEEDED -> {
+                resolvedSkills++
+                successfulSkills++
+                lastFailed = null
             }
+            SkillExecutionStatus.FAILED, SkillExecutionStatus.TIMED_OUT -> {
+                resolvedSkills++
+                if (lastFailed == skillOut.skillId) repeatedFailures++
+                lastFailed = skillOut.skillId
+            }
+            else -> Unit
         }
 
         val curPreemptDepth = memory.episodic.pauseStack.size
@@ -1345,7 +1365,6 @@ class HierarchicalAgentRunner(
         val newDist = env.playerPos.distanceTo(activeNavTarget)
         val stepMove = prevPos.distanceTo(env.playerPos)
         totalPathMoved += stepMove
-        prevPos = env.playerPos
 
         val prevAct = com.teyvat.companion.core.shizuku.ExecutedStepAction(
             rawModeIdx = rawCoreDec.rawPolicyDecision.mode.ordinal,
@@ -1364,7 +1383,7 @@ class HierarchicalAgentRunner(
             prevFeatures = obs.features,
             prevAction = prevAct,
             prevPrevExecRx = prevRx,
-            prevDistToGoal = prevDist,
+            prevDistToGoal = prevPos.distanceTo(activeNavTarget),
             prevHpRatio = obs.features.hpRatio,
             nextPos = env.playerPos,
             nextDistToGoal = newDist,
@@ -1384,7 +1403,7 @@ class HierarchicalAgentRunner(
 
         jitterSum += abs(exec.rx - prevRx)
         prevRx = exec.rx
-        prevDist = newDist
+        prevPos = env.playerPos
         if (env.isFlowBlocked) {
             stuckTicks++
             consecutiveBlocked++
@@ -1453,6 +1472,7 @@ class HierarchicalAgentRunner(
             evidenceNote = verRes.evidenceNote.ifBlank { skillOut.detail },
             inferenceUs = inferenceNs / 1_000L,
             endToEndUs = e2eNs / 1_000L,
+            policyInput = rawCoreDec.policyInput.toFloatArray(),
             activeAnomalies = obs.activeAnomalies
         )
         traces.add(trace)
@@ -1469,7 +1489,8 @@ class HierarchicalAgentRunner(
     fun buildReport(): EvaluationReport {
         val steps = max(1, env.stepIndex)
         val completed = currentOutcome == MissionOutcome.SUCCESS
-        val falseComp = if (completed && verifier.verifiedCount < preset.requiredCount) 1 else 0
+        val actualDelta = (env.inventoryCount - initialInventory).coerceAtLeast(0)
+        val falseComp = if (completed && actualDelta < preset.requiredCount) 1 else 0
         val subRate = (verifier.verifiedCount.toFloat() / preset.requiredCount.coerceAtLeast(1)).coerceIn(0f, 1f)
         val pathEff = (straightStartDist / totalPathMoved.coerceAtLeast(straightStartDist)).coerceIn(0f, 1f)
         val resumeRate = if (preemptEvents == 0) 1f else (resumeEvents.toFloat() / preemptEvents).coerceIn(0f, 1f)
@@ -1482,14 +1503,14 @@ class HierarchicalAgentRunner(
             missionCompleted = completed,
             subGoalCompletionRate = subRate,
             falseCompletions = falseComp,
-            budgetViolations = 0,
+            budgetViolations = (env.stepIndex - preset.maxSteps).coerceAtLeast(0),
             humanInterventions = humanInterventions,
-            skillSuccessRate = if (completed) 0.95f else subRate,
+            skillSuccessRate = successfulSkills.toFloat() / max(1, resolvedSkills),
             interruptRecoveryRate = resumeRate,
             replanCount = replanCount,
-            repeatedFailureCount = stuckTicks / 4,
+            repeatedFailureCount = repeatedFailures,
             targetSearchSuccessRate = subRate,
-            receiptVerificationRate = if (verifier.verifiedCount > 0) 1f else 0f,
+            receiptVerificationRate = verifier.verifiedCount.coerceAtMost(actualDelta).toFloat() / max(1, actualDelta),
             duplicateReceiptsBlocked = duplicateReceiptsBlocked,
             emptyNodesSkipped = emptyNodesSkipped,
             distractorsRejected = distractorsRejected,
@@ -1553,14 +1574,15 @@ class ReplayEnvironment(
             val line = raw.trim()
             if (line.isEmpty()) continue
             val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: continue
-            val sArr = obj["s"]?.jsonArray ?: continue
+            val sArr = runCatching { obj["s"]?.jsonArray }.getOrNull() ?: continue
+            if (sArr.size != 64 || !JevRlReplayLogger.validateReplayLines(listOf(line)).isValid) continue
             val state = FloatArray(64)
             for (i in 0 until min(64, sArr.size)) {
                 state[i] = sArr[i].jsonPrimitive.floatOrNull ?: 0f
             }
-            val loggedMode = obj["raw_mode"]?.jsonPrimitive?.intOrNull ?: obj["mode"]?.jsonPrimitive?.intOrNull ?: 0
-            val loggedRx = obj["rx"]?.jsonPrimitive?.floatOrNull ?: 0f
-            val loggedLy = obj["ly"]?.jsonPrimitive?.floatOrNull ?: -1f
+            val loggedMode = ((obj["m"] ?: obj["raw_mode"] ?: obj["mode"]) as? JsonPrimitive)?.intOrNull ?: continue
+            val loggedRx = ((obj["raw_rx"] ?: obj["rx"]) as? JsonPrimitive)?.floatOrNull ?: continue
+            val loggedLy = ((obj["raw_ly"] ?: obj["ly"]) as? JsonPrimitive)?.floatOrNull ?: continue
             val loggedRew = obj["r"]?.jsonPrimitive?.floatOrNull ?: 0f
 
             val dec = profiler.measure("ReplayInference") { policy.decide(state) }

@@ -342,16 +342,14 @@ class ShizukuAutomationRepository(
             _gamepadConnected.value = runCatching { executor.gamepadIsConnected() }.getOrDefault(false)
             recordLog(
                 action = "A* 定点跑图（$targetLabel）",
-                success = result.arrived || result.teleported || result.stepsExecuted > 0,
+                success = result.outcome == com.teyvat.companion.core.agent.MissionOutcome.SUCCESS,
                 detail = result.detail
             )
             Result.success(result)
         } catch (ce: CancellationException) {
-            runCatching { executor.gamepadReset() }
-            recordLog("A* 定点跑图已停止", true, "用户主动中止，虚拟手柄已安全回中")
+            recordLog("A* 定点跑图已停止", false, "任务取消或控制权已切换")
             throw ce
         } catch (t: Throwable) {
-            runCatching { executor.gamepadReset() }
             recordLog("A* 定点跑图失败", false, t.message ?: "导航失败")
             Result.failure(t)
         }
@@ -1052,6 +1050,10 @@ class ShizukuAutomationRepository(
         holdPerStepMs: Long = 380L,
         onStep: (JevTraversalStepReport) -> Unit = {}
     ): Result<Int> = withContext(Dispatchers.IO) {
+        val manager = com.teyvat.companion.core.agent.AgentControlHub.leaseManager
+        val lease = manager.acquire("AutonomousJevTraversal", "free_roam:$packageName")
+        val session = com.teyvat.companion.core.shizuku.InputSession(lease, packageName)
+        val executor = com.teyvat.companion.core.shizuku.SessionGamepad(this@ShizukuAutomationRepository.executor, manager, session)
         try {
             requireReady()
             val policy = getOrLoadJevPolicy()
@@ -1070,10 +1072,6 @@ class ShizukuAutomationRepository(
 
             val extractor = GenshinFrameFeatureExtractor()
             val unifiedNavCore = com.teyvat.companion.core.agent.UnifiedNavigationCore(policy)
-            val lease = com.teyvat.companion.core.agent.AgentControlHub.leaseManager.acquire(
-                owner = "AutonomousJevTraversal",
-                missionId = "free_roam:$packageName"
-            )
             var prevLy = 0f
             var prevRx = 0f
             var executed = 0
@@ -1088,10 +1086,8 @@ class ShizukuAutomationRepository(
 
             try {
                 for (step in 1..cappedSteps) {
-                    if (!com.teyvat.companion.core.agent.AgentControlHub.leaseManager.isValid(lease)) {
-                        executor.gamepadReset()
-                        break
-                    }
+                    if (!manager.isValid(lease)) throw CancellationException("控制权已切换")
+                    session.beginFrame()
                     val tCap0 = System.currentTimeMillis()
                     val b64 = executor.captureScreenBase64Jpeg(1280, 80)
                     val capMs = System.currentTimeMillis() - tCap0
@@ -1103,8 +1099,15 @@ class ShizukuAutomationRepository(
                         continue
                     }
                     val jpegBytes = Base64.decode(b64, Base64.DEFAULT)
-                    val feat = extractor.extractFromJpeg(jpegBytes, targetBearingNorm = 0f, prevLy = prevLy, prevRx = prevRx)
-                        ?: continue
+                    val feat = session.classifyFrame(jpegBytes, extractor, prevLy, prevRx)
+                    if (feat == null || !feat.isOpenWorld) {
+                        executor.gamepadReset()
+                        unifiedNavCore.reset()
+                        prevLy = 0f
+                        prevRx = 0f
+                        delay(300)
+                        continue
+                    }
 
                     val headingRad = kotlin.math.atan2(feat.headingSin.toDouble(), feat.headingCos.toDouble())
                     val pseudoPos = NavPoint(0f, 0f)
@@ -1132,43 +1135,17 @@ class ShizukuAutomationRepository(
                     )
                     val decision = coreDecision.rawPolicyDecision
                     val arb = coreDecision.arbitratedProposal
-                    if (feat.isOpenWorld) {
-                        val safeRt = if (feat.lowerDropoffRisk >= 0.13f || feat.isAirborne || feat.isGliding || feat.isClimbing) 0f else arb.rt
-                        val safeMask = if (feat.isGliding) 0 else arb.buttonsMask
-                        val stepHold = if (decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.DEPLOY_GLIDER || decision.mode == com.teyvat.companion.core.shizuku.TacticalMode.CLIMB_ABORT_DROP) 170L else holdMs
+                    val tap = arb.rt > 0f || arb.buttonsMask and UhidVirtualGamepad.BTN_RB.inv() != 0
+                    executor.gamepadSetState(lx = arb.lx, ly = arb.ly, rx = arb.rx, rt = arb.rt, buttonsMask = arb.buttonsMask)
+                    delay(if (tap) 170L else holdMs)
+                    if (tap) {
                         executor.gamepadSetState(
-                            lx = arb.lx,
-                            ly = arb.ly,
-                            rx = arb.rx,
-                            ry = 0f,
-                            lt = 0f,
-                            rt = safeRt,
-                            dpad = UhidVirtualGamepad.DPAD_CENTER,
-                            buttonsMask = safeMask
+                            lx = arb.lx, ly = arb.ly, rx = arb.rx, buttonsMask = arb.buttonsMask and UhidVirtualGamepad.BTN_RB
                         )
-                        delay(stepHold)
-                        if (safeRt > 0f || (safeMask and (UhidVirtualGamepad.BTN_A or UhidVirtualGamepad.BTN_X or UhidVirtualGamepad.BTN_B)) != 0) {
-                            executor.gamepadSetState(
-                                lx = arb.lx,
-                                ly = arb.ly,
-                                rx = arb.rx,
-                                ry = 0f,
-                                lt = 0f,
-                                rt = 0f,
-                                dpad = UhidVirtualGamepad.DPAD_CENTER,
-                                buttonsMask = if ((safeMask and UhidVirtualGamepad.BTN_RB) != 0 && !feat.isGliding && !feat.isClimbing) UhidVirtualGamepad.BTN_RB else 0
-                            )
-                        }
-                        prevLy = arb.ly
-                        prevRx = arb.rx
-                    } else {
-                        executor.gamepadReset()
-                        prevLy = 0f
-                        prevRx = 0f
-                        delay(400)
                     }
-
-                    executed = step
+                    prevLy = arb.ly
+                    prevRx = arb.rx
+                    executed++
                     onStep(
                         JevTraversalStepReport(
                             step = step,
@@ -1181,20 +1158,19 @@ class ShizukuAutomationRepository(
                     )
                 }
             } finally {
-                com.teyvat.companion.core.agent.AgentControlHub.leaseManager.release(lease)
+                executor.gamepadReset()
             }
 
-            executor.gamepadReset()
-            recordLog("Jev 视觉自主跑图完成", true, "已完成 $executed/$cappedSteps 步闭环控制并安全回中")
+            recordLog("Jev 视觉自主跑图完成", executed > 0, "执行 $executed/$cappedSteps 步闭环控制")
             Result.success(executed)
         } catch (ce: CancellationException) {
-            runCatching { executor.gamepadReset() }
-            recordLog("Jev 视觉自主跑图已停止", true, "用户主动中止，虚拟手柄已安全回中")
+            recordLog("Jev 视觉自主跑图已停止", false, "任务取消或控制权已切换")
             throw ce
         } catch (t: Throwable) {
-            runCatching { executor.gamepadReset() }
             recordLog("Jev 视觉自主跑图失败", false, t.message ?: "执行失败")
             Result.failure(t)
+        } finally {
+            executor.finish(lease)
         }
     }
 

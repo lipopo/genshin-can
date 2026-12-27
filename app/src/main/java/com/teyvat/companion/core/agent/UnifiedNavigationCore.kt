@@ -41,7 +41,9 @@ data class NavigationCoreInput(
     val swimTicks: Int,
     val wallFollowTargetRad: Double? = null,
     val wallFollowTicksLeft: Int = 0,
-    val variant: NavigationPolicyVariant = NavigationPolicyVariant.JEV_V8_FULL
+    val variant: NavigationPolicyVariant = NavigationPolicyVariant.JEV_V8_FULL,
+    val desiredBearingRad: Double? = null,
+    val canLock: Boolean = true
 )
 
 data class NavigationCoreDecision(
@@ -52,7 +54,8 @@ data class NavigationCoreDecision(
     val bearingDeg: Float,
     val lookaheadPoint: NavPoint,
     val modeNote: String,
-    val overriddenByRules: Boolean
+    val overriddenByRules: Boolean,
+    val policyInput: GenshinFrameFeatures
 )
 
 /**
@@ -95,7 +98,7 @@ class UnifiedNavigationCore(
             z = input.pos.z
         )
 
-        val desiredRad = when {
+        val desiredRad = input.desiredBearingRad ?: when {
             input.wallFollowTicksLeft > 0 && input.wallFollowTargetRad != null -> input.wallFollowTargetRad
             input.features.isSwimming && (input.features.staminaRatio < 0.65f || input.swimTicks >= 6) ->
                 input.terrainGrid?.bearingToNearestDryLand(input.pos.x, input.pos.y)
@@ -111,7 +114,16 @@ class UnifiedNavigationCore(
             ?: TeyvatTerrainCostGrid.DirectionalTerrainLookahead(0f, 0.75f, 0.75f, 0.75f)
 
         // Prepare feature vector honoring ablation variant
-        val f = input.features.copy(
+        val base = if (useVision) input.features else input.features.copy(
+            clearFarLeft = 0f, clearLeft = 0f, clearCenter = 0f, clearRight = 0f, clearFarRight = 0f,
+            upperWallRatio = 0f, lowerDropoffRisk = 0f,
+            v8 = input.features.v8.copy(
+                cnnDeadWallRisk = 0f, cnnGroundWalkable = 0.7f, cnnCenterOpenness = 0.7f,
+                cnnDropoffRisk = 0f, cnnLeftMinusRightOpen = 0f, closeWallLeft = 0f,
+                closeWallCenter = 0f, closeWallRight = 0f, torsoObstacleScore = 0f, wallAheadImmediate = 0f
+            )
+        )
+        val f = base.copy(
             targetBearingNorm = bearingNorm,
             v7 = input.features.v7.copy(
                 cruiseLockRatio = if (useMemory) (cruiseLockTicks / 10f).coerceIn(0f, 1f) else 0f,
@@ -121,20 +133,25 @@ class UnifiedNavigationCore(
                 cnnWaterAheadRisk = effPred3d?.waterAheadRisk ?: 0f,
                 cnnClimbableLedgeScore = effPred3d?.climbableLedgeScore ?: 0f
             ),
-            v8 = input.features.v8.copy(
-                cnnDeadWallRisk = effPred3d?.deadWallRisk ?: input.features.v8.cnnDeadWallRisk,
-                cnnGroundWalkable = effPred3d?.groundWalkable ?: input.features.v8.cnnGroundWalkable,
-                cnnCenterOpenness = effPred3d?.centerOpenness ?: input.features.v8.cnnCenterOpenness,
-                cnnDropoffRisk = effPred3d?.dropoffRisk ?: input.features.v8.cnnDropoffRisk,
+            v8 = base.v8.copy(
+                cnnDeadWallRisk = effPred3d?.deadWallRisk ?: base.v8.cnnDeadWallRisk,
+                cnnGroundWalkable = effPred3d?.groundWalkable ?: base.v8.cnnGroundWalkable,
+                cnnCenterOpenness = effPred3d?.centerOpenness ?: base.v8.cnnCenterOpenness,
+                cnnDropoffRisk = effPred3d?.dropoffRisk ?: base.v8.cnnDropoffRisk,
                 localRevisitDensity = if (useMemory) input.localRevisitDensity else 0f,
                 consecutiveBlockedNorm = if (useMemory) (input.consecutiveBlockedTicks / 8f).coerceIn(0f, 1f) else 0f,
                 gridForwardSafe = gridLa.forwardSafe
             )
         )
 
-        val rawDec = policy.decide(f)
+        val ruleOnly = input.variant == NavigationPolicyVariant.LEGACY_RULE_ONLY ||
+            input.variant == NavigationPolicyVariant.IMPROVED_RULE_ONLY
+        val valid = f.isOpenWorld && f.toFloatArray().all { it.isFinite() } && input.yawRateDeg.isFinite()
+        val rawDec = if (!valid || ruleOnly) {
+            JevActionDecision(TacticalMode.CRUISE_RUN, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+        } else policy.decide(f)
         val rawProposal = AgentActionProposal(
-            source = "jev_policy_${policy.version}",
+            source = if (ruleOnly) "rules" else "jev_policy_${policy.version}",
             modeIndex = rawDec.mode.ordinal,
             modeLabel = rawDec.mode.zhLabel,
             lx = rawDec.lx,
@@ -147,6 +164,12 @@ class UnifiedNavigationCore(
             reason = rawDec.summary()
         )
 
+        if (!valid) {
+            reset()
+            val stop = AgentActionProposal.neutral(reason = "无效观测")
+            return NavigationCoreDecision(rawDec, rawProposal, stop, false, 0f, input.pos, stop.reason, true, f)
+        }
+
         // Variant: Raw Jev V8 without rule arbitration
         if (input.variant == NavigationPolicyVariant.JEV_V8_RAW) {
             return NavigationCoreDecision(
@@ -157,7 +180,7 @@ class UnifiedNavigationCore(
                 bearingDeg = bearingDeg,
                 lookaheadPoint = lookahead,
                 modeNote = "原始Jev输出(${rawDec.mode.zhLabel})",
-                overriddenByRules = false
+                overriddenByRules = false, policyInput = f
             )
         }
 
@@ -174,7 +197,7 @@ class UnifiedNavigationCore(
                 lx = 0f, ly = legacyLy, rx = legacyRx, rt = 0f, buttonsMask = legacyMask,
                 modeLabel = "旧版规则直行", reason = "legacy_bearing_only"
             )
-            return NavigationCoreDecision(rawDec, rawProposal, arb, false, bearingDeg, lookahead, "旧版规则直行", true)
+            return NavigationCoreDecision(rawDec, rawProposal, arb, false, bearingDeg, lookahead, "旧版规则直行", true, f)
         }
 
         // Unified ActionArbiter (shared by JEV_V8_FULL, JEV_V8_NO_VISION, JEV_V8_NO_MEMORY, IMPROVED_RULE_ONLY)
@@ -196,14 +219,16 @@ class UnifiedNavigationCore(
             if (f.v8.flowBlockedWhileFwd >= 0.50f) 0.85f else 0f
         }
         val hardWallAhead = depthWall >= 0.62f || (useMemory && input.consecutiveBlockedTicks >= 3)
-        val lowStamWaterBlock = !f.isSwimming && f.v8.waterEntryRisk >= 0.45f && f.staminaRatio < 0.58f
+        val grounded = !f.isSwimming && !f.isClimbing && !f.isDiving && !f.isGliding && !f.isAirborne
+        val lowStamWaterBlock = grounded && maxOf(f.v8.waterEntryRisk, gridLa.aheadWater,
+            effPred3d?.waterAheadRisk ?: 0f) >= 0.45f && f.staminaRatio < 0.58f
         val prefAz = (bearingDeg / 55f).coerceIn(-1f, 1f)
         val flankPol = f.v8.cnnLeftMinusRightOpen * 0.50f +
             (f.v8.closeWallLeft - f.v8.closeWallRight) * 0.35f +
             (gridLa.rightSafe - gridLa.leftSafe) * 0.45f
         val openSideDir = if (abs(flankPol) >= 0.08f) (if (flankPol >= 0f) 0.85f else -0.85f) else (if (bearingSteer >= 0f) 0.80f else -0.80f)
 
-        val canCruiseLock = input.wallFollowTicksLeft == 0 && !f.isSwimming && !f.isClimbing &&
+        val canCruiseLock = input.canLock && grounded && input.wallFollowTicksLeft == 0 &&
             !f.isAirborne && !f.isGliding && !hardWallAhead && !lowStamWaterBlock &&
             (onRoad || gridLa.aheadWater < 0.45f) && abs(f.v7.nextTurnAngleNorm) < 0.45f
         cruiseLocked = when {
@@ -221,7 +246,7 @@ class UnifiedNavigationCore(
         var note = rawDec.mode.zhLabel
 
         when {
-            f.isSwimming -> {
+            f.isSwimming && !f.isDiving -> {
                 outLx = 0f
                 outLy = if (abs(bearingDeg) > 70f) 0.10f else -1f
                 outRx = if (depthWall >= 0.50f) (0.40f * bearingSteer + 0.60f * openSideDir).coerceIn(-0.95f, 0.95f) else bearingSteer
@@ -247,7 +272,7 @@ class UnifiedNavigationCore(
                     note = "矮崖攀爬登顶"
                 }
             }
-            f.isAirborne -> {
+            f.isAirborne && !f.isGliding -> {
                 outLx = 0f; outLy = -0.8f; outRx = bearingSteer * 0.4f
                 outMask = UhidVirtualGamepad.BTN_A; outRt = 0f
                 note = "腾空自动开翼"
@@ -257,6 +282,15 @@ class UnifiedNavigationCore(
                 outRx = if (abs(bearingDeg) <= 10f) 0f else (0.70f * bearingSteer + 0.30f * rawDec.rx).coerceIn(-0.75f, 0.75f)
                 outMask = 0; outRt = 0f
                 note = "滑翔巡航"
+            }
+            f.isDiving -> {
+                outLx = 0f; outLy = -1f; outRx = bearingSteer; outRt = 0f
+                outMask = when {
+                    f.verticalFlow < -0.15f -> UhidVirtualGamepad.BTN_A
+                    f.verticalFlow > 0.15f -> UhidVirtualGamepad.BTN_B
+                    else -> 0
+                }
+                note = "潜水调整"
             }
             hardWallAhead -> {
                 if (useMemory && detourHoldTicks == 0) {
@@ -270,7 +304,7 @@ class UnifiedNavigationCore(
                 outMask = 0; outRt = 0f
                 note = "近墙/门窗急停转向"
             }
-            useMemory && detourHoldTicks > 0 -> {
+            useMemory && detourHoldTicks > 0 && gridLa.aheadWater < 0.5f && (effPred3d?.waterAheadRisk ?: 0f) < 0.52f -> {
                 detourHoldTicks--
                 outLx = 0f
                 outLy = -0.95f
@@ -310,6 +344,10 @@ class UnifiedNavigationCore(
             }
         }
 
+        if (grounded && (f.lowerDropoffRisk >= 0.13f || f.v8.cnnDropoffRisk >= 0.5f)) {
+            outMask = outMask and UhidVirtualGamepad.BTN_RB.inv()
+            outRt = 0f
+        }
         val arbitrated = AgentActionProposal(
             source = "unified_nav_arbiter_${input.variant.name}",
             modeIndex = rawDec.mode.ordinal,
@@ -323,7 +361,7 @@ class UnifiedNavigationCore(
             confidence = rawDec.modeConfidence,
             reason = note
         )
-        val overridden = abs(outRx - rawDec.rx) > 0.05f || abs(outLy - rawDec.ly) > 0.05f || outMask != rawDec.nativeButtonsMask
+        val overridden = !arbitrated.sameCommand(rawProposal)
         return NavigationCoreDecision(
             rawPolicyDecision = rawDec,
             rawProposal = rawProposal,
@@ -332,13 +370,14 @@ class UnifiedNavigationCore(
             bearingDeg = bearingDeg,
             lookaheadPoint = lookahead,
             modeNote = note,
-            overriddenByRules = overridden
+            overriddenByRules = overridden, policyInput = f
         )
     }
 
     companion object {
         fun normalizeAngle(rad: Double): Double {
-            var d = rad
+            if (!rad.isFinite()) return Double.NaN
+            var d = rad % (2.0 * Math.PI)
             while (d > Math.PI) d -= 2.0 * Math.PI
             while (d < -Math.PI) d += 2.0 * Math.PI
             return d

@@ -22,3 +22,13 @@ captures/
 models3d/
 models3d_drop/
 voices/
+
+# Local training data, checkpoints and environments
+.venv/
+__pycache__/
+ml/data/
+ml/artifacts/
+ml/**/*.pt
+ml/**/*.ts
+ml/**/*.jsonl
+*.pyc

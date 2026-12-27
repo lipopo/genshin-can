@@ -1,9 +1,4 @@
-#!/usr/bin/env python3
-"""Offline RL JSONL replay dataset validator, cleaner, and episode slicer.
-
-Pure Python (zero external dependencies) so it can run on any developer laptop, CI runner,
-or Google Colab GPU instance before training.
-"""
+"""Validate 64-D V9 transitions and split trajectories without joining discarded rows."""
 from __future__ import annotations
 
 import argparse
@@ -11,175 +6,149 @@ import json
 import math
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
 
 
-def _is_finite_list(arr: Any) -> bool:
-    if not isinstance(arr, list) or not arr:
-        return False
-    for v in arr:
-        if not isinstance(v, (int, float)) or not math.isfinite(float(v)):
-            return False
-    return True
+def finite(x):
+    return type(x) in (int, float) and math.isfinite(x) and abs(x) <= 3.4e38
 
 
-def validate_and_slice(
-    input_path: Path,
-    clean_out: Path | None = None,
-    max_gap_ms: int = 10_000,
-) -> Dict[str, Any]:
-    total_lines = 0
-    valid_transitions = 0
-    malformed = 0
-    non_finite = 0
-    ts_order_errors = 0
-    stitch_errors = 0
-    action_bound_warnings = 0
-    dim_hist: Counter[int] = Counter()
-    reason_hist: Counter[str] = Counter()
-    reward_vals: List[float] = []
+def _check(row):
+    if not isinstance(row, dict) or any(k not in row for k in ("s", "s2", "r", "rx", "ly", "lx", "mask")):
+        return "malformed_lines"
+    for key in ("s", "s2"):
+        if not isinstance(row[key], list) or len(row[key]) != 64:
+            return "dimension_errors"
+        if not all(map(finite, row[key])):
+            return "non_finite_errors"
+    if not finite(row["r"]):
+        return "non_finite_errors"
+    for key in ("lx", "ly", "rx", "rt", "raw_lx", "raw_ly", "raw_rx", "raw_rt"):
+        if key not in row:
+            continue
+        if not finite(row[key]):
+            return "non_finite_errors"
+        if not (-1 if not key.endswith("rt") else 0) <= row[key] <= 1:
+            return "action_bound_warnings"
+    row["m"] = row.get("m", row.get("raw_mode", row.get("mode")))
+    for key, limit in (("m", 10), ("mask", 65535), ("raw_mask", 65535), ("exec_mode", 10)):
+        if key in row and (type(row[key]) is not int or not 0 <= row[key] <= limit):
+            return "action_bound_warnings"
+    if any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("session", "specialist")):
+        return "missing_identity"
+    if any(type(row.get(k)) is not int or not 0 <= row[k] < 2**63 for k in ("ts", "ts2")) or row["ts2"] <= row["ts"]:
+        return "timestamp_order_errors"
+    if any(type(row.get(k)) is not bool for k in ("terminated", "truncated")):
+        return "malformed_lines"
+    if row["terminated"] and row["truncated"]:
+        return "stitch_errors"
+    done = int(row["terminated"] or row["truncated"])
+    if "d" in row and (type(row["d"]) is not int or row["d"] != done):
+        return "stitch_errors"
+    if row.get("executed", True) is not True or row.get("next_observed", True) is not True:
+        return "unobserved"
+    if "route" in row and (not isinstance(row["route"], str) or not row["route"].strip()):
+        return "missing_identity"
+    if "overridden" in row and type(row["overridden"]) is not bool:
+        return "malformed_lines"
+    if "dur_ms" in row and (type(row["dur_ms"]) is not int or row["dur_ms"] <= 0):
+        return "malformed_lines"
+    row["d"] = done
+    for key in ("raw_mode", "mode"):
+        if key in row and (type(row[key]) is not int or not 0 <= row[key] <= 10):
+            return "action_bound_warnings"
+    return None
 
-    episodes: List[List[Dict[str, Any]]] = []
-    cur_ep: List[Dict[str, Any]] = []
-    last_session: str | None = None
-    last_specialist: str | None = None
-    last_ts2: int | None = None
 
-    with input_path.open("r", encoding="utf-8") as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line:
+def validate_and_slice(input_path: Path, clean_out: Path | None = None, max_gap_ms: int = 10_000):
+    if clean_out is not None and input_path.resolve() == clean_out.resolve():
+        raise ValueError("Use a different file for cleaned data")
+    counts, dims, reasons = Counter(), Counter(), Counter()
+    episodes, episode = [], []
+    last_end = {}
+    session_routes = {}
+    total = 0
+    def close():
+        if episode:
+            episodes.append(episode.copy())
+            episode.clear()
+
+    with input_path.open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.strip():
                 continue
-            total_lines += 1
+            total += 1
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                malformed += 1
+                row = json.loads(line)
+                if isinstance(row, dict) and isinstance(row.get("s"), list):
+                    dims[len(row["s"])] += 1
+                error = _check(row)
+                if not error:
+                    json.dumps(row, allow_nan=False)
+            except (ValueError, TypeError, OverflowError):
+                error = "malformed_lines"
+            if not error:
+                identity = (row["session"], row["specialist"])
+                if session_routes.get(row["session"], row.get("route")) != row.get("route"):
+                    error = "stitch_errors"
+                elif row["ts"] < last_end.get(row["session"], 0) or row["ts2"] - row["ts"] > max_gap_ms:
+                    error = "timestamp_order_errors"
+            if error:
+                counts[error] += 1
+                close()
                 continue
-            if not isinstance(obj, dict):
-                malformed += 1
-                continue
-
-            s = obj.get("s")
-            s2 = obj.get("s2")
-            r = obj.get("r")
-            rx = obj.get("rx")
-            ly = obj.get("ly")
-            if not isinstance(s, list) or not isinstance(s2, list) or len(s) != len(s2) or len(s) == 0:
-                malformed += 1
-                continue
-            if r is None or rx is None or ly is None:
-                malformed += 1
-                continue
-            if not (_is_finite_list(s) and _is_finite_list(s2)):
-                non_finite += 1
-                continue
-            try:
-                rf, rxf, lyf = float(r), float(rx), float(ly)
-            except (TypeError, ValueError):
-                non_finite += 1
-                continue
-            if not (math.isfinite(rf) and math.isfinite(rxf) and math.isfinite(lyf)):
-                non_finite += 1
-                continue
-
-            if abs(rxf) > 1.05 or abs(lyf) > 1.05:
-                action_bound_warnings += 1
-
-            terminated = bool(obj.get("terminated", False))
-            truncated = bool(obj.get("truncated", False))
-            if terminated and truncated:
-                stitch_errors += 1
-                continue
-
-            ts = obj.get("ts")
-            ts2 = obj.get("ts2")
-            session = obj.get("session")
-            specialist = obj.get("specialist")
-
-            start_new_episode = False
-            if ts is not None and ts2 is not None:
-                ts_i, ts2_i = int(ts), int(ts2)
-                if ts2_i < ts_i:
-                    ts_order_errors += 1
-                    continue
-                if last_ts2 is not None and session == last_session:
-                    if ts_i < last_ts2:
-                        ts_order_errors += 1
-                        continue
-                    if (ts_i - last_ts2) > max_gap_ms:
-                        start_new_episode = True
-                last_ts2 = ts2_i
-            if session != last_session or specialist != last_specialist:
-                start_new_episode = True
-                last_session = session
-                last_specialist = specialist
-
-            if start_new_episode and cur_ep:
-                episodes.append(cur_ep)
-                cur_ep = []
-
-            dim_hist[len(s)] += 1
-            reason_hist[str(obj.get("reason", "LEGACY"))] += 1
-            reward_vals.append(rf)
-            valid_transitions += 1
-            cur_ep.append(obj)
-
-            if terminated or truncated or int(obj.get("d", 0)) == 1:
-                episodes.append(cur_ep)
-                cur_ep = []
-
-    if cur_ep:
-        episodes.append(cur_ep)
-
+            if episode:
+                prev = episode[-1]
+                if (prev["session"], prev["specialist"]) != identity or row["ts"] != prev["ts2"]:
+                    close()
+                elif any(abs(x-y) > 0.0011 for x,y in zip(prev["s2"], row["s"])):
+                    counts["stitch_errors"] += 1
+                    close()
+            last_end[row["session"]] = row["ts2"]
+            session_routes[row["session"]] = row.get("route")
+            episode.append(row)
+            if row["d"]:
+                close()
+    close()
+    # Preserve gaps when the cleaned file is re-read. A cut is never an observed success.
+    for i, ep in enumerate(episodes):
+        if not ep[-1]["d"]:
+            ep[-1].update(truncated=True, d=1, reason="DATA_CUT")
+        for j, row in enumerate(ep):
+            reasons[str(row.get("reason", "UNSPECIFIED"))] += 1
+            row.update(episode_id=i, step_in_episode=j)
     if clean_out is not None:
         clean_out.parent.mkdir(parents=True, exist_ok=True)
-        with clean_out.open("w", encoding="utf-8") as out_f:
-            for ep_idx, ep in enumerate(episodes):
-                for step_idx, row in enumerate(ep):
-                    enriched = dict(row)
-                    enriched["episode_id"] = ep_idx
-                    enriched["step_in_episode"] = step_idx
-                    out_f.write(json.dumps(enriched, separators=(",", ":")) + "\n")
-
-    mean_r = sum(reward_vals) / len(reward_vals) if reward_vals else 0.0
-    min_r = min(reward_vals) if reward_vals else 0.0
-    max_r = max(reward_vals) if reward_vals else 0.0
-    ep_lengths = [len(e) for e in episodes]
-
+        with clean_out.open("w", encoding="utf-8") as out:
+            for ep in episodes:
+                for row in ep:
+                    out.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+    rewards = [row["r"] for ep in episodes for row in ep]
+    n = len(rewards)
     return {
-        "file": str(input_path),
-        "total_lines": total_lines,
-        "valid_transitions": valid_transitions,
-        "malformed_lines": malformed,
-        "non_finite_errors": non_finite,
-        "timestamp_order_errors": ts_order_errors,
-        "stitch_errors": stitch_errors,
-        "action_bound_warnings": action_bound_warnings,
-        "state_dim_histogram": dict(dim_hist),
-        "termination_reasons": dict(reason_hist),
-        "episode_count": len(episodes),
-        "episode_len_min": min(ep_lengths) if ep_lengths else 0,
-        "episode_len_max": max(ep_lengths) if ep_lengths else 0,
-        "episode_len_mean": round(sum(ep_lengths) / len(ep_lengths), 2) if ep_lengths else 0.0,
-        "reward_mean": round(mean_r, 4),
-        "reward_min": round(min_r, 4),
-        "reward_max": round(max_r, 4),
-        "is_clean": valid_transitions > 0 and malformed == 0 and non_finite == 0 and ts_order_errors == 0 and stitch_errors == 0,
+        "file": str(input_path), "total_lines": total, "valid_transitions": n,
+        "rejected": total-n, "episode_count": len(episodes), "session_count": len(last_end),
+        "episode_len_min": min(map(len, episodes), default=0), "episode_len_max": max(map(len, episodes), default=0),
+        "episode_len_mean": round(n/max(1,len(episodes)),2),
+        "state_dim_histogram": dict(dims), "termination_reasons": dict(reasons),
+        "reward_mean": round(sum(rewards)/max(1,n), 5),
+        "reward_min": min(rewards, default=0), "reward_max": max(rewards, default=0),
+        **{key: counts[key] for key in ("malformed_lines", "dimension_errors", "non_finite_errors",
+           "timestamp_order_errors", "stitch_errors", "action_bound_warnings", "missing_identity", "unobserved")},
+        "is_clean": n > 0 and not sum(counts.values())
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Validate and slice Jev RL JSONL replay datasets.")
-    parser.add_argument("inputs", nargs="+", type=Path, help="Input JSONL replay files")
-    parser.add_argument("--clean-out", type=Path, default=None, help="Optional output path for cleaned episode-sliced JSONL (single input)")
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("inputs", type=Path, nargs="+")
+    parser.add_argument("--clean-out", type=Path)
     args = parser.parse_args()
-
-    reports = []
-    for idx, p in enumerate(args.inputs):
-        out_p = args.clean_out if (args.clean_out and idx == 0) else None
-        reports.append(validate_and_slice(p, clean_out=out_p))
+    if args.clean_out and len(args.inputs) != 1:
+        parser.error("--clean-out requires one input file")
+    reports = [validate_and_slice(path, args.clean_out) for path in args.inputs]
     print(json.dumps(reports, indent=2, ensure_ascii=False))
+    if not all(r["is_clean"] for r in reports):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -155,15 +155,17 @@ class JevTraversalPolicy private constructor(
 
     fun decide(rawX: FloatArray): JevActionDecision {
         val t0 = System.nanoTime()
-        require(rawX.size >= 18) { "Expected >= 18 features, got ${rawX.size}" }
+        require(rawX.size == inDim || (inDim == 64 && rawX.size in setOf(32, 44))) {
+            "Unexpected feature dimension ${rawX.size} for policy input $inDim"
+        }
         val x = if (rawX.size == inDim) rawX else FloatArray(inDim) { i -> if (i < rawX.size) rawX[i] else 0f }
 
         // Open-world safety gate (index 20 in 24D/28D schema, index 16 in 18D v1 schema)
         val openWorldIdx = if (inDim >= 24) 20 else 16
-        if (x[openWorldIdx] < 0.5f) {
+        if (x[openWorldIdx] < 0.5f || x.any { !it.isFinite() }) {
             return JevActionDecision(
                 mode = TacticalMode.CRUISE_RUN,
-                modeConfidence = 1f,
+                modeConfidence = 0f,
                 lx = 0f, ly = 0f, rx = 0f,
                 sprintProb = 0f, jumpOrGlideProb = 0f, interactProb = 0f,
                 skillProb = 0f, dropOrAttackProb = 0f, climbDashProb = 0f,

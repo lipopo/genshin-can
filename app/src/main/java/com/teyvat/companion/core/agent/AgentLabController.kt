@@ -163,9 +163,11 @@ class AgentLabController(
 
     fun runFullEpisodeNow() {
         pause()
-        scope.launch {
+        playJob = scope.launch {
             if (runner.isFinished()) runner.reset(_uiState.value.seed)
-            runner.runToCompletion()
+            val current = runner
+            while (isActive && !current.isFinished()) current.stepOnce()
+            if (!isActive || current !== runner) return@launch
             _uiState.value = snapshotFromRunner(
                 mode = _uiState.value.mode,
                 isPlaying = false,
@@ -178,27 +180,27 @@ class AgentLabController(
     fun runAbBenchmark() {
         pause()
         val st = _uiState.value
-        scope.launch {
+        playJob = scope.launch {
             val results = AgentBenchmarkRunner.runComparisonSuite(
                 policy = policyProvider(),
                 preset = st.preset,
                 seed = st.seed,
                 anomalies = st.anomalies
             )
-            _uiState.value = _uiState.value.copy(abComparison = results)
+            if (isActive) _uiState.value = _uiState.value.copy(abComparison = results)
         }
     }
 
     fun runSelfReplayAudit() {
         pause()
-        scope.launch {
+        playJob = scope.launch {
             // Convert current live synthetic episode traces into valid JSONL transitions and audit them offline!
             val lines = buildReplayLinesFromTraces(runner.traces)
             val audit = ReplayEnvironment(policyProvider()).evaluateLines(
                 lines = lines,
                 sourceLabel = "lab_${runner.preset.name}_seed${runner.seed}.jsonl"
             )
-            _uiState.value = _uiState.value.copy(replayAudit = audit)
+            if (isActive) _uiState.value = _uiState.value.copy(replayAudit = audit)
         }
     }
 
@@ -211,27 +213,17 @@ class AgentLabController(
         return full
     }
 
-    private fun buildReplayLinesFromTraces(traces: List<LabStepTrace>): List<String> {
+    internal fun buildReplayLinesFromTraces(traces: List<LabStepTrace>): List<String> {
         if (traces.size < 2) return emptyList()
         val out = mutableListOf<String>()
         for (i in 0 until traces.lastIndex) {
             val t = traces[i]
             val n = traces[i + 1]
-            val sVec = FloatArray(64).apply {
-                this[0] = t.visualPred.leftOpenness
-                this[1] = t.visualPred.centerOpenness
-                this[2] = t.visualPred.rightOpenness
-                this[20] = if (t.screenState.isOpenWorldPlayable) 1f else 0f
-                this[44] = t.visualPred.deadWallRisk
-                this[45] = t.visualPred.groundWalkable
-            }
-            val sStr = sVec.joinToString(",", prefix = "[", postfix = "]") { String.format(java.util.Locale.US, "%.3f", it) }
-            val line = "{\"s\":$sStr,\"s2\":$sStr,\"mode\":${t.executedAction.modeIndex},\"raw_mode\":${t.rawProposal.modeIndex}," +
-                "\"rx\":${String.format(java.util.Locale.US, "%.3f", t.executedAction.rx)}," +
-                "\"ly\":${String.format(java.util.Locale.US, "%.3f", t.executedAction.ly)}," +
-                "\"r\":${String.format(java.util.Locale.US, "%.3f", t.stepReward)}," +
-                "\"obs_ts\":${t.timestampMs},\"next_obs_ts\":${n.timestampMs}," +
-                "\"session\":\"lab_session\",\"specialist\":\"${t.activeSkill.name}\"}"
+            val s = t.policyInput.joinToString(",", "[", "]")
+            val next = n.policyInput.joinToString(",", "[", "]")
+            val raw = t.rawProposal
+            val exec = t.executedAction
+            val line = """{"s":$s,"s2":$next,"m":${raw.modeIndex},"raw_rx":${raw.rx},"raw_ly":${raw.ly},"rx":${exec.rx},"ly":${exec.ly},"lx":${exec.lx},"mask":${exec.buttonsMask},"rt":${exec.rt},"overridden":${t.overriddenByRules},"terminated":false,"truncated":false,"r":${t.stepReward},"ts":${t.timestampMs},"ts2":${n.timestampMs},"session":"lab_session","specialist":"${t.activeSkill.name}"}"""
             out.add(line)
         }
         return out

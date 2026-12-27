@@ -751,8 +751,8 @@ class ShizukuAutomationTest {
             0.7f, 0f, 0f, 0f, 0.85f, 1f, 0.9f, 1f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0.4f, 0.8f, 0.4f, 0f
         )
         val dummyDec = JevActionDecision(TacticalMode.CRUISE_RUN, 0.95f, 0f, -1f, 0f, 0.9f, 0f, 0f, 0f, 0f, 0f, 20f, 400L)
-        logger.recordStep(dummyFeat.toFloatArray(), dummyDec, 0f, -1f, UhidVirtualGamepad.BTN_RB, NavPoint(-340f, 480f), 3200f, dummyFeat, terrainGrid)
-        val rStep = logger.recordStep(dummyFeat.toFloatArray(), dummyDec, 0f, -1f, UhidVirtualGamepad.BTN_RB, NavPoint(-352f, 480f), 3188f, dummyFeat, terrainGrid)
+        logger.recordStep(dummyFeat.toFloatArray(), dummyDec, 0f, -1f, UhidVirtualGamepad.BTN_RB, NavPoint(-340f, 480f), 3200f, dummyFeat, terrainGrid, obsTimestampMs = 1_000L)
+        val rStep = logger.recordStep(dummyFeat.toFloatArray(), dummyDec, 0f, -1f, UhidVirtualGamepad.BTN_RB, NavPoint(-352f, 480f), 3188f, dummyFeat, terrainGrid, obsTimestampMs = 1_350L)
         logger.close()
         assertTrue("Expected positive RL reward for forward progress on road, got $rStep", rStep > 1.0f)
         assertEquals(1, logger.loggedTransitions)
@@ -854,6 +854,11 @@ class ShizukuAutomationTest {
         val touchSnap = classifier.classifyPixels(touchBuf, w, h)
         assertEquals(com.teyvat.companion.core.shizuku.GenshinScreenState.OPEN_WORLD_TOUCH, touchSnap.state)
         assertTrue(touchSnap.needsSwitchToGamepad)
+
+        // A narrow red sliver can lie entirely to the left of the old single-row HP scan.
+        val critical = touchBuf.copyOf()
+        fillRect(critical, 0.400f, 0.407f, 0.922f, 0.934f, rgb(220, 55, 55))
+        assertTrue(classifier.classifyPixels(critical, w, h).activeHpRatio in 0.025f..0.07f)
 
         // 5. Open World Xbox Gamepad Mode + Combat Enemy HP Bar on Right!
         val xboxBuf = touchBuf.copyOf()

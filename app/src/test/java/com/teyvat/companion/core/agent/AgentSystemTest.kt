@@ -1,6 +1,11 @@
 package com.teyvat.companion.core.agent
 
 import com.teyvat.companion.core.shizuku.AgentMissionType
+import com.teyvat.companion.core.shizuku.InputSession
+import com.teyvat.companion.core.shizuku.SessionGamepad
+import com.teyvat.companion.core.shizuku.ShellResult
+import com.teyvat.companion.core.shizuku.ShizukuExecutor
+import com.teyvat.companion.core.shizuku.UhidVirtualGamepad
 import com.teyvat.companion.core.shizuku.EpisodeTerminationReason
 import com.teyvat.companion.core.shizuku.ExecutedStepAction
 import com.teyvat.companion.core.shizuku.GenshinControlMode
@@ -31,6 +36,64 @@ import kotlin.math.abs
  * P2 SkillManager preemption/resume, P4 Python<->Kotlin weight parity, and P5 MacroPlanner.
  */
 class AgentSystemTest {
+
+    @Test
+    fun guardedWriteRechecksOwnershipAfterIoAndIgnoresStaleCleanup() = runBlocking {
+        val manager = ControlLeaseManager()
+        val mock = MockAgentExecutor()
+        var preempt = false
+        val delegate = object : ShizukuExecutor by mock {
+            override suspend fun execShell(command: String, timeoutMs: Long): ShellResult {
+                if (preempt) manager.acquire("replacement", "next")
+                return ShellResult(0, "topResumedActivity=ActivityRecord{abc u0 demo.app/.Main t45}")
+            }
+        }
+        val session = InputSession(manager.acquire("old", "nav"), "demo.app")
+        val guarded = SessionGamepad(delegate, manager, session)
+        session.beginFrame()
+        session.snapshot = ScreenStateSnapshot(GenshinScreenState.OPEN_WORLD_GAMEPAD, .95f, GenshinControlMode.XBOX_GAMEPAD)
+        assertTrue(guarded.gamepadSetState(ly = -1f))
+        assertEquals(1, mock.commands.size)
+        preempt = true
+        assertTrue(runCatching { guarded.gamepadSetState(rx = .5f) }.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        guarded.finish(session.lease)
+        assertFalse(guarded.gamepadReset())
+        assertEquals(1, mock.commands.size)
+        assertEquals("replacement", manager.currentLease()?.owner)
+    }
+
+    @Test
+    fun groundWaterBrakeNeverCancelsAirborneGliderAndBadInputsStop() {
+        val policy = loadProductionJevPolicy()
+        val core = UnifiedNavigationCore(policy)
+        val sample = sampleFeatures(stamina = .15f)
+        val risk = sample.copy(v8 = sample.v8.copy(waterEntryRisk = .9f))
+        fun decide(f: GenshinFrameFeatures) = core.decide(NavigationCoreInput(
+            f, null, NavPoint(0f, 0f), NavPoint(60f, 0f), emptyList(), 0, null, 0.0, 0f, 0, 0f, 0, 0
+        )).arbitratedProposal
+        assertEquals(0f, decide(risk).ly, 0f)
+        assertEquals(UhidVirtualGamepad.BTN_A, decide(risk.copy(postureAirborne = 1f)).buttonsMask)
+        assertEquals(0, decide(risk.copy(postureGliding = 1f)).buttonsMask)
+        assertEquals(0f, decide(sample.copy(openWorld = 0f)).ly, 0f)
+        assertEquals(0f, decide(sample.copy(staminaRatio = Float.NaN)).ly, 0f)
+        assertTrue(runCatching { policy.decide(FloatArray(18)) }.isFailure)
+    }
+
+    @Test
+    fun selfReplayUsesObservedStatesAndRawMode() {
+        val policy = loadProductionJevPolicy()
+        val runner = HierarchicalAgentRunner(policy)
+        repeat(12) { runner.stepOnce() }
+        val controller = AgentLabController({ policy })
+        val lines = controller.buildReplayLinesFromTraces(runner.traces)
+        assertEquals(11, lines.size)
+        assertTrue(lines[0].contains("\"s2\":" + runner.traces[1].policyInput.joinToString(",", "[", "]")))
+        val result = ReplayEnvironment(policy).evaluateLines(lines)
+        assertEquals(lines.size, result.evaluatedFrames)
+        assertEquals(1f, result.modeAgreementRate, 1e-6f)
+        assertEquals(0f, result.rxMae, 1e-6f)
+        assertFalse(JevRlReplayLogger.validateReplayLines(listOf("""{"s":{},"s2":null}""")).isValid)
+    }
 
     private fun loadProductionJevPolicy(): JevTraversalPolicy {
         val candidates = listOf(
@@ -84,6 +147,9 @@ class AgentSystemTest {
             nowMs = 2200L
         )
         assertTrue(gate.evaluate(proposal, proposal, baseCtx).allowed)
+        assertFalse(gate.evaluate(proposal, proposal.copy(source = "arbiter"), baseCtx).overriddenByRules)
+        assertFalse(gate.evaluate(proposal, proposal.copy(rx = Float.NaN), baseCtx).allowed)
+        assertFalse(gate.evaluate(proposal, proposal, baseCtx.copy(observationTimestampMs = 2300)).allowed)
 
         // 1. Stolen/old lease rejected
         assertFalse(gate.evaluate(proposal, proposal, baseCtx.copy(lease = leaseA)).allowed)
@@ -374,6 +440,7 @@ class AgentSystemTest {
         )
         mgr.dispatchTick(SkillExecutionContext(safeWorld, memory = memory, navCore = navCore, combatSpecialist = combat, nowMs = 1600L))
         assertEquals(SkillId.TARGET_SEARCH, mgr.activeSkillId)
+        assertTrue(memory.episodic.pauseStack.isEmpty())
     }
 
     // =========================================================================

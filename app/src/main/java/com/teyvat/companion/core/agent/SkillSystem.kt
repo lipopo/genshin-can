@@ -56,7 +56,8 @@ data class SkillExecutionContext(
     val navCore: UnifiedNavigationCore,
     val combatSpecialist: JevCombatSpecialist,
     val targetNode: VisibleWorldObject? = null,
-    val nowMs: Long
+    val nowMs: Long,
+    val navigationDecision: NavigationCoreDecision? = null
 )
 
 /**
@@ -154,7 +155,7 @@ class NavigationSkill : BaseAgentSkill(SkillId.NAVIGATION, "位置稳定向目�
         val navIn = ctx.navInput ?: return SkillTickOutput(
             skillId, SkillExecutionStatus.FAILED, AgentActionProposal.neutral(), "缺少导航输入"
         )
-        val dec = ctx.navCore.decide(navIn)
+        val dec = ctx.navigationDecision ?: ctx.navCore.decide(navIn)
         val done = isSuccess(ctx.world, ctx.verifier)
         status = if (done) SkillExecutionStatus.SUCCEEDED else SkillExecutionStatus.RUNNING
         return SkillTickOutput(
@@ -227,7 +228,7 @@ class TargetIdentificationSkill : BaseAgentSkill(SkillId.TARGET_IDENTIFICATION, 
             return SkillTickOutput(skillId, status, AgentActionProposal.neutral(skillId.name, "ready_interact"), "目标身份确认：${node.label}(${node.id})，进入采集", SkillId.INTERACTION)
         }
         if (ctx.world.spatial.localObstacleScore.value >= 0.55f && ctx.navInput != null) {
-            val avoidDec = ctx.navCore.decide(ctx.navInput)
+            val avoidDec = ctx.navigationDecision ?: ctx.navCore.decide(ctx.navInput)
             return SkillTickOutput(skillId, SkillExecutionStatus.RUNNING, avoidDec.arbitratedProposal, "近距避障绕行中：${avoidDec.modeNote}")
         }
         val aimRad = atan2((node.position.y - pos.y).toDouble(), (node.position.x - pos.x).toDouble())
@@ -467,19 +468,26 @@ class SkillManager(
      */
     fun dispatchTick(ctx: SkillExecutionContext): SkillTickOutput {
         val w = ctx.world
-        val desiredSkill = selectHighestPrioritySkill(w, ctx.verifier, ctx.nowMs)
+        val desiredSkill = selectHighestPrioritySkill(w, ctx.verifier, ctx.nowMs, ctx.memory.working)
 
         if (desiredSkill != activeSkillId) {
             val current = skills.getValue(activeSkillId)
             val isPreemption = desiredSkill in setOf(SkillId.SURVIVAL, SkillId.COMBAT, SkillId.RECOVERY, SkillId.DIALOGUE)
-            if (isPreemption && activeSkillId !in setOf(SkillId.SURVIVAL, SkillId.COMBAT, SkillId.RECOVERY)) {
+            val wasPreempting = activeSkillId in setOf(SkillId.SURVIVAL, SkillId.COMBAT, SkillId.RECOVERY, SkillId.DIALOGUE)
+            if (isPreemption && !wasPreempting) {
                 val frame = current.interrupt("被 ${desiredSkill.zhLabel} 抢占", ctx)
                 ctx.memory.episodic.pushInterrupted(frame)
                 eventBus?.emit("SKILL", "SKILL_PREEMPTED", "${activeSkillId.zhLabel} 暂停入栈 → ${desiredSkill.zhLabel}", nowMs = ctx.nowMs)
             }
             activeSkillId = desiredSkill
             activeSkillStartMs = ctx.nowMs
-            skills.getValue(desiredSkill).start(ctx)
+            val paused = if (wasPreempting && !isPreemption) ctx.memory.episodic.popInterrupted() else null
+            if (paused?.skillId == desiredSkill.name) {
+                skills.getValue(desiredSkill).resume(paused, ctx)
+                eventBus?.emit("SKILL", "SKILL_RESUMED", "风险解除，恢复原技能：${desiredSkill.zhLabel}", nowMs = ctx.nowMs)
+            } else {
+                skills.getValue(desiredSkill).start(ctx)
+            }
             if (desiredSkill == SkillId.RECOVERY) totalRecoveryCalls++
             eventBus?.emit("SKILL", "SKILL_SWITCH", "激活技能：${desiredSkill.zhLabel}", nowMs = ctx.nowMs)
         }
@@ -506,7 +514,7 @@ class SkillManager(
         return out
     }
 
-    private fun selectHighestPrioritySkill(world: WorldState, verifier: OutcomeVerifier?, nowMs: Long): SkillId {
+    private fun selectHighestPrioritySkill(world: WorldState, verifier: OutcomeVerifier?, nowMs: Long, memory: WorkingMemory): SkillId {
         // 1. Global Survival Priority (critical HP in combat OR critically low stamina in hazard)
         if (world.player.hpRatio.value < 0.30f && (world.environment.combatEngaged.value || world.environment.combatScore.value >= 0.35f)) {
             return SkillId.SURVIVAL
@@ -519,7 +527,9 @@ class SkillManager(
         //    Note: revisitDensity loop guard applies ONLY during macro region navigation (REACH_REGION),
         //    NOT during intentional close-range target search / verification / adjacent harvesting!
         val curStage = verifier?.stage ?: world.mission.targetStage
-        val navLoopDetected = curStage == TargetAcquisitionStage.REACH_REGION && world.spatial.localRevisitDensity >= 0.70f
+        // Nearby cells also contain normal forward travel. Require poor displacement before preempting.
+        val navLoopDetected = curStage == TargetAcquisitionStage.REACH_REGION &&
+            world.spatial.localRevisitDensity >= 0.70f && memory.netDisplacement(12) < 6f
         if (!world.spatial.isLocationTrusted(nowMs) ||
             world.player.isFlowBlocked.value ||
             navLoopDetected

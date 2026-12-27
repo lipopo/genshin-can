@@ -210,7 +210,7 @@ class GenshinScreenStateClassifier {
             val isXbox = xboxScore >= 0.42f
             val controlMode = if (isXbox) GenshinControlMode.XBOX_GAMEPAD else GenshinControlMode.TOUCH_SCREEN
 
-            val activeHp = extractActiveHpRatio(pixels, w, h)
+            val activeHp = readActiveHpRatio(pixels, w, h)
             val partyHps = extractPartySlotHpRatios(pixels, w, h)
             val aliveOffField = partyHps.count { it > 0.04f }
             val partyAliveCount = (if (activeHp > 0.02f) 1 else 0) + aliveOffField
@@ -422,28 +422,6 @@ class GenshinScreenStateClassifier {
         if (lbWhite > 0.12f) score += 0.30f
         if (selectChatWhite > 0.14f) score += 0.25f
         return score.coerceIn(0f, 1f)
-    }
-
-    private fun extractActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
-        val y = (h * 0.925f).toInt().coerceIn(0, h - 1)
-        val x0 = (w * 0.408f).toInt()
-        val x1 = (w * 0.592f).toInt()
-        var filled = 0
-        var total = 0
-        val row = y * w
-        var x = x0
-        while (x < x1) {
-            val c = pixels[row + x]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            total++
-            val isGreenHp = g > 155 && r in 75..215 && b < 130 && (g - b) > 55
-            val isRedHp = r > 175 && g < 110 && b < 110 && (r - b) > 75
-            if (isGreenHp || isRedHp) filled++
-            x += 2
-        }
-        return if (total > 0) (filled.toFloat() / total).coerceIn(0f, 1f) else 1f
     }
 
     /**

@@ -1,20 +1,12 @@
 #!/usr/bin/env python3
-"""Tiny-CNN V5 Multi-Frame 2D Visual Traversability & Confidence Calibration Trainer.
-
-IMPORTANT ARCHITECTURAL DISTINCTION:
-  This model is a lightweight 2D multi-frame convolutional traversability estimator
-  (stacking K=3 recent 48x28 RGB frames -> 9 channels) distilled from monocular depth/traversability
-  pseudo-labels + human-verified hard negative wall/door/water crops.
-  It provides 2D geometric traversability cues & calibrated confidence — it is NOT a full 3D mesh
-  or NeRF/SLAM reconstruction system.
-
-SAFETY RULE:
-  Exports ONLY to `ml/artifacts/tiny_cnn_v5_candidate.pt` (NEVER overwrites production weights in
-  `app/src/main/assets/models/jev_visual_traversability_cnn.json`).
-"""
+"""V5 frame-stack training with held-out route evaluation."""
 from __future__ import annotations
 
 import argparse
+import numpy as np
+from PIL import Image
+from train_jev_v9_temporal import split_groups
+from checkpoint import TrainingState, fingerprint
 import json
 from pathlib import Path
 
@@ -29,7 +21,7 @@ except ImportError as exc:  # pragma: no cover
 
 
 class TinyVisualTraversabilityV5(nn.Module):
-    """Multi-frame 2D Depthwise-Separable CNN with 12D traversability + 1D uncertainty head."""
+    """Multi-frame 2D CNN with 12D traversability + 1D uncertainty head."""
 
     def __init__(self, stack_frames: int = 3):
         super().__init__()
@@ -57,22 +49,130 @@ class TinyVisualTraversabilityV5(nn.Module):
         return trav, uncertainty
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Tiny-CNN V5 Multi-Frame Visual Traversability Trainer.")
-    parser.add_argument("--manifest", type=Path, required=True, help="JSONL manifest of authorized labeled frame stacks")
+class FrameStacks(torch.utils.data.Dataset):
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, i):
+        frames, target, hard = self.rows[i]
+        stack = []
+        for path in frames:
+            with Image.open(path) as im:
+                rgb = im.convert("RGB").resize((48,28), Image.Resampling.BILINEAR)
+                stack.append(torch.from_numpy(np.array(rgb)).permute(2,0,1).float()/127.5-1.)
+        return torch.cat(stack), torch.tensor(target,dtype=torch.float32), float(hard)
+
+
+def read_manifest(path, k):
+    groups = {}
+    routes = {}
+    for i,line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(),1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if not isinstance(row, dict) or type(row.get("hard_negative", False)) is not bool:
+            raise ValueError(f"line {i}: expected an object and optional boolean hard_negative")
+        route = row.get("route")
+        frames = row.get("frames", [])
+        target = row.get("target12", [])
+        if (not isinstance(route, str) or not route.strip() or not isinstance(frames, list)
+                or not isinstance(target, list) or len(frames) != k or len(target) != 12
+                or not all(isinstance(f, str) and f.strip() for f in frames)):
+            raise ValueError(f"line {i}: route, {k} frames and 12 targets required")
+        if not all(type(v) in (int,float) and 0<=v<=1 for v in target):
+            raise ValueError(f"line {i}: targets must be finite numbers within [0,1]")
+        paths = [(path.parent/f).resolve(strict=True) for f in frames]
+        if len(set(paths)) != k or not all(f.is_file() for f in paths):
+            raise ValueError(f"line {i}: supply {k} distinct frame files")
+        for f in paths:
+            if routes.setdefault(f,route)!=route:
+                raise ValueError(f"line {i}: frame appears in multiple routes")
+        groups.setdefault(route,[]).append((paths,target,row.get("hard_negative") is True))
+    if not groups:
+        raise ValueError("Empty training manifest")
+    return groups
+
+
+@torch.no_grad()
+def metrics(model, loader, device):
+    model.eval()
+    pred, target = [], []
+    for x,y,_ in loader:
+        pred.append(model(x.to(device))[0].cpu())
+        target.append(y)
+    p,y = torch.cat(pred), torch.cat(target)
+    return {"samples":len(y), "mae":(p-y).abs().mean().item(),
+            "mse":(p-y).square().mean().item(),
+            "per_channel_mae":(p-y).abs().mean(0).tolist(),
+            "sector_hit_pm1":((p[:,:7].argmax(1)-y[:,:7].argmax(1)).abs()<=1).float().mean().item()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train an offline V5 visual candidate")
+    parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, default=Path("ml/artifacts"))
     parser.add_argument("--stack-frames", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
-
-    if not args.manifest.exists():
-        raise SystemExit(
-            f"Authorized visual training manifest not found: {args.manifest}\n"
-            "Expected JSONL rows: {\"frames\": [p_{t-2}, p_{t-1}, p_t], \"target12\": [...], \"region\": \"mondstadt\", \"weather\": \"sunny\", \"hard_negative\": bool}"
-        )
-
-    model = TinyVisualTraversabilityV5(stack_frames=args.stack_frames)
-    param_count = sum(p.numel() for p in model.parameters())
-    print(f"Initialized TinyVisualTraversabilityV5 ({param_count:,} params) ready for training on {args.manifest}.")
+    if min(args.stack_frames,args.epochs,args.batch_size)<1:
+        parser.error("stack size, epochs and batch size must be positive")
+    groups = read_manifest(args.manifest,args.stack_frames)
+    split = split_groups(groups, args.seed)
+    torch.manual_seed(args.seed)
+    folder = args.out_dir/f"v5_{args.seed}"
+    if (Path(__file__).resolve().parents[1]/"app").resolve() in folder.resolve().parents:
+        parser.error("Use an output path outside the Android app")
+    folder.mkdir(parents=True,exist_ok=True)
+    loaders = {key: torch.utils.data.DataLoader(
+        FrameStacks([row for g in ids for row in groups[g]]), batch_size=args.batch_size,
+        shuffle=key=="train") for key,ids in split.items()}
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = TinyVisualTraversabilityV5(args.stack_frames).to(device)
+    model.temperature.requires_grad_(False)
+    optimizer = torch.optim.AdamW(model.parameters(),lr=3e-4)
+    frames = dict.fromkeys(f for rows in groups.values() for paths, _, _ in rows for f in paths)
+    state = TrainingState(folder, args, fingerprint([args.manifest, *frames]), model, optimizer)
+    ckpt = folder/"vision.pt"
+    for epoch in range(state.epoch+1,args.epochs+1):
+        model.train()
+        for x,y,hard in loaders["train"]:
+            pred,variance = model(x.to(device))
+            variance = variance.clamp_min(1e-4)
+            err = (pred-y.to(device)).square().mean(1)
+            loss = ((err/variance + variance.log())*(1+hard.float().to(device))).mean()
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(),1.,error_if_nonfinite=True)
+            optimizer.step()
+        score = metrics(model,loaders["val"],device)["mae"]
+        print(f"epoch={epoch} val_mae={score:.5f}")
+        state.save(epoch, score)
+    model.load_state_dict(state.best_weights)
+    # Calibrate on validation routes only, then evaluate untouched routes once.
+    scores = {}
+    for t in (.5,.75,1.,1.25,1.5,2.,3.,4.):
+        model.temperature.fill_(t)
+        scores[t] = metrics(model,loaders["val"],device)["mse"]
+    temperature = min(scores,key=scores.get)
+    model.temperature.fill_(temperature)
+    report = {"config":state.signature, "epochs":args.epochs, "best_epoch":state.best_epoch, "device":str(device),
+              "groups":split, "temperature":temperature, "val_mse":scores,
+              "test":metrics(model,loaders["test"],device), "frames":args.stack_frames,
+              "input":"oldest to newest, RGB 48x28, CHW, normalized [-1,1]"}
+    torch.save(model.state_dict(),ckpt)
+    example = next(iter(loaders["test"]))[0][:1]
+    model = model.cpu().eval()
+    export = torch.jit.trace(model,example)
+    export.save(str(folder/"vision.ts"))
+    torch.testing.assert_close(model(example),torch.jit.load(str(folder/"vision.ts"))(example))
+    (folder/"metrics.json").write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf8")
+    print(folder, report["test"])
 
 
 if __name__ == "__main__":

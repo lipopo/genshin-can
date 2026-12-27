@@ -45,65 +45,59 @@ def compute_transition_reward(
     dist_delta: float = 0.0,
     terminated: bool = False,
     safety_violation: bool = False,
+    *,
+    terrain: str = "plains",
+    next_distance: float | None = None,
+    unstuck: bool = False,
 ) -> RewardBreakdown:
-    """Computes decomposed reward strictly from (s_t, a_t, s_{t+1})."""
-    progress = max(-1.5, min(2.2, dist_delta * 0.14))
-
-    # Extract key indices from 64D schema (safely padded if 44D)
-    def get(vec: Sequence[float], idx: int, default: float = 0.0) -> float:
-        return float(vec[idx]) if idx < len(vec) else default
-
-    hp_t = get(s_t, 19, 1.0)
-    hp_next = get(s_next, 19, 1.0)
-    stamina_next = get(s_next, 17, 1.0)
-    stuck_next = get(s_next, 15, 0.0)
-    is_swim_next = get(s_next, 24, 0.0) >= 0.5
-    is_climb_next = get(s_next, 23, 0.0) >= 0.5
-    wall_next = get(s_next, 44, 0.0)
-    revisit_next = get(s_next, 55, 0.0)
-    on_road_next = get(s_next, 11, 0.0)
-
-    terrain = 0.20 if on_road_next >= 0.5 and not is_swim_next else 0.0
-    survival = -2.0 * max(0.0, hp_t - hp_next)
-
-    hazard = 0.0
-    if is_swim_next and stamina_next < 0.45:
-        hazard -= 1.2
-    if is_climb_next and stamina_next < 0.35:
-        hazard -= 0.9
-    if wall_next >= 0.72 and a_ly < -0.55:
-        hazard -= 0.85
-    if stuck_next >= 0.65:
-        hazard -= 0.55
-
-    smoothness = 0.0
+    """Match the Android reward. World facts must be supplied by the caller."""
+    if len(s_t) != 64 or len(s_next) != 64:
+        raise ValueError("expected two 64-D observations")
+    if terminated and next_distance is None:
+        raise ValueError("terminal reward requires next_distance")
+    swim, climb = s_t[24] >= .5, s_t[23] >= .5
+    water, wall = s_t[61], s_t[60]
+    low_water = water >= .45 and s_t[17] < .55
+    hazard = -2.6 if swim and s_t[17] < .4 else 0.
+    if a_ly < -.25:
+        if not swim and low_water:
+            hazard -= 2.8
+        if not swim and wall >= .65:
+            hazard -= 2.4
+        if s_t[53] >= .65:
+            hazard -= 2.
+        if climb and (s_t[59] < .28 or abs(s_t[2]) > .25):
+            hazard -= 2.2
+    if unstuck:
+        hazard -= 3.
+    if (wall >= .65 or low_water) and a_ly >= -.15 and abs(a_rx) >= .35:
+        hazard += .6
+    smooth = 0.
     if prev_prev_rx is not None:
-        smoothness -= 0.30 * abs(a_rx - prev_prev_rx)
-
-    loop_pen = -0.75 * max(0.0, revisit_next - 0.40)
-    completion = 6.0 if terminated else 0.0
-    safety = -1.5 if safety_violation else 0.0
-
+        smooth -= .45 * abs(a_rx - prev_prev_rx)
+        if a_rx * prev_prev_rx < -.06:
+            smooth -= .6
+    if abs(s_t[2])*180 <= 16 and abs(a_rx) <= .08 and a_ly <= -.8 and not swim and not climb and wall < .5:
+        smooth += .35
     return RewardBreakdown(
-        progress_reward=progress,
-        terrain_reward=terrain,
-        survival_reward=survival,
+        progress_reward=max(-18., min(18., dist_delta)) * .2,
+        terrain_reward={"road": .25, "shallow_water": -.4, "deep_water": -1.2, "plains": 0.}[terrain],
+        survival_reward=-5. if s_t[19] > .05 and s_t[19]-s_next[19] > .04 else 0.,
         hazard_penalty=hazard,
-        smoothness_penalty=smoothness,
-        loop_penalty=loop_pen,
-        completion_bonus=completion,
-        safety_violation_penalty=safety,
+        smoothness_penalty=smooth,
+        loop_penalty=-1.25*s_next[55] if s_next[55] >= .5 else 0.,
+        completion_bonus=15. if terminated and next_distance <= 18 * 1.2 else 0.,
+        safety_violation_penalty=-4. if safety_violation else 0.,
     )
 
 
-def verify_no_future_leakage() -> bool:
-    s0 = [0.5] * 64
-    s1 = [0.5] * 64
-    s1[44] = 0.82
-    r_a = compute_transition_reward(s0, a_rx=0.1, a_ly=-0.9, prev_prev_rx=0.05, s_next=s1, dist_delta=2.0)
-    # Changing hypothetical future action a_{t+1} is impossible to pass into compute_transition_reward!
-    r_b = compute_transition_reward(s0, a_rx=0.1, a_ly=-0.9, prev_prev_rx=0.05, s_next=s1, dist_delta=2.0)
-    return abs(r_a.total - r_b.total) < 1e-9
+def verify_no_future_leakage():
+    s = [0.] * 64
+    n = s.copy()
+    n[60] = .9
+    # The same wall has different consequences before and after a move.
+    return (compute_transition_reward(s, 0, -1, None, n).total == .35 and
+            compute_transition_reward(n, 0, -1, None, s).total == -2.4)
 
 
 if __name__ == "__main__":

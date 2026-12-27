@@ -1,288 +1,278 @@
-#!/usr/bin/env python3
-"""Jev V9 Temporal Offline-RL Training Pipeline (PyTorch — Colab T4 / Local GPU).
-
-Supports:
-  - Encoders: `gru` (GRU), `tcn` (Causal Temporal Conv1D), `mlp` (V8-compatible single-frame residual)
-  - Algorithms: `bc` (Behavior Cloning), `iql` (Implicit Q-Learning), `awr` (Advantage-Weighted Regression),
-                `cql` (Conservative Q-Learning penalty)
-  - Pipeline: Data validation -> Episode slicing -> Episode-level Train/Val/Test isolation ->
-              State normalization -> Hard-sample mining -> Checkpointing -> Candidate export.
-
-SAFETY RULE:
-  Exports ONLY to `ml/artifacts/jev_v9_candidate.json` (NEVER overwrites production weights in
-  `app/src/main/assets/models/jev_traversal_policy.json` without passing Android parity + A/B gates).
-"""
-from __future__ import annotations
-
+"""Train offline V9 candidates. This file never installs a model on Android."""
 import argparse
+import copy
 import json
-import math
 import random
 from pathlib import Path
-from typing import Dict, List, Tuple
 
-try:
-    import numpy as np
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    from torch.utils.data import DataLoader, Dataset
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit(
-        f"PyTorch / NumPy required for GPU training ({exc}). "
-        "Install with `pip install -r ml/requirements.txt` or run on Google Colab."
-    ) from exc
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
 
 from data_validator import validate_and_slice
+from checkpoint import TrainingState, fingerprint
 
-RX_ANCHORS = [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
-LY_ANCHORS = [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0]
-LX_ANCHORS = [-1.0, -0.5, 0.0, 0.5, 1.0]
+BUTTON_BITS = (128, 1, 8, 2)  # RB, A, X, B. RT is the last binary channel.
+AXES = ("rx", "ly", "lx")
+ACT_DIM = 8
+LABELS = ("RB", "A", "X", "B", "RT")
+
+
+def split_groups(groups, seed):
+    groups = sorted(set(groups))
+    if len(groups) < 3:
+        raise ValueError("Need at least 3 independent groups for train/validation/test")
+    random.Random(seed).shuffle(groups)
+    k = max(1, round(0.15 * len(groups)))
+    return {"train": groups[2*k:], "val": groups[:k], "test": groups[k:2*k]}
+
+
+def action(row):
+    return [row[k] for k in AXES] + [float(bool(row["mask"] & bit)) for bit in BUTTON_BITS] + [float(row.get("rt", 0.) >= .5)]
 
 
 class EpisodeWindowDataset(Dataset):
-    """Slices episode trajectories into fixed-length temporal windows without crossing episode boundaries."""
+    """Inputs at t use executed actions only up to t-1. Windows reset at each cut."""
 
-    def __init__(self, episodes: List[List[Dict]], seq_len: int = 8, state_dim: int = 64):
-        self.samples: List[Tuple[np.ndarray, np.ndarray, int, float, float, float, float, float]] = []
+    def __init__(self, episodes, seq_len, gamma, require_terminal=False):
+        self.samples = []
         for ep in episodes:
-            for idx, row in enumerate(ep):
-                s_hist = np.zeros((seq_len, state_dim), dtype=np.float32)
-                a_hist = np.zeros((seq_len, 4), dtype=np.float32)
-                start = max(0, idx - seq_len + 1)
-                window = ep[start : idx + 1]
-                offset = seq_len - len(window)
-                for w_i, item in enumerate(window):
-                    sv = item["s"]
-                    s_hist[offset + w_i, : min(state_dim, len(sv))] = sv[:state_dim]
-                    if w_i > 0:
-                        prev = window[w_i - 1]
-                        a_hist[offset + w_i] = [
-                            float(prev.get("rx", 0.0)),
-                            float(prev.get("ly", 0.0)),
-                            float(prev.get("lx", 0.0)),
-                            float(prev.get("m", prev.get("mode", 0))) / 10.0,
-                        ]
-                mode = int(row.get("m", row.get("mode", 0)))
-                rx = float(row.get("rx", 0.0))
-                ly = float(row.get("ly", -1.0))
-                lx = float(row.get("lx", 0.0))
-                rew = float(row.get("r", 0.0))
-                done = 1.0 if (row.get("terminated") or row.get("d", 0) == 1) else 0.0
-                # Up-weight hard frames (negative reward / wall / water / unstuck)
-                weight = 2.0 if (rew < -0.4 or s_hist[-1, 44] > 0.6 or s_hist[-1, 15] > 0.5) else 1.0
-                self.samples.append((s_hist, a_hist, mode, rx, ly, lx, rew, weight))
+            if require_terminal and not ep[-1]["terminated"]:
+                continue  # no Monte Carlo return for an unfinished episode
+            inputs = np.zeros((len(ep)+1, 64+ACT_DIM), dtype=np.float32)
+            discounted = 0.
+            for i in range(len(ep)-1, -1, -1):
+                row = ep[i]
+                inputs[i,:64] = row["s"]
+                inputs[i+1,64:] = action(row)
+                discounted = row["r"] + gamma*discounted
+                # A rule can change the movement without supplying a matching mode label.
+                mode = row.get("exec_mode", -1 if row.get("overridden") else row["m"])
+                self.samples.append((inputs, i, mode, row["r"], float(row["terminated"]), discounted,
+                                     float("rt" in row)))
+            inputs[-1,:64] = ep[-1]["s2"]
+        self.seq_len = seq_len
 
-    def __len__(self) -> int:
+    def __len__(self):
         return len(self.samples)
 
-    def __getitem__(self, idx: int):
-        s_h, a_h, mode, rx, ly, lx, rew, weight = self.samples[idx]
-        return (
-            torch.from_numpy(s_h),
-            torch.from_numpy(a_h),
-            torch.tensor(mode, dtype=torch.long),
-            torch.tensor(rx, dtype=torch.float32),
-            torch.tensor(ly, dtype=torch.float32),
-            torch.tensor(lx, dtype=torch.float32),
-            torch.tensor(rew, dtype=torch.float32),
-            torch.tensor(weight, dtype=torch.float32),
-        )
+    def __getitem__(self, i):
+        inputs, t, mode, reward, terminal, ret, rt_known = self.samples[i]
+        window = np.zeros((self.seq_len+1, inputs.shape[1]), dtype=np.float32)
+        frames = inputs[max(0,t-self.seq_len+1):t+2]
+        window[-len(frames):] = frames
+        return (torch.from_numpy(window), torch.tensor(mode), torch.from_numpy(inputs[t+1,64:]),
+                torch.tensor([reward, terminal, ret, rt_known], dtype=torch.float32))
 
 
 class JevV9TemporalNet(nn.Module):
-    def __init__(self, state_dim: int = 64, action_hist_dim: int = 4, hidden_dim: int = 192, encoder: str = "gru"):
+    def __init__(self, hidden_dim=192, encoder="gru"):
         super().__init__()
-        self.encoder_type = encoder
-        in_dim = state_dim + action_hist_dim
-        self.in_proj = nn.Linear(in_dim, hidden_dim)
-        self.in_norm = nn.LayerNorm(hidden_dim)
-
+        self.kind = encoder
+        self.input = nn.Sequential(nn.Linear(64+ACT_DIM, hidden_dim), nn.LayerNorm(hidden_dim), nn.SiLU())
         if encoder == "gru":
-            self.temporal = nn.GRU(hidden_dim, hidden_dim, num_layers=1, batch_first=True)
+            self.temporal = nn.GRU(hidden_dim, hidden_dim, batch_first=True)
         elif encoder == "tcn":
             self.temporal = nn.Sequential(
-                nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=2, dilation=1),
-                nn.SiLU(),
-                nn.Conv1d(hidden_dim, hidden_dim, kernel_size=3, padding=4, dilation=2),
-                nn.SiLU(),
-            )
+                nn.ConstantPad1d((2,0), 0.), nn.Conv1d(hidden_dim, hidden_dim, 3), nn.SiLU(),
+                nn.ConstantPad1d((4,0), 0.), nn.Conv1d(hidden_dim, hidden_dim, 3, dilation=2), nn.SiLU())
         else:
             self.temporal = nn.Identity()
+        self.residual = nn.Sequential(nn.Linear(hidden_dim, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
+        self.norm = nn.LayerNorm(hidden_dim)
+        self.mode = nn.Linear(hidden_dim, 11)
+        self.control = nn.Sequential(nn.Linear(hidden_dim+11, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, ACT_DIM))
+        self.value = nn.Linear(hidden_dim, 1)
+        def critic():
+            return nn.Sequential(nn.Linear(hidden_dim+ACT_DIM, hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, 1))
+        self.q1, self.q2 = critic(), critic()
 
-        self.res_fc1 = nn.Linear(hidden_dim, hidden_dim)
-        self.res_fc2 = nn.Linear(hidden_dim, hidden_dim)
-        self.res_norm = nn.LayerNorm(hidden_dim)
+    def forward(self, window):
+        h = self.input(window)
+        if self.kind == "gru":
+            h = self.temporal(h)[0]
+        elif self.kind == "tcn":
+            h = self.temporal(h.transpose(1,2)).transpose(1,2)
+        z = h[:,-1]
+        z = self.norm(z+self.residual(z))
+        mode = self.mode(z)
+        control = self.control(torch.cat([z, mode.softmax(-1)], -1))
+        return z, mode, control[:,:3].tanh(), control[:,3:], self.value(z).squeeze(-1)
 
-        self.head_mode = nn.Linear(hidden_dim, 11)
-        self.head_rx = nn.Linear(hidden_dim, len(RX_ANCHORS))
-        self.head_ly = nn.Linear(hidden_dim, len(LY_ANCHORS))
-        self.head_lx = nn.Linear(hidden_dim, len(LX_ANCHORS))
-        self.head_value = nn.Linear(hidden_dim, 1)
-        self.head_q = nn.Linear(hidden_dim + 3, 1)
-
-    def forward(self, s_hist: torch.Tensor, a_hist: torch.Tensor):
-        x = torch.cat([s_hist, a_hist], dim=-1)
-        h = F.silu(self.in_norm(self.in_proj(x)))
-        if self.encoder_type == "gru":
-            out, _ = self.temporal(h)
-            z = out[:, -1, :]
-        elif self.encoder_type == "tcn":
-            t = self.temporal(h.transpose(1, 2))[:, :, : h.size(1)]
-            z = t[:, :, -1]
-        else:
-            z = h[:, -1, :]
-
-        z = self.res_norm(z + self.res_fc2(F.silu(self.res_fc1(z))))
-        return {
-            "mode_logits": self.head_mode(z),
-            "rx_logits": self.head_rx(z),
-            "ly_logits": self.head_ly(z),
-            "lx_logits": self.head_lx(z),
-            "value": self.head_value(z).squeeze(-1),
-            "latent": z,
-        }
+    def q(self, z, act):
+        x = torch.cat([z, act], -1)
+        return torch.stack([self.q1(x), self.q2(x)], -1).squeeze(1)
 
 
-def expectile_loss(diff: torch.Tensor, tau: float = 0.7) -> torch.Tensor:
-    weight = torch.where(diff > 0, tau, 1.0 - tau)
-    return (weight * (diff ** 2)).mean()
-
-
-def nearest_anchor_idx(val: torch.Tensor, anchors: List[float]) -> torch.Tensor:
-    anc = torch.tensor(anchors, device=val.device, dtype=val.dtype)
-    return torch.argmin(torch.abs(val.unsqueeze(-1) - anc.unsqueeze(0)), dim=-1)
-
-
-def train(args: argparse.Namespace) -> None:
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-
-    cleaned = args.out_dir / "cleaned_replay.jsonl"
-    report = validate_and_slice(args.dataset, clean_out=cleaned)
-    if report["valid_transitions"] == 0:
-        raise SystemExit(f"Dataset {args.dataset} has 0 valid transitions.")
-
-    episodes_by_id: Dict[int, List[Dict]] = {}
-    with cleaned.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            row = json.loads(line)
-            episodes_by_id.setdefault(int(row["episode_id"]), []).append(row)
-
-    ep_list = list(episodes_by_id.values())
-    random.shuffle(ep_list)
-    n_ep = len(ep_list)
-    n_train = max(1, int(n_ep * 0.75))
-    n_val = max(1, int(n_ep * 0.15)) if n_ep >= 3 else 0
-    train_eps = ep_list[:n_train]
-    val_eps = ep_list[n_train : n_train + n_val] or train_eps[:1]
-    test_eps = ep_list[n_train + n_val :] or val_eps
-
-    train_ds = EpisodeWindowDataset(train_eps, seq_len=args.seq_len)
-    val_ds = EpisodeWindowDataset(val_eps, seq_len=args.seq_len)
-    test_ds = EpisodeWindowDataset(test_eps, seq_len=args.seq_len)
-
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = JevV9TemporalNet(hidden_dim=args.hidden_dim, encoder=args.encoder).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-
-    best_val = float("inf")
-    ckpt_path = args.out_dir / f"jev_v9_{args.encoder}_{args.algo}.pt"
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        tr_loss = 0.0
-        for s_h, a_h, mode, rx, ly, lx, rew, sample_w in train_loader:
-            s_h, a_h = s_h.to(device), a_h.to(device)
-            mode, rx, ly, lx = mode.to(device), rx.to(device), ly.to(device), lx.to(device)
-            rew, sample_w = rew.to(device), sample_w.to(device)
-
-            out = model(s_h, a_h)
-            act_vec = torch.stack([rx, ly, lx], dim=-1)
-            q_pred = model.head_q(torch.cat([out["latent"], act_vec], dim=-1)).squeeze(-1)
-
-            # Value / Q learning objective
-            v_loss = expectile_loss(q_pred.detach() - out["value"], tau=0.7)
-            q_loss = F.smooth_l1_loss(q_pred, rew)
-            cql_loss = torch.tensor(0.0, device=device)
-            if args.algo == "cql":
-                rand_act = torch.empty_like(act_vec).uniform_(-1.0, 1.0)
-                q_rand = model.head_q(torch.cat([out["latent"], rand_act], dim=-1)).squeeze(-1)
-                cql_loss = (torch.logsumexp(torch.stack([q_pred, q_rand], dim=-1), dim=-1) - q_pred).mean()
-
-            # Advantage weighting for IQL / AWR vs uniform BC
-            if args.algo in ("iql", "awr"):
-                adv = (q_pred - out["value"]).detach()
-                adv_w = torch.exp(torch.clamp(adv * 2.0, -4.0, 4.0)) * sample_w
-            else:
-                adv_w = sample_w
-
-            loss_mode = (F.cross_entropy(out["mode_logits"], mode.clamp(0, 10), reduction="none") * adv_w).mean()
-            loss_rx = (F.cross_entropy(out["rx_logits"], nearest_anchor_idx(rx, RX_ANCHORS), reduction="none") * adv_w).mean()
-            loss_ly = (F.cross_entropy(out["ly_logits"], nearest_anchor_idx(ly, LY_ANCHORS), reduction="none") * adv_w).mean()
-            loss_lx = (F.cross_entropy(out["lx_logits"], nearest_anchor_idx(lx, LX_ANCHORS), reduction="none") * adv_w).mean()
-
-            loss = loss_mode + loss_rx + loss_ly + 0.5 * loss_lx + 0.5 * (v_loss + q_loss) + 0.1 * cql_loss
-            opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            tr_loss += float(loss.item())
-
-        model.eval()
-        val_loss = 0.0
+def batch_loss(model, target, batch, algo, gamma):
+    x, label, act, info = batch
+    r, terminal, returns, rt_known = info.unbind(-1)
+    z, mode, axes, logits, v = model(x[:,:-1])
+    value_loss = v.new_zeros(())
+    advantage = torch.zeros_like(r)
+    if algo == "awr":
+        advantage = returns-v.detach()
+        value_loss = F.smooth_l1_loss(v, returns)
+    elif algo in ("iql", "cql"):
+        q = model.q(z, act)
         with torch.no_grad():
-            for s_h, a_h, mode, rx, ly, lx, rew, _ in val_loader:
-                s_h, a_h = s_h.to(device), a_h.to(device)
-                out = model(s_h, a_h)
-                val_loss += float(
-                    F.cross_entropy(out["mode_logits"], mode.to(device).clamp(0, 10)).item()
-                    + F.cross_entropy(out["rx_logits"], nearest_anchor_idx(rx.to(device), RX_ANCHORS)).item()
-                )
-        val_loss /= max(1, len(val_loader))
-        if val_loss < best_val:
-            best_val = val_loss
-            torch.save({"state_dict": model.state_dict(), "args": vars(args), "val_loss": best_val}, ckpt_path)
-        print(f"epoch={epoch}/{args.epochs} train_loss={tr_loss/max(1,len(train_loader)):.4f} val_loss={val_loss:.4f}")
-
-    # Export candidate metadata (NEVER overwrite production assets!)
-    candidate_meta = {
-        "version": f"jev_v9_{args.encoder}_{args.algo}_candidate",
-        "encoder": args.encoder,
-        "algo": args.algo,
-        "seq_len": args.seq_len,
-        "hidden_dim": args.hidden_dim,
-        "train_samples": len(train_ds),
-        "val_samples": len(val_ds),
-        "test_samples": len(test_ds),
-        "best_val_loss": round(best_val, 5),
-        "checkpoint": str(ckpt_path),
-        "production_overwrite_blocked": True,
-    }
-    (args.out_dir / "jev_v9_candidate_meta.json").write_text(
-        json.dumps(candidate_meta, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-    print("Saved candidate checkpoint & metadata to", args.out_dir)
+            old_z, _, _, _, _ = target(x[:,:-1])
+            old_q = target.q(old_z, act).amin(-1)
+            next_z, _, next_axes, next_btn, next_v = target(x[:,1:])
+            if algo == "cql":
+                next_act = torch.cat([next_axes, next_btn.sigmoid()], -1)
+                next_v = target.q(next_z, next_act).amin(-1)
+            td = r + gamma * (1-terminal) * next_v
+        diff = old_q - v
+        expectile = torch.where(diff > 0, .7, .3)
+        value_loss = (expectile * diff.square()).mean() + F.smooth_l1_loss(q, td[:,None].expand_as(q))
+        advantage = diff.detach()
+        if algo == "cql":
+            # Sampled conservative Q penalty with an advantage-weighted policy.
+            rand = torch.rand((len(z), 10, ACT_DIM), device=z.device)
+            rand[:,:,:3] = rand[:,:,:3]*2-1
+            rand[:,:,3:] = rand[:,:,3:].round()
+            zr = z[:,None,:].expand(-1,10,-1).reshape(-1,z.size(-1))
+            qr = model.q(zr, rand.flatten(0,1)).reshape(len(z),10,2)
+            value_loss = value_loss + .1*(torch.logsumexp(torch.cat([q[:,None],qr],1),1)-q).mean()
+    weights = (2*advantage).clamp(-4,4).exp()
+    weights = weights / weights.mean().clamp_min(1e-6)
+    mode_loss = F.cross_entropy(mode, label, ignore_index=-1, reduction="none")
+    axes_loss = F.smooth_l1_loss(axes, act[:,:3], reduction="none").mean(-1)
+    btn_loss = F.binary_cross_entropy_with_logits(logits, act[:,3:], reduction="none")
+    buttons = (btn_loss[:,:4].sum(-1)+btn_loss[:,4]*rt_known)/(4+rt_known)
+    return ((mode_loss+axes_loss+buttons)*weights).mean() + .5*value_loss
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Jev V9 Temporal Offline-RL policy.")
-    parser.add_argument("--dataset", type=Path, required=True, help="Input 64D JSONL replay file")
-    parser.add_argument("--encoder", choices=["gru", "tcn", "mlp"], default="gru")
-    parser.add_argument("--algo", choices=["bc", "iql", "awr", "cql"], default="iql")
-    parser.add_argument("--seq-len", type=int, default=8)
-    parser.add_argument("--hidden-dim", type=int, default=192)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--out-dir", type=Path, default=Path("ml/artifacts"))
-    train(parser.parse_args())
+@torch.no_grad()
+def evaluate(model, loader, device):
+    model.eval()
+    n = labeled = correct = bit_hits = bit_count = 0
+    axis_err = torch.zeros(3, device=device)
+    for x, label, act, info in loader:
+        _, mode, axes, btn, _ = model(x[:,:-1].to(device))
+        n += len(x)
+        label = label.to(device)
+        act = act.to(device)
+        labeled += (label >= 0).sum().item()
+        correct += (mode.argmax(-1)==label).sum().item()
+        axis_err += (axes-act[:,:3]).abs().sum(0)
+        hits = (btn>=0) == (act[:,3:]>=.5)
+        bit_hits += hits[:,:4].sum().item() + (hits[:,4].cpu()*info[:,3]).sum().item()
+        bit_count += len(x)*4+info[:,3].sum().item()
+    mae = (axis_err/n).tolist()
+    return {"samples": n, "modes_labeled": labeled, "mode_accuracy": correct/labeled if labeled else None,
+            "axis_mae": dict(zip(AXES, mae)), "button_accuracy": bit_hits/bit_count,
+            "score": sum(mae)/3 + 1-bit_hits/bit_count + (1-correct/labeled if labeled else 0.)}
+
+
+class Export(nn.Module):
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x):
+        _, mode, axes, buttons, _ = self.net(x)
+        return mode.softmax(-1), axes, buttons.sigmoid()
+
+
+def train(args):
+    if min(args.epochs, args.batch_size, args.seq_len, args.hidden_dim) < 1 or not 0 <= args.gamma < 1:
+        raise ValueError("positive sizes and 0 <= gamma < 1 required")
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    random.seed(args.seed)
+    folder = args.out_dir / f"{args.encoder}_{args.algo}_{args.seed}"
+    if (Path(__file__).resolve().parents[1]/"app").resolve() in folder.resolve().parents:
+        raise ValueError("Use an output path outside the Android app")
+    cleaned = folder/"cleaned_replay.jsonl"
+    report = validate_and_slice(args.dataset, cleaned)
+    if not report["is_clean"]:
+        raise ValueError(f"Inspect rejected rows and episode cuts before training: {report}")
+    episodes = {}
+    with cleaned.open(encoding="utf8") as src:
+        for line in src:
+            row = json.loads(line)
+            episodes.setdefault(row["episode_id"], []).append(row)
+    group_key = "route" if args.group_by == "route" else "session"
+    groups = {}
+    for ep in episodes.values():
+        keys = {row.get(group_key) for row in ep}
+        if len(keys) != 1 or not all(isinstance(k,str) and k.strip() for k in keys):
+            raise ValueError(f"Missing or inconsistent {group_key} in episode")
+        groups.setdefault(ep[0][group_key], []).append(ep)
+    split = split_groups(groups, args.seed)
+    loaders = {}
+    for key, ids in split.items():
+        ds = EpisodeWindowDataset([ep for g in ids for ep in groups[g]], args.seq_len, args.gamma,
+                                  require_terminal=args.algo == "awr" and key == "train")
+        if not len(ds):
+            raise ValueError(f"Empty {key} split. AWR requires observed complete episodes.")
+        loaders[key] = DataLoader(ds, batch_size=args.batch_size, shuffle=key == "train")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = JevV9TemporalNet(args.hidden_dim, args.encoder).to(device)
+    target = copy.deepcopy(model).eval().requires_grad_(False)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    state = TrainingState(folder, args, fingerprint([args.dataset]), model, optimizer, target)
+    for epoch in range(state.epoch+1, args.epochs+1):
+        model.train()
+        total = 0.
+        for batch in loaders["train"]:
+            batch = tuple(t.to(device) for t in batch)
+            loss = batch_loss(model, target, batch, args.algo, args.gamma)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite loss")
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            optimizer.step()
+            with torch.no_grad():
+                for old, new in zip(target.parameters(), model.parameters()):
+                    old.lerp_(new, .01)
+            total += loss.item()
+        val = evaluate(model, loaders["val"], device)
+        state.save(epoch, val["score"])
+        print(f"epoch={epoch} loss={total/len(loaders['train']):.5f} val_score={val['score']:.5f}")
+    model.load_state_dict(state.best_weights)
+    torch.save(model.state_dict(), folder/"policy.pt")
+    metrics = {k: evaluate(model, loaders[k], device) for k in ("val","test")}
+    example = next(iter(loaders["test"]))[0][:1,:-1].contiguous()
+    export = Export(model.cpu().eval())
+    compiled = torch.jit.trace(export, example)
+    compiled.save(str(folder/"policy.ts"))
+    replay = torch.jit.load(str(folder/"policy.ts"))
+    with torch.no_grad():
+        outputs = export(example)
+        for expected, actual in zip(outputs, replay(example)):
+            torch.testing.assert_close(expected, actual)
+    meta = {"version":"v9-candidate-1", "config":state.signature, "epochs":args.epochs, "device":str(device),
+            "groups":split, "best_epoch":state.best_epoch, "train_samples":len(loaders["train"].dataset),
+            "metrics":metrics, "input":"[batch, seq_len, 72] left zero-padded, s64 + previous action",
+            "action_order":list(AXES)+list(LABELS), "output":"mode_probs, axes, button_probs",
+            "probe":{"x":example.tolist(),"outputs":[o.tolist() for o in outputs]}}
+    (folder/"metrics.json").write_text(json.dumps(meta, indent=2, allow_nan=False), encoding="utf8")
+    print(folder, metrics["test"])
+    return meta
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--dataset", type=Path, required=True)
+    p.add_argument("--out-dir", type=Path, default=Path("ml/artifacts"))
+    p.add_argument("--encoder", choices=("mlp","gru","tcn"), default="gru")
+    p.add_argument("--algo", choices=("bc","awr","iql","cql"), default="bc")
+    p.add_argument("--group-by", choices=("session","route"), default="session")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seq-len", type=int, default=8)
+    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--hidden-dim", type=int, default=192)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--gamma", type=float, default=.99)
+    p.add_argument("--resume", type=Path)
+    train(p.parse_args())
 
 
 if __name__ == "__main__":

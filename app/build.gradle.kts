@@ -55,6 +55,11 @@ android {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
+            providers.gradleProperty("deviceFrames").orNull?.let { directory ->
+                val frames = rootProject.file(directory)
+                it.systemProperty("deviceFrames", frames.absolutePath)
+                it.inputs.dir(frames)
+            }
             it.systemProperty("runLiveApiTests", System.getProperty("runLiveApiTests") ?: "false")
             it.testLogging {
                 showStandardStreams = true

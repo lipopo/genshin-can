@@ -16,6 +16,8 @@ import kotlinx.coroutines.launch
 import com.teyvat.companion.core.agent.ControlLease
 import com.teyvat.companion.core.agent.ControlLeaseManager
 import com.teyvat.companion.core.agent.MissionOutcome
+import com.teyvat.companion.core.agent.NavigationCoreInput
+import com.teyvat.companion.core.agent.UnifiedNavigationCore
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -181,7 +183,7 @@ object WorkflowBrainRouter {
  * - [GuidedJevNavigator] / [JevTraversalPolicy] (A* road-network + Minimap NCC + Jev v5.3-RL + 3D-CNN)
  */
 class AgentWorkflowBrain(
-    private val executor: ShizukuExecutor,
+    executor: ShizukuExecutor,
     private val featureExtractor: GenshinFrameFeatureExtractor,
     private val traversalPolicyProvider: () -> JevTraversalPolicy,
     private val visual3dNetProvider: () -> TinyVisualTraversabilityNet?,
@@ -190,6 +192,7 @@ class AgentWorkflowBrain(
     private val genshinPackageProvider: () -> String = { "com.miHoYo.Yuanshen" },
     private val leaseManager: ControlLeaseManager = com.teyvat.companion.core.agent.AgentControlHub.leaseManager
 ) {
+    private val executor = SessionGamepad(executor, leaseManager)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateClassifier = GenshinScreenStateClassifier()
     private val combatSpecialist = JevCombatSpecialist()
@@ -200,7 +203,7 @@ class AgentWorkflowBrain(
     private var screenWidth = 2560
     private var screenHeight = 1600
     private val uiSpecialist = UiInteractionSpecialist(
-        executor = executor,
+        executor = this.executor,
         screenWidthProvider = { screenWidth },
         screenHeightProvider = { screenHeight }
     )
@@ -280,7 +283,7 @@ class AgentWorkflowBrain(
             recentLogs = appendLog(_snapshot.value.recentLogs, "▶ 启动「${mission.labelZh}」")
         )
 
-        activeJob = scope.launch {
+        activeJob = scope.launch(InputSession(lease, genshinPackageProvider())) {
             try {
                 runWorkflowPipeline(
                     lease = lease,
@@ -304,7 +307,7 @@ class AgentWorkflowBrain(
                     outcome = MissionOutcome.FAILED
                 )
             } finally {
-                leaseManager.release(lease)
+                executor.finish(lease)
             }
         }
     }
@@ -325,7 +328,7 @@ class AgentWorkflowBrain(
         val status = executor.refreshStatus()
         if (!status.isReady) {
             markStep("bootstrap", WorkflowStepStatus.FAILED, "Shizuku 未就绪")
-            finishWorkflow("Shizuku 未授权或未运行，请先开启 Shizuku")
+            finishWorkflow("Shizuku 未授权或未运行，请先开启 Shizuku", MissionOutcome.BLOCKED)
             return
         }
 
@@ -375,7 +378,7 @@ class AgentWorkflowBrain(
         }
         if (entryReadySnap == null) {
             markStep("clear_entry", WorkflowStepStatus.FAILED, "多次尝试后仍未进入大世界")
-            finishWorkflow("未能进入原神大世界，请检查登录状态或网络连接")
+            finishWorkflow("未能进入原神大世界，请检查登录状态或网络连接", MissionOutcome.FAILED)
             return
         }
         markStep("clear_entry", WorkflowStepStatus.DONE, "已进入大世界 (${entryReadySnap.controlMode.labelZh})")
@@ -406,7 +409,7 @@ class AgentWorkflowBrain(
         markStep("verify_ctrl", WorkflowStepStatus.DONE, ctrlNote)
 
         if (mission == AgentMissionType.SWITCH_TO_GAMEPAD) {
-            finishWorkflow("环境自检完成：$ctrlNote")
+            finishWorkflow("环境自检完成：$ctrlNote", if (gamepadOk && verifiedSnap.isGamepadReady) MissionOutcome.SUCCESS else MissionOutcome.BLOCKED)
             return
         }
 
@@ -433,7 +436,8 @@ class AgentWorkflowBrain(
         // STEP 5: Main Autonomous Execution Loop (Brain + Specialists + Preemption)
         // =========================================================================
         markStep("main_loop", WorkflowStepStatus.RUNNING, "进入实时监控 + 多专家协同执行")
-        val policy = traversalPolicyProvider()
+        val navigationCore = UnifiedNavigationCore(traversalPolicyProvider())
+        val liveSession = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
         val visual3d = visual3dNetProvider()
         val planner = navPlannerProvider()
         val localizer = minimapLocalizerProvider()
@@ -452,7 +456,6 @@ class AgentWorkflowBrain(
         var prevHeadingRad: Double? = null
         var cruiseLocked = false
         var cruiseLockTicks = 0
-        var escapedSinceLastLog = false
 
         // Live 64D RL Experience Replay Logger (continuously collects real-device 64D transitions while running!)
         val replayLogger = JevRlReplayLogger(JevRlReplayLogger.DEFAULT_REPLAY_64D_PATH).also { it.open() }
@@ -475,6 +478,7 @@ class AgentWorkflowBrain(
         var lowMotionTicks = 0
         var consecutiveBlockedTicks = 0
         var lowNccStreak = 0
+        var lastTrustedFixTick = -1
         var lastGpsMoveTick = 0
         var lastMovedX = 0f
         var lastMovedY = 0f
@@ -482,20 +486,22 @@ class AgentWorkflowBrain(
         var lastEscapePos: Pair<Float, Float>? = null
         var lastEscapeTick = -99
 
-        var verifiedGamepadOnce = verifiedSnap.isGamepadReady || gamepadOk
         var cachedForeground = true
         var lastForegroundCheckTick = 0
         var tick = 0
         var finalOutcome = MissionOutcome.TIMEOUT
-        var lastLoggedFeatures: GenshinFrameFeatures? = null
         val liveMapId = savedPrior?.mapId ?: 2
         val liveLayer = savedPrior?.layer ?: 0
         val liveZ = savedPrior?.z ?: 0
         try {
         while (activeJob?.isActive == true && leaseManager.isValid(lease) && tick < maxTicks) {
             tick++
+            liveSession.beginFrame()
+            val observedAt = System.currentTimeMillis()
             val frameBytes = captureJpegBytes()
             if (frameBytes == null) {
+                replayLogger.discardPending()
+                navigationCore.reset()
                 // P0-7 Fix: immediately neutralize gamepad on capture failure so stale sticks never keep pushing!
                 runCatching { executor.gamepadReset() }
                 delay(400L)
@@ -503,6 +509,8 @@ class AgentWorkflowBrain(
             }
             val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
             if (bmp == null) {
+                replayLogger.discardPending()
+                navigationCore.reset()
                 runCatching { executor.gamepadReset() }
                 delay(350L)
                 continue
@@ -513,33 +521,25 @@ class AgentWorkflowBrain(
                     lastForegroundCheckTick = tick
                 }
                 val snap = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
-                if (snap.isGamepadReady) verifiedGamepadOnce = true
+                liveSession.snapshot = snap
+                liveSession.navigation = snap.isPlayable
                 _snapshot.value = _snapshot.value.copy(
-                    screenState = if (verifiedGamepadOnce && snap.state == GenshinScreenState.OPEN_WORLD_TOUCH) {
-                        GenshinScreenState.OPEN_WORLD_GAMEPAD
-                    } else snap.state,
-                    controlMode = if (verifiedGamepadOnce && snap.isPlayable) {
-                        GenshinControlMode.XBOX_GAMEPAD
-                    } else snap.controlMode,
-                    ticksExecuted = tick
+                    screenState = snap.state, controlMode = snap.controlMode, ticksExecuted = tick
                 )
-
-                // Once Xbox Gamepad mode is verified in Step 3, never falsely trigger Touch->Gamepad
-                // switching mid-run when Paimon border cutscenes / dusk / climbing dim the HUD!
-                val effectiveSnap = if (verifiedGamepadOnce && snap.state == GenshinScreenState.OPEN_WORLD_TOUCH) {
-                    snap.copy(
-                        state = GenshinScreenState.OPEN_WORLD_GAMEPAD,
-                        controlMode = GenshinControlMode.XBOX_GAMEPAD
-                    )
-                } else snap
-
                 val route = WorkflowBrainRouter.decideRoute(
-                    snapshot = effectiveSnap,
+                    snapshot = snap,
                     mission = mission,
                     autoCombatEnabled = _snapshot.value.autoCombatEnabled,
                     autoLootEnabled = _snapshot.value.autoLootEnabled
                 )
 
+                if (route != WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP) {
+                    replayLogger.discardPending()
+                    navigationCore.reset()
+                    cruiseLockTicks = 0
+                    prevLy = 0f
+                    prevRx = 0f
+                }
                 when (route) {
                     WorkflowBrainRouter.RouteAction.WAIT_RECONNECT_OR_LOAD -> {
                         executor.gamepadReset()
@@ -640,6 +640,13 @@ class AgentWorkflowBrain(
                             prevLy = prevLy,
                             prevRx = prevRx
                         )
+                        if (!rawFeat.isOpenWorld || !snap.isGamepadReady || snap.confidence < 0.45f) {
+                            executor.gamepadReset()
+                            replayLogger.discardPending()
+                            navigationCore.reset()
+                            delay(220L)
+                            continue
+                        }
                         val headingRadNow = kotlin.math.atan2(rawFeat.headingSin.toDouble(), rawFeat.headingCos.toDouble())
                         if (localizer != null && (tick - lastGpsTick >= 6 || !hasGps)) {
                             // Always prefer local match around known prior (or persisted lastVerifiedPos) first,
@@ -679,11 +686,12 @@ class AgentWorkflowBrain(
                                     fix.ncc >= 0.82f
                                 }
                             )
-                            if (validFix && fix != null) {
+                            if (validFix) {
                                 lowNccStreak = if (fix.ncc < 0.48f) lowNccStreak + 1 else 0
                                 liveX = fix.pos.x
                                 liveY = fix.pos.y
                                 hasGps = true
+                                lastTrustedFixTick = tick
                                 forceNextGlobalSnap = false
                                 lastGpsTick = tick
                                 if (kotlin.math.hypot((liveX - lastMovedX).toDouble(), (liveY - lastMovedY).toDouble()) >= 14.0 || lastGpsMoveTick == 0) {
@@ -718,19 +726,29 @@ class AgentWorkflowBrain(
                                         targetPos = NavPoint(targetX, targetY),
                                         targetLabel = targetName,
                                         steepCliffCells = softCliffCells.toSet(),
+                                        allowTeleport = !noTeleportOverland,
                                         teleportThresholdUnits = if (noTeleportOverland) 1_000_000f else TeyvatNavigationPlanner.DEFAULT_TELEPORT_THRESHOLD_UNITS
                                     )
+                                    if (!plan.isFeasible) {
+                                        finishWorkflow(plan.infeasibleReason ?: "不可达的目的地", MissionOutcome.BLOCKED)
+                                        return
+                                    }
                                     waypoints = plan.waypoints
                                     wpIdx = 0
                                     logLine("🗺 A* 规划完成：${waypoints.size} 航点 -> $targetName (距目标 $remDist)")
                                 }
                                 // Check arrival!
-                                if (remDist <= 28) {
+                                val distance = NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY))
+                                if (distance <= GuidedJevNavigator.ARRIVAL_RADIUS_UNITS) {
                                     executor.gamepadReset()
                                     logLine("🎉 已抵达目的地：$targetName ($liveX, $liveY)!")
                                     if (mission == AgentMissionType.SMART_NAVIGATE || mission == AgentMissionType.DAILY_FULL_ROUTINE) {
                                         markStep("main_loop", WorkflowStepStatus.DONE, "已抵达 $targetName")
-                                        finishWorkflow("🎉 已纯徒步自主抵达 $targetName (${liveX.toInt()}, ${liveY.toInt()})！")
+                                        replayLogger.finishEpisode(
+                                            rawFeat.toFloatArray(), NavPoint(liveX, liveY), distance, rawFeat,
+                                            terrainGrid, true, false, EpisodeTerminationReason.NATURAL_TERMINATION, observedAt
+                                        )
+                                        finishWorkflow("已抵达 $targetName ($liveX, $liveY)", MissionOutcome.SUCCESS)
                                         return
                                     }
                                 }
@@ -743,6 +761,19 @@ class AgentWorkflowBrain(
                                     logLine("📡 GPS 连续失锁，触发全图重定位校准")
                                 }
                             }
+                        }
+
+                        // Do not drive from the hard-coded initial position or a stale localization.
+                        if (!hasGps || tick - lastTrustedFixTick > 12) {
+                            replayLogger.discardPending()
+                            navigationCore.reset()
+                            executor.gamepadReset()
+                            prevLy = 0f
+                            prevRx = 0f
+                            hasGps = false
+                            _snapshot.value = _snapshot.value.copy(statusLine = "等待小地图定位，已暂停移动")
+                            delay(350L)
+                            continue
                         }
 
                         // Advance waypoint pointer (allow lookahead skip if already closer to wpIdx+1)
@@ -810,12 +841,16 @@ class AgentWorkflowBrain(
                         val visualStagnant = lowMotionTicks >= 12 || consecutiveBlockedTicks >= 8
                         val loopStagnant = hasGps && recentCells90.size >= 45 && localRevisitDensity >= 0.68f && netProgress10sNorm <= 0.08f
                         val gpsNoProgressStagnant = hasGps && lastGpsMoveTick > 0 && (tick - lastGpsMoveTick) >= 32
-                        val isStagnant = wallFollowTicksLeft == 0 &&
+                        val isStagnant = !rawFeat.isAirborne && !rawFeat.isGliding && !rawFeat.isDiving && wallFollowTicksLeft == 0 &&
                             (tick - lastEscapeTick) >= 18 &&
                             !(rawFeat.isClimbing && rawFeat.motionFlow >= 0.12f && climbTicks < 10 && rawFeat.v8.staminaClimbFeasible >= 0.30f) &&
                             (gpsStagnant || visualStagnant || loopStagnant || gpsNoProgressStagnant)
 
                         if (isStagnant) {
+                            navigationCore.reset()
+                            replayLogger.discardPending()
+                            prevLy = 0f
+                            prevRx = 0f
                             lowMotionTicks = 0
                             lastGpsMoveTick = tick
                             lastEscapeTick = tick
@@ -901,7 +936,6 @@ class AgentWorkflowBrain(
                             waypoints = emptyList() // force clean replan after escape
                             cruiseLocked = false
                             cruiseLockTicks = 0
-                            escapedSinceLastLog = true
                             continue
                         }
 
@@ -972,276 +1006,30 @@ class AgentWorkflowBrain(
                             localRevisitDensity = localRevisitDensity,
                             netProgress10sNorm = netProgress10sNorm
                         )
-                        val bearingDeg = fusedFeat.targetBearingNorm * 180f
-                        // PD-damped bearing steering with deadband (eliminates S-curve overshoot!)
-                        val bearingSteer = if (kotlin.math.abs(bearingDeg) <= 7f) {
-                            0f
-                        } else {
-                            ((bearingDeg / 56f) - (yawRateDeg / 95f)).coerceIn(-0.90f, 0.90f)
-                        }
-                        val decision = policy.decide(fusedFeat)
-
-                        // Update ALIGN <-> CRUISE_LOCK hysteresis state machine:
-                        // Once aligned (<= 12°) with clear road & no water/wall/sharp turn ahead, LOCK rx=0
-                        // and sprint straight until bearing drifts > 22° or hazard/turn appears!
-                        val onOfficialRoad = hasGps && !rawFeat.isSwimming && (
-                            terrainGrid?.isRoadAt(liveX, liveY) == true ||
-                                waypoints.getOrNull(wpIdx)?.hint == WaypointTraversalHint.ROAD_FOLLOW
+                        val position = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ)
+                        val target = NavPoint(targetX, targetY)
+                        val core = navigationCore.decide(
+                            NavigationCoreInput(
+                                features = fusedFeat, pred3d = pred3d, pos = position, targetPos = target,
+                                waypoints = waypoints, waypointIndex = wpIdx, terrainGrid = terrainGrid.takeIf { hasGps },
+                                headingRad = headingRadNow, yawRateDeg = yawRateDeg,
+                                consecutiveBlockedTicks = consecutiveBlockedTicks, localRevisitDensity = localRevisitDensity,
+                                climbTicks = climbTicks, swimTicks = swimTicks, wallFollowTicksLeft = wallFollowTicksLeft,
+                                desiredBearingRad = desiredBearingRad,
+                                canLock = hasGps && navOverrideTag == null && pursuit.distToLookahead >= 20f
                             )
-                        val nearBridgeWater = pred3d != null && pred3d.waterAheadRisk >= 0.35f
-                        val hardWallAhead = fusedFeat.v8.wallAheadImmediate >= 0.68f || consecutiveBlockedTicks >= 3
-                        val lowStamWaterBlock = !fusedFeat.isSwimming && fusedFeat.v8.waterEntryRisk >= 0.45f && fusedFeat.staminaRatio < 0.58f
-                        val canCruiseLock = hasGps &&
-                            navOverrideTag == null &&
-                            !fusedFeat.isSwimming &&
-                            !fusedFeat.isClimbing &&
-                            !fusedFeat.isAirborne &&
-                            !fusedFeat.isGliding &&
-                            !hardWallAhead &&
-                            !lowStamWaterBlock &&
-                            (pred3d == null || (pred3d.deadWallRisk < 0.45f && pred3d.waterAheadRisk < 0.50f)) &&
-                            (onOfficialRoad || gridLookahead.aheadWater < 0.45f) &&
-                            kotlin.math.abs(pursuit.nextTurnAngleNorm) < 0.45f &&
-                            pursuit.distToLookahead >= 20f
-                        cruiseLocked = when {
-                            !canCruiseLock -> false
-                            cruiseLocked -> kotlin.math.abs(bearingDeg) <= 22f
-                            else -> kotlin.math.abs(bearingDeg) <= 12f
-                        }
-                        if (cruiseLocked) cruiseLockTicks++ else cruiseLockTicks = 0
-
-                        // 5. Tactical Arbitration: Hard Physical Safety Gates (Stamina / Wall-Stop / Swim-Gate) + Jev RL
-                        var finalLx = decision.lx
-                        var finalLy = decision.ly
-                        var finalRx = decision.rx
-                        var finalMask = decision.nativeButtonsMask
-                        var finalRt = decision.nativeRtTrigger
-                        var modeNote = navOverrideTag ?: decision.mode.zhLabel
-
-                        val prefAz = (bearingDeg / 55f).coerceIn(-1f, 1f)
-                        val flankPolarity = (
-                            (fusedFeat.v8.cnnLeftMinusRightOpen * 0.50f) +
-                                ((fusedFeat.v8.closeWallLeft - fusedFeat.v8.closeWallRight) * 0.35f) +
-                                ((gridLookahead.rightSafe - gridLookahead.leftSafe) * 0.45f)
-                            )
-                        val bestOpenSideDir = if (kotlin.math.abs(flankPolarity) >= 0.08f) {
-                            if (flankPolarity >= 0f) 0.85f else -0.85f
-                        } else if (bearingSteer >= 0f) 0.80f else -0.80f
-
-                        when {
-                            // A. Swimming safety: swim steadily toward nearest gentle grass beach (NEVER sprint-swim
-                            // and NEVER nose-ram sheer stone walls / wooden bridge pilings!)
-                            fusedFeat.isSwimming -> {
-                                val wallBlockingSwim = fusedFeat.v8.wallAheadImmediate >= 0.55f || (pred3d != null && pred3d.deadWallRisk >= 0.42f)
-                                val swimOpenSteer = pred3d?.bestCorridorSteerNorm(prefAz) ?: bestOpenSideDir
-                                finalLx = 0f
-                                finalLy = if (kotlin.math.abs(bearingDeg) > 70f) 0.15f else -1f
-                                finalRx = if (wallBlockingSwim) {
-                                    (0.40f * bearingSteer + 0.60f * swimOpenSteer).coerceIn(-0.95f, 0.95f)
-                                } else {
-                                    bearingSteer
-                                }
-                                finalMask = 0
-                                finalRt = 0f
-                                modeNote = if (wallBlockingSwim) {
-                                    "水域避石壁绕岸(体${(fusedFeat.staminaRatio * 100).toInt()}%)"
-                                } else {
-                                    navOverrideTag ?: "稳速寻岸(体${(fusedFeat.staminaRatio * 100).toInt()}%)"
-                                }
-                            }
-                            // A2. HARD STAMINA-WATER GATE: NEVER walk into water with insufficient stamina (< 58%)!
-                            // Pivot in place toward dry shore instead of blindly backing up into pond behind!
-                            lowStamWaterBlock -> {
-                                val dryRad = if (hasGps) terrainGrid?.bearingToNearestDryLand(liveX, liveY) else null
-                                val drySteer = if (dryRad != null) {
-                                    var d = dryRad - headingRadNow
-                                    while (d > Math.PI) d -= 2.0 * Math.PI
-                                    while (d < -Math.PI) d += 2.0 * Math.PI
-                                    (Math.toDegrees(d).toFloat() / 50f).coerceIn(-0.90f, 0.90f)
-                                } else bestOpenSideDir
-                                finalLx = 0f
-                                finalLy = if (kotlin.math.abs(drySteer) < 0.35f) -0.45f else 0.0f
-                                finalRx = drySteer
-                                finalMask = 0
-                                finalRt = 0f
-                                modeNote = "低体禁水(${(fusedFeat.staminaRatio * 100).toInt()}%):原地转向干岸"
-                            }
-                            // C. Climbing safety: stamina-feasibility check! Abort immediately if stamina < 32% OR tall un-climbable cliff!
-                            fusedFeat.isClimbing -> {
-                                val cannotSummit = fusedFeat.staminaRatio < 0.32f ||
-                                    fusedFeat.v8.staminaClimbFeasible < 0.25f ||
-                                    climbTicks >= 12 ||
-                                    navOverrideTag != null
-                                if (cannotSummit) {
-                                    val detachSteer = bestOpenSideDir
-                                    finalLx = detachSteer.coerceIn(-0.8f, 0.8f)
-                                    finalLy = 0.85f
-                                    finalRx = (detachSteer * 0.92f).coerceIn(-0.95f, 0.95f)
-                                    finalMask = UhidVirtualGamepad.BTN_B
-                                    finalRt = 0f
-                                    climbTicks = 0
-                                    modeNote = if (fusedFeat.staminaRatio < 0.32f) {
-                                        "攀爬低体(${(fusedFeat.staminaRatio * 100).toInt()}%)安全松手"
-                                    } else {
-                                        "高崖体力不足(可行${(fusedFeat.v8.staminaClimbFeasible * 100).toInt()}%)主动撤离"
-                                    }
-                                } else {
-                                    finalLx = 0f
-                                    finalLy = -1f
-                                    finalRx = (bearingSteer * 0.45f).coerceIn(-0.55f, 0.55f)
-                                    finalMask = 0
-                                    finalRt = 0f
-                                    modeNote = "矮崖攀爬登顶(体${(fusedFeat.staminaRatio * 100).toInt()}%)"
-                                }
-                            }
-                            // B. Active escape override (NEVER push straight into a close wall during escape either!)
-                            navOverrideTag != null -> {
-                                val cnnSteer = pred3d?.bestCorridorSteerNorm(prefAz) ?: bestOpenSideDir
-                                if (hardWallAhead) {
-                                    finalLx = 0f
-                                    finalLy = if (fusedFeat.minimapWater > 0.35f) 0.0f else 0.30f
-                                    finalRx = bestOpenSideDir
-                                    finalMask = 0
-                                    finalRt = 0f
-                                    modeNote = "脱困遇墙急停转向"
-                                } else if (kotlin.math.abs(bearingDeg) > 65f) {
-                                    finalLx = 0f
-                                    finalLy = 0.0f // pivot in place — never back into pond!
-                                    finalRx = bearingSteer.coerceIn(-0.95f, 0.95f)
-                                    finalMask = 0
-                                    finalRt = 0f
-                                } else {
-                                    finalLx = 0f
-                                    finalLy = -1f
-                                    finalRx = (0.82f * bearingSteer + 0.18f * cnnSteer).coerceIn(-0.95f, 0.95f)
-                                    finalMask = if (fusedFeat.staminaRatio > 0.38f && kotlin.math.abs(bearingDeg) < 42f) {
-                                        UhidVirtualGamepad.BTN_RB
-                                    } else 0
-                                    finalRt = 0f
-                                }
-                            }
-                            // D. Gliding safety: NEVER tap A while gliding, smooth bearing turn!
-                            fusedFeat.isGliding -> {
-                                finalLx = 0f
-                                finalLy = -1f
-                                finalRx = if (kotlin.math.abs(bearingDeg) <= 10f) 0f else (0.70f * bearingSteer + 0.30f * decision.rx).coerceIn(-0.75f, 0.75f)
-                                finalMask = 0
-                                finalRt = 0f
-                            }
-                            // E. Airborne safety: immediately deploy glider!
-                            fusedFeat.isAirborne -> {
-                                finalLx = 0f
-                                finalLy = -0.8f
-                                finalRx = bearingSteer * 0.4f
-                                finalMask = UhidVirtualGamepad.BTN_A
-                                finalRt = 0f
-                                modeNote = "腾空自动开翼"
-                            }
-                            // E2. HARD WALL / DOOR / WINDOW BRAKE: Stop ramming forward immediately and pivot toward open flank!
-                            hardWallAhead -> {
-                                finalLx = (bestOpenSideDir * 0.35f).coerceIn(-0.5f, 0.5f)
-                                finalLy = if (consecutiveBlockedTicks >= 3 || fusedFeat.v8.wallAheadImmediate >= 0.80f) 0.40f else 0.10f
-                                finalRx = bestOpenSideDir
-                                finalMask = 0
-                                finalRt = 0f
-                                modeNote = "近墙/门窗急停转向(${if (bestOpenSideDir < 0) "左撤" else "右撤"} 墙=${(fusedFeat.v8.wallAheadImmediate * 100).toInt()}%)"
-                            }
-                            // F. Proactive water-ahead avoidance (3D-CNN visual OR directional nav-grid water ahead when off-road!)
-                            !onOfficialRoad && ((pred3d != null && pred3d.waterAheadRisk >= 0.52f) || gridLookahead.aheadWater >= 0.50f) -> {
-                                val openSteer = pred3d?.bestCorridorSteerNorm(prefAz) ?: 0f
-                                val gridDir = if (gridLookahead.leftSafe >= gridLookahead.rightSafe) -0.80f else 0.80f
-                                val avoidDir = if (kotlin.math.abs(openSteer) >= 0.25f) openSteer else gridDir
-                                finalLx = 0f
-                                finalLy = 0.05f // brake before shoreline while turning onto dry path!
-                                finalRx = (avoidDir * 0.88f).coerceIn(-0.92f, 0.92f)
-                                finalMask = 0
-                                finalRt = 0f
-                                modeNote = "前瞻避水转向(水险${((pred3d?.waterAheadRisk ?: gridLookahead.aheadWater) * 100).toInt()}%)"
-                            }
-                            // F2. Moderate dead-wall ahead -> slow down & steer smoothly into Soft-Centroid open corridor!
-                            pred3d != null && pred3d.deadWallRisk >= 0.48f -> {
-                                val openSteer = pred3d.bestCorridorSteerNorm(prefAz)
-                                finalLx = 0f
-                                finalRx = (0.72f * openSteer + 0.28f * bearingSteer).coerceIn(-0.90f, 0.90f)
-                                finalLy = if (pred3d.groundWalkable >= 0.50f && pred3d.deadWallRisk < 0.62f) -0.45f else 0.10f
-                                finalMask = 0
-                                finalRt = 0f
-                                modeNote = "3D视觉避墙减速(${if (openSteer < 0) "偏左" else "偏右"})"
-                            }
-                            // G0. CRUISE_LOCK: Aligned on clear path -> ZERO camera wobble (rx = 0f), full-speed straight sprint!
-                            cruiseLocked -> {
-                                finalLx = 0f
-                                finalLy = -1f
-                                finalRx = 0f
-                                finalMask = if (fusedFeat.staminaRatio > 0.35f && !nearBridgeWater) {
-                                    UhidVirtualGamepad.BTN_RB
-                                } else 0
-                                finalRt = 0f
-                                modeNote = if (nearBridgeWater) {
-                                    "稳步锁航过桥(${cruiseLockTicks}步)"
-                                } else {
-                                    "锁航直冲(${cruiseLockTicks}步 偏${bearingDeg.toInt()}° 体${(fusedFeat.staminaRatio * 100).toInt()}%)"
-                                }
-                            }
-                            // G. Official Road / Narrow Bridge Alignment (PD-damped smooth alignment, zero S-curve wobble!)
-                            onOfficialRoad -> {
-                                val cnnSteer = pred3d?.bestCorridorSteerNorm(prefAz) ?: 0f
-                                val cnnWeight = if (nearBridgeWater) 0.0f else 0.10f
-                                finalLx = 0f
-                                finalLy = if (kotlin.math.abs(bearingDeg) > 55f) -0.35f else -1f
-                                finalRx = ((1f - cnnWeight) * bearingSteer + cnnWeight * cnnSteer).coerceIn(-0.85f, 0.85f)
-                                finalMask = if (fusedFeat.staminaRatio > 0.35f && kotlin.math.abs(bearingDeg) < 24f && !nearBridgeWater) {
-                                    UhidVirtualGamepad.BTN_RB
-                                } else 0
-                                finalRt = 0f
-                                modeNote = if (nearBridgeWater) {
-                                    "稳步过桥对准(偏${bearingDeg.toInt()}°)"
-                                } else {
-                                    "官道对准(${bearingDeg.toInt()}° 体${(fusedFeat.staminaRatio * 100).toInt()}%)"
-                                }
-                            }
-                            // H. General open-ground Jev RL with PD-damped bearing assist & stamina reserve!
-                            else -> {
-                                if (kotlin.math.abs(bearingDeg) > 18f) {
-                                    finalRx = (0.65f * bearingSteer + 0.35f * decision.rx).coerceIn(-0.85f, 0.85f)
-                                } else if (kotlin.math.abs(bearingDeg) <= 10f && kotlin.math.abs(decision.rx) < 0.28f) {
-                                    finalRx = 0f
-                                }
-                                if (fusedFeat.staminaRatio < 0.35f) {
-                                    finalMask = finalMask and UhidVirtualGamepad.BTN_RB.inv()
-                                }
-                                finalMask = finalMask and UhidVirtualGamepad.BTN_B.inv()
-                                if (decision.mode == TacticalMode.DIVE_UNDERWATER && (!hasGps || liveX > -2400f)) {
-                                    finalMask = finalMask and UhidVirtualGamepad.BTN_LB.inv()
-                                    modeNote = "巡航奔跑(屏蔽非枫丹潜水)"
-                                }
-                            }
-                        }
-
-                        if (hasGps) {
-                            lastLoggedFeatures = fusedFeat
-                            val remDistFloat = kotlin.math.hypot((targetX - liveX).toDouble(), (targetY - liveY).toDouble()).toFloat()
-                            val curNavPos = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ)
-                            replayLogger.recordStep(
-                                stateVec = fusedFeat.toFloatArray(),
-                                decision = decision,
-                                outRx = finalRx,
-                                outLy = finalLy,
-                                outMask = finalMask,
-                                estPos = curNavPos,
-                                distToGoal = remDistFloat,
-                                features = fusedFeat,
-                                terrainGrid = terrainGrid,
-                                triggeredUnstuck = escapedSinceLastLog,
-                                done = false,
-                                outLx = finalLx,
-                                sessionId = lease.leaseId,
-                                specialistId = "traversal_jev",
-                                overriddenByRules = (finalRx != decision.rx || finalLy != decision.ly || finalMask != decision.nativeButtonsMask)
-                            )
-                            escapedSinceLastLog = false
-                        }
-
+                        )
+                        val decision = core.rawPolicyDecision
+                        val bearingDeg = core.bearingDeg
+                        val modeNote = navOverrideTag ?: core.modeNote
+                        cruiseLocked = core.cruiseLocked
+                        cruiseLockTicks = if (cruiseLocked) cruiseLockTicks + 1 else 0
+                        val action = core.arbitratedProposal
+                        val finalRx = action.rx
+                        val finalLx = action.lx
+                        val finalLy = action.ly
+                        val finalMask = action.buttonsMask
+                        val finalRt = action.rt
                         _snapshot.value = _snapshot.value.copy(
                             specialist = ActiveSpecialist.TRAVERSAL_JEV,
                             statusLine = "跑图：$modeNote | 姿态=${fusedFeat.postureLabel}",
@@ -1270,6 +1058,15 @@ class AgentWorkflowBrain(
                             bearingDeg = bearingDeg,
                             useShortTurnPulse = useShortTurnPulse
                         )
+                        if (hasGps) {
+                            replayLogger.recordStep(
+                                stateVec = core.policyInput.toFloatArray(), decision = decision,
+                                outRx = finalRx, outLy = finalLy, outMask = finalMask, outLx = finalLx, outRt = finalRt,
+                                estPos = position, distToGoal = position.distanceTo(target), features = core.policyInput,
+                                terrainGrid = terrainGrid, sessionId = lease.leaseId, specialistId = "traversal_jev",
+                                overriddenByRules = core.overriddenByRules, obsTimestampMs = observedAt
+                            )
+                        } else replayLogger.discardPending()
                         prevLy = finalLy
                         prevRx = if (useShortTurnPulse) finalRx * 0.4f else finalRx
                     }
@@ -1298,27 +1095,7 @@ class AgentWorkflowBrain(
             }
         }
         } finally {
-            val termFeat = lastLoggedFeatures
-            if (termFeat != null && hasGps) {
-                val remDist = kotlin.math.hypot((targetX - liveX).toDouble(), (targetY - liveY).toDouble()).toFloat()
-                val cancelled = !leaseManager.isValid(lease) || activeJob?.isActive != true
-                val reason = when {
-                    cancelled -> EpisodeTerminationReason.USER_CANCELLED
-                    remDist <= 28f -> EpisodeTerminationReason.NATURAL_TERMINATION
-                    tick >= maxTicks -> EpisodeTerminationReason.TIMEOUT_TRUNCATED
-                    else -> EpisodeTerminationReason.ENV_ANOMALY
-                }
-                replayLogger.finishEpisode(
-                    terminalStateVec = termFeat.toFloatArray(),
-                    terminalPos = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ),
-                    terminalDistToGoal = remDist,
-                    terminalFeatures = termFeat,
-                    terrainGrid = terrainGrid,
-                    terminated = reason == EpisodeTerminationReason.NATURAL_TERMINATION,
-                    truncated = reason == EpisodeTerminationReason.TIMEOUT_TRUNCATED || reason == EpisodeTerminationReason.USER_CANCELLED,
-                    reason = reason
-                )
-            }
+            // No next observation on interruption. Never fabricate a terminal self-loop.
             replayLogger.close()
             runCatching { executor.gamepadReset() }
         }
@@ -1339,82 +1116,16 @@ class AgentWorkflowBrain(
     }
 
     private suspend fun performPhysicalUnstick(rawFeat: GenshinFrameFeatures, escapeCountInSpot: Int) {
-        if (rawFeat.isClimbing && !rawFeat.isSwimming) {
+        // Recover one beat at a time and observe again before deciding another move.
+        if (rawFeat.isClimbing) {
             executor.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_B)
             delay(160L)
-            executor.gamepadReset()
-            delay(400L)
+        } else {
+            val side = if (escapeCountInSpot % 2 == 1) 1f else -1f
+            executor.gamepadSetState(lx = side * 0.7f, ly = 0.6f, rx = side * 0.45f)
+            delay(420L)
         }
-        if (!rawFeat.isSwimming) {
-            val strafeSign = if (escapeCountInSpot % 2 == 1) 1f else -1f
-            when {
-                escapeCountInSpot <= 2 -> {
-                    logLine("↩ 障碍脱困(#$escapeCountInSpot)：后退 + 侧移跳跃脱离栅栏/屋檐/树干")
-                    executor.gamepadSetState(lx = 0f, ly = 1f, rx = strafeSign * 0.45f)
-                    delay(850L)
-                    executor.gamepadSetState(lx = strafeSign, ly = 0.25f, rx = strafeSign * 0.65f, buttonsMask = UhidVirtualGamepad.BTN_A)
-                    delay(220L)
-                    executor.gamepadSetState(lx = strafeSign, ly = -0.75f, rx = strafeSign * 0.35f, buttonsMask = UhidVirtualGamepad.BTN_RB)
-                    delay(750L)
-                    executor.gamepadReset()
-                }
-                escapeCountInSpot % 3 == 0 -> {
-                    logLine("↩ 桥底/死角深度脱困(#$escapeCountInSpot)：松手 + 长距离纯直退(禁跳) + 侧后撤离")
-                    executor.gamepadSetState(ly = 1f, buttonsMask = UhidVirtualGamepad.BTN_B)
-                    delay(160L)
-                    executor.gamepadSetState(lx = 0f, ly = 1f, rx = 0f)
-                    delay(1800L)
-                    executor.gamepadSetState(lx = strafeSign, ly = 0.65f, rx = 0f)
-                    delay(1200L)
-                    executor.gamepadReset()
-                }
-                escapeCountInSpot % 3 == 1 -> {
-                    logLine("↩ 桥底掉头脱困(#$escapeCountInSpot)：纯直退 + 原地180°掉头 + 冲刺撤离桥区")
-                    executor.gamepadSetState(ly = 1f, buttonsMask = UhidVirtualGamepad.BTN_B)
-                    delay(160L)
-                    executor.gamepadSetState(lx = 0f, ly = 1f, rx = 0f)
-                    delay(1600L)
-                    executor.gamepadSetState(lx = 0f, ly = 0f, rx = strafeSign * 0.95f)
-                    delay(1100L)
-                    executor.gamepadSetState(lx = 0f, ly = -1f, rx = 0f, buttonsMask = UhidVirtualGamepad.BTN_RB)
-                    delay(1400L)
-                    executor.gamepadReset()
-                }
-                else -> {
-                    val swapDpad = when ((escapeCountInSpot / 3) % 3) {
-                        0 -> UhidVirtualGamepad.DPAD_UP
-                        1 -> UhidVirtualGamepad.DPAD_RIGHT
-                        else -> UhidVirtualGamepad.DPAD_LEFT
-                    }
-                    logLine("⚡ 地形穿模脱困(#$escapeCountInSpot)：松手 + 切换碰撞箱 + 倒退转向撤离！")
-                    executor.gamepadSetState(ly = 1f, buttonsMask = UhidVirtualGamepad.BTN_B)
-                    delay(180L)
-                    executor.gamepadReset()
-                    delay(240L)
-                    executor.gamepadSetState(dpad = swapDpad)
-                    delay(160L)
-                    executor.gamepadReset()
-                    delay(380L)
-                    executor.gamepadSetState(lx = 0f, ly = 1f, rx = 0f)
-                    delay(1300L)
-                    executor.gamepadSetState(lx = strafeSign * 0.85f, ly = 0.25f, rx = strafeSign * 0.85f)
-                    delay(900L)
-                    executor.gamepadSetState(lx = 0f, ly = -1f, rt = 1f)
-                    delay(220L)
-                    executor.gamepadSetState(lx = 0f, ly = -1f, buttonsMask = UhidVirtualGamepad.BTN_RB)
-                    delay(900L)
-                    executor.gamepadReset()
-                }
-            }
-        } else if (escapeCountInSpot >= 2) {
-            val swimTurn = if (escapeCountInSpot % 2 == 1) 1f else -1f
-            logLine("🏊 水域卡桩脱困(#$escapeCountInSpot)：倒游退离桥墩 + 侧转寻岸")
-            executor.gamepadSetState(lx = 0f, ly = 1f, rx = 0f)
-            delay(1000L)
-            executor.gamepadSetState(lx = swimTurn * 0.8f, ly = 0.2f, rx = swimTurn * 0.88f)
-            delay(750L)
-            executor.gamepadReset()
-        }
+        executor.gamepadReset()
     }
 
     private suspend fun scanOpenCorridorHeading(
@@ -1428,7 +1139,12 @@ class AgentWorkflowBrain(
         var bestScore = -99f
         var bestHeading = baseGoalRad
         val scanDir = if (escapeCountInSpot % 2 == 1) 0.78f else -0.78f
+        val session = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
         repeat(4) {
+            session.beginFrame()
+            val current = captureAndClassify() ?: return bestHeading to bestScore
+            if (!current.isGamepadReady) return bestHeading to bestScore
+            session.snapshot = current
             executor.gamepadSetState(lx = 0f, ly = 0f, rx = scanDir)
             delay(300L)
             executor.gamepadReset()
@@ -1483,16 +1199,16 @@ class AgentWorkflowBrain(
         bearingDeg: Float,
         useShortTurnPulse: Boolean
     ) {
-        if (useShortTurnPulse) {
-            val pulseMs = (75L + (kotlin.math.abs(bearingDeg) * 2.1f).toLong()).coerceIn(85L, 165L)
-            executor.gamepadSetState(lx = lx, ly = ly, rx = rx, rt = rt, buttonsMask = mask)
+        executor.gamepadSetState(lx = lx, ly = ly, rx = rx, rt = rt, buttonsMask = mask)
+        val heldMask = mask and UhidVirtualGamepad.BTN_RB
+        if (useShortTurnPulse || mask != heldMask || rt > 0f) {
+            val pulseMs = if (useShortTurnPulse) {
+                (75L + (kotlin.math.abs(bearingDeg) * 2.1f).toLong()).coerceIn(85L, 165L)
+            } else 160L
             delay(pulseMs)
-            executor.gamepadSetState(lx = lx, ly = ly, rx = 0f, rt = rt, buttonsMask = mask)
+            executor.gamepadSetState(lx = lx, ly = ly, rx = if (useShortTurnPulse) 0f else rx, buttonsMask = heldMask)
             delay(340L - pulseMs)
-        } else {
-            executor.gamepadSetState(lx = lx, ly = ly, rx = rx, rt = rt, buttonsMask = mask)
-            delay(340L)
-        }
+        } else delay(340L)
     }
 
     private data class PurePursuitLookahead(
@@ -1805,7 +1521,7 @@ class AgentWorkflowBrain(
         _snapshot.value = cur.copy(recentLogs = appendLog(cur.recentLogs, msg))
     }
 
-    private fun finishWorkflow(summary: String, outcome: MissionOutcome = MissionOutcome.UNKNOWN) {
+    private fun finishWorkflow(summary: String, outcome: MissionOutcome) {
         val cur = _snapshot.value
         _snapshot.value = cur.copy(
             running = false,

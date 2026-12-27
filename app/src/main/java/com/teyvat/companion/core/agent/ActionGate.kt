@@ -3,6 +3,11 @@ package com.teyvat.companion.core.agent
 import com.teyvat.companion.core.shizuku.GenshinControlMode
 import com.teyvat.companion.core.shizuku.GenshinScreenState
 
+/** Compare physical commands only. Diagnostic labels and telemetry never change control. */
+fun AgentActionProposal.sameCommand(other: AgentActionProposal) =
+    lx == other.lx && ly == other.ly && rx == other.rx && rt == other.rt &&
+        dpad == other.dpad && buttonsMask == other.buttonsMask && holdMs == other.holdMs
+
 /**
  * Safety & permission context evaluated by [ActionGate] before ANY actuation reaches an executor.
  */
@@ -36,7 +41,7 @@ class ActionGate(
         ctx: ActionGateContext
     ): GatedActionDecision {
         val passed = mutableListOf<String>()
-        val overridden = rawProposal != arbitratedProposal
+        val overridden = !rawProposal.sameCommand(arbitratedProposal)
 
         fun reject(reason: String): GatedActionDecision {
             eventBus?.emit("GATE", "ACTION_REJECTED", reason, mapOf("source" to arbitratedProposal.source), ctx.nowMs)
@@ -56,6 +61,11 @@ class ActionGate(
         }
         passed.add("lease_valid")
 
+        if (!ctx.screenConfidence.isFinite() || !arbitratedProposal.confidence.isFinite() ||
+            !arbitratedProposal.lx.isFinite() || !arbitratedProposal.ly.isFinite() ||
+            !arbitratedProposal.rx.isFinite() || !arbitratedProposal.rt.isFinite()
+        ) return reject("无效的摇杆或置信度数值")
+
         // 2. Foreground check (never fire blind gamepad inputs into other apps)
         if (!ctx.isAppForeground || ctx.screenState == GenshinScreenState.NOT_IN_GENSHIN) {
             return reject("目标应用未处于前台")
@@ -64,7 +74,7 @@ class ActionGate(
 
         // 3. Observation freshness check (reject expired frames)
         val ageMs = (ctx.nowMs - ctx.observationTimestampMs).coerceAtLeast(0L)
-        if (ctx.observationTimestampMs <= 0L || ageMs > ctx.maxObservationAgeMs) {
+        if (ctx.observationTimestampMs <= 0L || ctx.nowMs < ctx.observationTimestampMs || ageMs > ctx.maxObservationAgeMs) {
             return reject("观测帧已过期 (${ageMs}ms > ${ctx.maxObservationAgeMs}ms)")
         }
         passed.add("obs_fresh")
