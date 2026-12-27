@@ -509,6 +509,7 @@ class AgentWorkflowBrain(
         var consecutiveGateRejects = 0
         var consecutiveLootTicks = 0
         var lootCooldownUntilTick = 0
+        var touchSwitchCooldownUntilTick = 0
         var tick = 0
         var finalOutcome = MissionOutcome.TIMEOUT
         val liveMapId = savedPrior?.mapId ?: 2
@@ -606,25 +607,33 @@ class AgentWorkflowBrain(
                     }
 
                     WorkflowBrainRouter.RouteAction.SWITCH_TOUCH_TO_GAMEPAD -> {
-                        // Strong hysteresis (10 consecutive Touch-mode frames) before interrupting traversal
-                        // to open Settings mid-run (prevents false Paimon/Settings popups during climbing/gliding
-                        // HUD transitions when UHID controller is still connected!).
-                        touchModeStreak++
-                        if (touchModeStreak >= 10) {
+                        // Strong hysteresis (10 consecutive Touch-mode frames) + 120-tick cooldown after
+                        // touch-ignored physical proof so dimmed climbing/water HUD never traps the Brain in UI loop!
+                        if (tick < touchSwitchCooldownUntilTick && executor.gamepadIsConnected()) {
                             touchModeStreak = 0
-                            executor.gamepadReset()
-                            _snapshot.value = _snapshot.value.copy(
-                                specialist = ActiveSpecialist.UI_INTERACTION,
-                                statusLine = "连续检测到触屏模式，闭环切回手柄"
-                            )
-                            val ok = uiSpecialist.switchTouchToGamepadVerified(
-                                captureAndClassify = { captureAndClassify() },
-                                ensureGamepadConnected = ensureGamepad,
-                                onProgress = { msg -> logLine(msg) }
-                            )
-                            incrementUiRecovery(if (ok) "触屏→手柄闭环切换成功" else "触屏→手柄切换待重试")
+                            // Treat as active Xbox gamepad (touch already proved disabled) -> skip UI loop
+                            delay(80L)
                         } else {
-                            delay(220L)
+                            touchModeStreak++
+                            if (touchModeStreak >= 10) {
+                                touchModeStreak = 0
+                                executor.gamepadReset()
+                                _snapshot.value = _snapshot.value.copy(
+                                    specialist = ActiveSpecialist.UI_INTERACTION,
+                                    statusLine = "连续检测到触屏模式，闭环切回手柄"
+                                )
+                                val ok = uiSpecialist.switchTouchToGamepadVerified(
+                                    captureAndClassify = { captureAndClassify() },
+                                    ensureGamepadConnected = ensureGamepad,
+                                    onProgress = { msg -> logLine(msg) }
+                                )
+                                if (ok) {
+                                    touchSwitchCooldownUntilTick = tick + 120
+                                }
+                                incrementUiRecovery(if (ok) "触屏→手柄闭环切换成功" else "触屏→手柄切换待重试")
+                            } else {
+                                delay(220L)
+                            }
                         }
                     }
 
@@ -735,7 +744,7 @@ class AgentWorkflowBrain(
                             // - Long global jump (>180u): require >=0.82f so noisy frames never teleport GPS across continents!
                             val validFix = fix != null && (
                                 if (!hasGps) {
-                                    if (usedGlobal) fix.ncc >= (if (rawFeat.isSwimming) 0.78f else 0.68f)
+                                    if (usedGlobal) fix.ncc >= (if (rawFeat.isSwimming) 0.70f else 0.68f)
                                     else fix.ncc >= 0.60f
                                 } else if (jumpDist <= 120.0) {
                                     fix.ncc >= 0.50f

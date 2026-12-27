@@ -368,19 +368,43 @@ class MinimapLocalizer(
                         val yMax = (hy + rHub).coerceAtMost(atlasH - maxR - 2)
                         val xMin = (hx - rHub).coerceAtLeast(maxR + 2)
                         val xMax = (hx + rHub).coerceAtMost(atlasW - maxR - 2)
+                        var hBestNcc = -1f
+                        var hBestAx = hx
+                        var hBestAy = hy
                         var ay = yMin
                         while (ay <= yMax) {
                             var ax = xMin
                             while (ax <= xMax) {
                                 val sc = evalNcc(ax, ay)
-                                if (sc > gBestNcc) {
-                                    gBestNcc = sc
-                                    gBestAx = ax
-                                    gBestAy = ay
+                                if (sc > hBestNcc) {
+                                    hBestNcc = sc
+                                    hBestAx = ax
+                                    hBestAy = ay
                                 }
                                 ax += 2
                             }
                             ay += 2
+                        }
+                        // Always fine-refine EVERY city hub's coarse winner (±2 stride-1, only 25 evals/hub!)
+                        // so odd/even parity on narrow canals/streets never lets another city steal refinement!
+                        if (hBestNcc > 0.35f) {
+                            val fAx = hBestAx
+                            val fAy = hBestAy
+                            for (oy3 in -2..2) {
+                                for (ox3 in -2..2) {
+                                    val sc = evalNcc(fAx + ox3, fAy + oy3)
+                                    if (sc > hBestNcc) {
+                                        hBestNcc = sc
+                                        hBestAx = fAx + ox3
+                                        hBestAy = fAy + oy3
+                                    }
+                                }
+                            }
+                            if (hBestNcc > gBestNcc) {
+                                gBestNcc = hBestNcc
+                                gBestAx = hBestAx
+                                gBestAy = hBestAy
+                            }
                         }
                     }
                 }
@@ -429,7 +453,7 @@ class MinimapLocalizer(
                     }
                 }
                 val acceptGlobalThreshold = when {
-                    isCityZoom -> 0.74f
+                    isCityZoom -> 0.68f
                     isNightTinted -> 0.60f
                     else -> 0.68f
                 }
@@ -442,7 +466,7 @@ class MinimapLocalizer(
         }
 
         val dtMs = System.currentTimeMillis() - t0
-        val minAcceptNcc = if (isCityZoom) 0.66f else MIN_CONFIDENCE_NCC
+        val minAcceptNcc = if (isCityZoom) 0.62f else MIN_CONFIDENCE_NCC
         if (bestNcc < minAcceptNcc) return null
         val matchedPos = NavPoint(
             x = minX + bestAx * unitsPerAtlasPx,

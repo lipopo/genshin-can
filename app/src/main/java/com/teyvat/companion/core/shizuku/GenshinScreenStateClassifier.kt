@@ -504,17 +504,33 @@ class GenshinScreenStateClassifier {
         val rtWhite = fracPixels(pixels, w, h, 0.958f, 0.996f, 0.696f, 0.742f, 2) { r, g, b ->
             r > 165 && g > 165 && b > 165 && abs(r - b) < 28
         }
-        // Colored Y (yellow), B (red), A (green) letter circles in x=0.870..0.935, y=0.800..0.920
-        // (Covers BOTH standing Y/B/A diamond AND climbing/gliding/swimming lower-left A/B badges!)
-        val diamondColored = fracPixels(pixels, w, h, 0.870f, 0.935f, 0.800f, 0.920f, 2) { r, g, b ->
+        // Colored Y (yellow), B (red), A (green) letter circles in x=0.870..0.942, y=0.800..0.920
+        // (Covers BOTH standing Y/B/A diamond AND dimmed climbing/gliding/swimming A/B dark-circle badges!)
+        val diamondColored = fracPixels(pixels, w, h, 0.870f, 0.942f, 0.800f, 0.920f, 2) { r, g, b ->
             (r > 120 && g > 105 && b < 72 && (r - b) > 50) || // yellow Y
-                (r > 125 && g < 80 && b < 80 && (r - g) > 45) || // red B
-                (g > 115 && r < 95 && b < 85 && (g - b) > 35) // green A
+                (r > 125 && g < 80 && b < 80 && (r - g) > 45) || // bright red B
+                (g > 115 && r < 95 && b < 85 && (g - b) > 35) // bright green A
         }
-        // LB pill at bottom-right gadget x=0.755..0.785, y=0.942..0.975 (ALWAYS visible in all postures; blue-white tinted!)
+        // Dimmed climbing/swimming/gliding dark-circle A/B badges (survives 960x600 JPEG downscale over bright water!)
+        val climbAbDark = fracPixels(pixels, w, h, 0.880f, 0.942f, 0.815f, 0.885f, 2) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 70
+        }
+        val climbAbColored = fracPixels(pixels, w, h, 0.880f, 0.942f, 0.815f, 0.885f, 2) { r, g, b ->
+            (r > 82 && r > g + 22 && r > b + 22) || // dimmed red B
+                (g > 82 && g > r + 18 && g > b + 18) // dimmed green A
+        }
+        val hasClimbAbBadges = climbAbDark > 0.08f && climbAbColored > 0.012f
+        // LB + B gadget badge at bottom-right (ALWAYS visible in ALL postures: standing/climbing/swimming/gliding!)
         val lbWhite = fracPixels(pixels, w, h, 0.755f, 0.785f, 0.942f, 0.975f, 2) { r, g, b ->
             (r + g + b) / 3 > 140
         }
+        val lbBDark = fracPixels(pixels, w, h, 0.796f, 0.820f, 0.942f, 0.976f, 2) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 72
+        }
+        val lbBRed = fracPixels(pixels, w, h, 0.796f, 0.820f, 0.942f, 0.976f, 2) { r, g, b ->
+            r > 82 && r > g + 20 && r > b + 20
+        }
+        val hasLbPlusBBadge = lbWhite > 0.12f && lbBDark > 0.06f && lbBRed > 0.012f
         // Bottom-left Xbox [View/Select] icon (x=0.024..0.046, y=0.940..0.974; 0.38+ on 960x600 in all postures!)
         val selectChatWhite = fracPixels(pixels, w, h, 0.024f, 0.046f, 0.940f, 0.974f, 2) { r, g, b ->
             (r + g + b) / 3 > 150
@@ -522,15 +538,17 @@ class GenshinScreenStateClassifier {
 
         // Touch Screen mode ALSO renders a white chat speech bubble at bottom-left (`selectChatWhite`),
         // and sunlit stone floors/snow/sky can light up `lbWhite` even with ZERO Xbox HUD buttons.
-        // Therefore `lbWhite` and `selectChatWhite` may only reinforce genuine Xbox-exclusive cues
-        // (`RB`/`RT` shoulder pills or colored `Y`/`B`/`A` badges, including dimmed climbing A/B >= 0.0045f).
-        val hasPrimaryXboxCue = rbWhite > 0.10f || rtWhite > 0.12f || diamondColored > 0.0045f
+        // Therefore `lbWhite` and `selectChatWhite` may only reinforce genuine Xbox-exclusive cues:
+        // `RB`/`RT` shoulder pills, `Y`/`B`/`A` diamond, dimmed climbing `A`/`B` dark-circle badges,
+        // or the bottom-right `LB + B` gadget badge (present in all postures, 0.000 in Touch mode).
+        val hasPrimaryXboxCue = rbWhite > 0.10f || rtWhite > 0.12f || diamondColored > 0.0045f ||
+            hasClimbAbBadges || hasLbPlusBBadge
         var score = 0f
         if (rbWhite > 0.10f) score += 0.35f
         if (rtWhite > 0.12f) score += 0.35f
-        if (diamondColored > 0.0045f) score += 0.25f
-        if (lbWhite > 0.12f) score += 0.30f
-        if (selectChatWhite > 0.14f) score += 0.25f
+        if (diamondColored > 0.0045f || hasClimbAbBadges) score += 0.28f
+        if (hasLbPlusBBadge) score += 0.35f else if (lbWhite > 0.12f) score += 0.25f
+        if (selectChatWhite > 0.14f) score += 0.22f
         if (!hasPrimaryXboxCue) {
             score = score.coerceAtMost(0.32f)
         }
