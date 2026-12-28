@@ -144,3 +144,64 @@ python3 ml/colab_job.py --dataset ml/data/checked.jsonl --encoder gru --algo iql
 2. `python3 ml/eval_parity.py` 输出在用 V8 的 Python 参考值及视觉文件元数据，配合 Android JVM 对照测试。它不验证 V9。V9 的 `metrics.json` 中有 `probe.x` 和对应输出，需实现新端侧推理适配器，复现历史窗口、归一化、按钮解码和重置行为，对比同输入所有输出。V5 还需单独准备图像对照。
 3. 用固定预算和相同路线对照规则基线与当前模型。回放只能验证历史动作一致性。验收还要看完成证据、误触、碰撞、接管、实机采帧到执行的 P95 延迟和内存。当前 JVM 多种子评测只加载 V8。
 4. 先观察建议，再在可人工接管的环境做短程测试。定位丢失、控制权冲突、非预期界面、掉帧或资源确认时停止。保留旧 APK 和原始 JSON，出现回归就切回基线。`.pt` 或 `.ts` 文件不能直接覆盖 Android 的 JSON 资产。
+
+---
+
+## 7. Jev V10 视觉航点与 V9 10D 视觉分支训练入口
+
+完整的真实设备训练记录、1,016 标签 11 路线消融实验 A–F、14,707 条轨迹 V9+10D 视觉分支对比及 `farmer-pad:5555` 望舒客栈桥段三方案实测结果详见 [V10_TRAINING_REPORT.md](V10_TRAINING_REPORT.md)。
+
+### 7.1 采集、标注与校验视觉航点数据集
+
+```bash
+# Linux/WSL 旁路采集真实脱敏 48x28 航点观测（不替换已安装 App）
+./tools/run_overland.sh --serial farmer-pad:5555 --steps 120 --waypoint-mode SHADOW --run
+
+# 检查已采集会话分布并启动本地浏览器标注工具（支持单点、多候选、null、场景类别与反事实方向对照）
+python3 ml/waypoint_annotator.py inspect build/overland
+python3 ml/waypoint_annotator.py serve \
+  --trace ml/data/waypoints/bridge/waypoints.jsonl \
+  --labels ml/data/waypoints/labels.jsonl --route bridge
+python3 ml/waypoint_annotator.py validate ml/data/waypoints/labels.jsonl
+```
+
+### 7.2 通过 Colab CLI 训练 V5 视觉航点与消融实验 A–F
+
+```bash
+# 本机打包与数据完整性 dry-run（检查 >=3 独立路线、无跨路线会话泄漏、可达/null 均衡）
+python3 ml/colab_job.py --auth adc --waypoint-labels ml/data/waypoints/labels.jsonl \
+  --ablation calibrated --stack-frames 3 --no-point-weight 1.5 --epochs 40 --seed 42 --dry-run
+
+# 正式提交 Colab GPU 训练并自动下载 latest.pt / waypoint.pt / metrics.json / jev_waypoint_v5.json / waypoint_parity.txt
+python3 ml/colab_job.py --auth adc --waypoint-labels ml/data/waypoints/labels.jsonl \
+  --ablation calibrated --stack-frames 3 --no-point-weight 1.5 --epochs 40 --seed 42
+
+# 在同一路线划分上批量运行消融 A-F 及 3 随机种子（42/7/13）
+python3 ml/run_v5_real_ablations.py --labels ml/data/waypoints/labels.jsonl \
+  --out-dir ml/artifacts/waypoint_real_v5 --epochs 40 --batch-size 32
+```
+
+### 7.3 将真实 V5 航点特征接入 V9 10D 视觉分支并验证端侧一致
+
+```bash
+# 用已验证的 V5 waypoint.pt 提取实机配对 10D 视觉目标特征（goalVisible 显式置 0 掩码）
+python3 ml/build_v9_visual_dataset.py \
+  --overland-dir build/overland \
+  --waypoint-ckpt ml/artifacts/waypoint_real_v5_r2/E_calibrated_s42/waypoint.pt \
+  --base-replay ml/data/replay/jev_rl_replay_64d_v2.jsonl \
+  --out ml/data/replay/v9_real_visual.jsonl
+
+# 第一阶段冻结主干仅训练零初始化 10D 视觉残差层，第二阶段可选联合微调
+python3 ml/train_jev_v9_temporal.py --dataset ml/data/replay/v9_real_visual.jsonl \
+  --encoder gru --algo bc --visual-goal-branch \
+  --backbone ml/artifacts/v9_real_visual_r2/gru_bc_base/policy.pt --freeze-backbone --epochs 15
+
+# Android Kotlin <-> Python 数值一致性验证（V5 < 1e-5，V9+10D < 1e-4）与实机热力图验收
+./gradlew :app:testDebugUnitTest -PdeviceFrames=ml/artifacts/waypoint_real_v5_r2/E_calibrated_s13 \
+  --tests "*OverlandPilotTest.optionalExportedHeatmapMatchesPython" --offline
+./gradlew :app:testDebugUnitTest --tests "*AgentUpgradeVerificationTest" --offline
+cp ml/artifacts/waypoint_real_v5_r2/E_calibrated_s13/jev_waypoint_v5.json app/src/debug/assets/models/jev_waypoint_v5.json
+./gradlew :app:assembleDebug --offline
+./tools/run_overland.sh --serial farmer-pad:5555 --steps 60 --waypoint-mode SHADOW --heatmap --run
+./tools/run_overland.sh --serial farmer-pad:5555 --steps 60 --waypoint-mode ACTIVE --heatmap --run
+```

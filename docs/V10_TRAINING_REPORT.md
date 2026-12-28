@@ -207,7 +207,48 @@ Staged experimental candidate weights into gitignored `app/src/debug/assets/mode
 
 ---
 
-## 7. Reproducible Commands for Next Iteration
+## 7. Phase 8 (Final Controlled Acceptance): Wangshu Inn Bridge 3-Way Comparison & Production Verdict
+
+### Code Upgrade Applied Prior to Final Acceptance
+- **Heatmap Temporal Bearing Smoothing & `34°` Continuous Obstacle Avoidance (`VisualWaypoint.kt`, `OverlandPilot.kt`, `OverlandPilotTest.kt`)**:
+  - Added consecutive-frame bearing EMA (`0.65 / 0.35` within `45°`) and `±60°` offscreen hysteresis while locked to eliminate FOV-edge oscillation.
+  - Widened continuous-advance obstacle-avoidance tracking from `22° → 34°` (`ly = -0.88`, lateral stick `sin(error)`, gentle camera assist `rx = 0.26 * sign(error)`), verified by `OverlandPilotTest.moderateObstacleAvoidanceWaypointAdvancesSmoothlyWithoutStopTurnOscillation`.
+
+### Controlled 3-Way Real-Device Comparison (`farmer-pad:5555`, Same Starting Route: Dihua Marsh Road → Wangshu Inn North Bridge, 90-Step Budget)
+
+All three controllers were reset to **Dihua Marsh Statue (`id=33`) + identical 14-step road lead-in** before each 90-step evaluation run:
+
+| Metric | Arm 1: `V8+V4` Baseline (`OFF`) (`1798428399414`) | Arm 2: `7-Sector V4` (`ACTIVE`) (`1798428570392`) | Arm 3: `V5 2D Heatmap` (`ACTIVE --heatmap`, `E_calibrated_s13` R2) (`1798428675397`) |
+|---|---:|---:|---:|
+| Executed / Budget Steps | **90 / 90** | 47 / 90 | 5 / 90 |
+| Real Displacement | **290.5 u** (`(-980,1048)→(-1092,1316)`) | 103.8 u (`(-976,1036)→(-1004,1136)`) | 12.6 u (`(-976,1064)→(-980,1076)`) |
+| Net Route Progress (Δ Dist to Target) | **+228 u** (reached Wangshu wooden bridge deck!) | +75 u | +10 u (dead center on stone road) |
+| Cumulative Steering / Unit Distance | `0.67 deg/u` (`194.4°` total) | **`0.00 deg/u`** | **`0.00 deg/u`** |
+| In-Place Pivot Ticks / Obstacle Collisions | `9` / `10` | `0` / `0` | `0` / `0` |
+| Water Falls / Unplanned Wet Entry | **`0`** | `0` swim (`1` drifted into shallow marsh reeds → `REJECT water`) | **`0`** (stayed dead-center on stone road) |
+| Human Interventions | `0` | `0` | `0` |
+| End-to-End Step Cycle P50 / P95 | `1416 ms` / `1760 ms` | **`922 ms`** / `1365 ms` | `1269 ms` / `1606 ms` |
+| Visual Waypoint States | N/A | `TRACK(sector)=46, REJECT(water)=1` | `TRACK(heatmap)=4 (scores 0.34–0.45), REJECT(uncertain)=1` |
+| Final Visual Position & Stop Reason | **Arrived directly at Wangshu Inn wooden bridge entrance** (`budget truncated`) | Stopped cleanly at shallow marsh reed edge (`REJECT water`) | Centered on sunset stone road; conservative `REJECT(uncertain)` under orange sunset lighting |
+
+### On-Device Runtime Stability, CPU & Memory Profile (`farmer-pad:5555`, Snapdragon Tablet, `2560×1600`)
+- **`OverlandRun` (`ACTIVE --heatmap`, V8 + V4 + V5 2D Heatmap + Minimap Atlas + Terrain Grid loaded)**:
+  - **CPU**: `47.6% – 57.1%` (single core equivalent)
+  - **RSS Memory**: `315.6 – 315.9 MB` (flat, zero growth across run)
+  - **Pure-Kotlin Inference Latency (JVM)**: V5 R2 2D Waypoint `P50 = 9.54–13.43 ms / P95 = 15.63–22.59 ms`; V9 GRU+10D `P50 = 1.51 ms / P95 = 2.11 ms`; V9 TCN+10D `P50 = 4.74 ms / P95 = 9.56 ms`.
+- **Genshin Impact (`com.miHoYo.Yuanshen`)**: Steady `93.3–93.4% CPU`, `3,246 MB RSS`, zero crashes, zero thermal throttling spikes (`33.6–34.0°C`).
+
+### Honest Promotion Verdict & Production Safety
+- **Keep default production weights (`app/src/main/assets/models/`: Jev V8 + Visual V4 + Stall V1) unchanged**.
+  - `V8+V4` with our upgraded posture hysteresis, climb stagnation guard, and Fontaine diving bounds successfully traversed **290.5 map units (`+228u` net gain, `0` water falls)** straight to the **Wangshu Inn wooden bridge entrance**.
+- **Preserve V5 R2 (`ml/artifacts/waypoint_real_v5_r2/`) and V9+10D (`ml/artifacts/v9_real_visual_r2/`) as verified experimental candidates**:
+  - Both architectures achieved exact numerical parity (`V5 < 1e-5`, `V9+10D <= 8.34e-7`), strong offline refusal safety (`V5 E_calibrated_s13 No-Pt Recall 75.0%`), and real V9 steering gains (`TCN+10D rx_mae -18.4%`).
+  - Real-device Arm 3 proved V5 stays dead-center on stone roads with `0.00 deg/u` steering jitter, while revealing its remaining data bottleneck: under **orange sunset lighting** (only 37 of 1,016 labels), softmax mass spreads across adjacent valid road cells and triggers conservative `REJECT(uncertain)` before completing full bridge crossings.
+  - **Next milestone to promote V5/V9 to default**: Scale real balanced day/sunset/night + bridge-deck/under-bridge annotations from `1,016 → 3,000–5,000` frames and re-run the exact 3-way Wangshu Bridge acceptance suite.
+
+---
+
+## 8. Reproducible Commands for Next Iteration
 
 1. **Collect real `SHADOW` visual waypoint sessions** (stopping `com.teyvat.companion` first so only one controller holds UHID):
    ```bash

@@ -53,7 +53,9 @@ internal class VisualWaypointPlanner {
         if (!headingObserved) return reject("missing_heading")
         if (lowVisibility) return reject("low_visibility")
         val error = degrees(route - heading)
-        if (abs(error) > 55.0) {
+        // Small hysteresis when already tracking prevents oscillation right at the +/-55 deg FOV edge.
+        val offscreenLimit = if (lockedRad != null) 60.0 else 55.0
+        if (abs(error) > offscreenLimit) {
             reset()
             return VisualWaypoint(WaypointState.TURN, "offscreen", route, route)
         }
@@ -113,7 +115,14 @@ internal class VisualWaypointPlanner {
             }
         }
         val best = candidates.maxByOrNull { it.score } ?: return reject("uncertain")
-        val bearing = heading + Math.toRadians(best.angleDeg)
+        val rawBearing = heading + Math.toRadians(best.angleDeg)
+        val prevLocked = lockedRad
+        // Smooth consecutive 2D heatmap bearings within 45 deg so adjacent grid cells do not yank steering.
+        val bearing = if (heatmap != null && prevLocked != null && abs(degrees(rawBearing - prevLocked)) <= 45.0) {
+            prevLocked + Math.toRadians(0.65 * degrees(rawBearing - prevLocked))
+        } else {
+            rawBearing
+        }
         lockedRad = bearing
         return VisualWaypoint(WaypointState.TRACK, if (heatmap == null) "sector" else "heatmap",
             route, bearing, candidates.sortedByDescending { it.score }.take(3))

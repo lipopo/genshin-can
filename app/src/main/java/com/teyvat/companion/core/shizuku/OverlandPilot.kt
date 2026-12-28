@@ -182,10 +182,15 @@ internal class OverlandPilot(private val model: StallModel?) {
                 return stop("视觉航点未产生足够位移，停止徒步")
             val error = core.bearingDeg.toDouble()
             if (!error.isFinite()) return stop("视觉航向无效")
-            // A one-sector correction (18.3 degrees) can be tracked while moving.
-            if (waypoint.state == WaypointState.TURN || abs(error) > 22) {
+            // Wide turns (>34 deg or offscreen) pivot in place; moderate obstacle-avoidance angles
+            // (22..34 deg) advance with lateral stick + gentle camera follow to avoid stop-turn loops.
+            if (waypoint.state == WaypointState.TURN || abs(error) > 34) {
                 val duration = (1000 * abs(error) / yawSpeed).toLong().coerceIn(115, 440)
                 return move("对准视觉通路", 0f, rx = .84f * sign(error).toFloat(), ms = duration)
+            }
+            if (abs(error) > 22) {
+                val gentleRx = (.26f * sign(error)).toFloat()
+                return move("绕障追踪航点", -.88f, sin(Math.toRadians(error)).toFloat(), rx = gentleRx, ms = 620)
             }
             return move("追踪视觉航点", -1f, sin(Math.toRadians(error)).toFloat(), ms = 620)
         }

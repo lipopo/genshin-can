@@ -317,4 +317,24 @@ class OverlandPilotTest {
         val rej = planner.select(4, 3400, 0.0, 0.0, open, 0f, ambiguous, onRoad = true, gridAheadWater = 0.0f)
         assertEquals(WaypointState.REJECT, rej.state)
     }
+
+    @Test fun moderateObstacleAvoidanceWaypointAdvancesSmoothlyWithoutStopTurnOscillation() {
+        val planner = VisualWaypointPlanner()
+        val heatCenter = FloatArray(85).apply { this[3 * 12 + 6] = 0.65f; this[3 * 12 + 5] = 0.35f }
+        val heatLeft = FloatArray(85).apply { this[3 * 12 + 3] = 0.65f; this[3 * 12 + 4] = 0.35f }
+        val g1 = planner.select(1, 1000, 0.0, 0.0, open, 0f, heatCenter)
+        val g2 = planner.select(2, 1700, 0.0, 0.0, open, 0f, heatLeft)
+        assertEquals(WaypointState.TRACK, g2.state)
+        // Smoothed bearing must sit strictly between previous bearing (g1) and raw left cell (-30.8 deg)
+        assertTrue("Expected smoothed left bearing, got ${Math.toDegrees(g2.controlRad)}",
+            g2.controlRad < g1.controlRad && Math.toDegrees(g2.controlRad) > -30.5)
+
+        // A -30 deg avoidance waypoint advances forward with gentle steering instead of stopping to pivot
+        val pilot = OverlandPilot(null)
+        val avoidGoal = VisualWaypoint(WaypointState.TRACK, "heatmap", 0.0, Math.toRadians(-30.0))
+        val action = requireNotNull(pilot.decide(decision(-30f), NavPoint(0f, 0f), NavPoint(100f, 0f), null, 0.0, screen, avoidGoal))
+        assertTrue("Expected forward advance during 30-deg avoidance, got ly=${action.ly}", action.ly < -0.5f)
+        assertTrue("Expected left lateral stick, got lx=${action.lx}", action.lx < -0.3f)
+        assertTrue("Expected gentle left camera follow, got rx=${action.rx}", action.rx in -0.4f..-0.1f)
+    }
 }
