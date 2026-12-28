@@ -78,6 +78,28 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra("start_overlay", false) == true) {
             val expand = intent.getBooleanExtra("expand_overlay", false)
             com.teyvat.companion.core.shizuku.FloatingAgentOverlayService.start(this, expandInitially = expand)
+            val missionName = intent.getStringExtra("start_mission")
+            if (!missionName.isNullOrBlank()) {
+                val mission = runCatching {
+                    com.teyvat.companion.core.shizuku.AgentMissionType.valueOf(missionName)
+                }.getOrNull()
+                if (mission != null) {
+                    val brain = (application as TeyvatApp).container.agentWorkflowBrain
+                    val targetName = intent.getStringExtra("target_name") ?: "护世森·无郁稠林 · 七天神像"
+                    val targetX = intent.getFloatExtra("target_x", -3093.5f)
+                    val targetY = intent.getFloatExtra("target_y", 2331.8f)
+                    val allowTeleport = intent.getBooleanExtra("allow_teleport", false)
+                    val maxTicks = intent.getIntExtra("max_ticks", 15_000)
+                    brain.startMission(
+                        mission = mission,
+                        targetName = targetName,
+                        targetX = targetX,
+                        targetY = targetY,
+                        noTeleportOverland = !allowTeleport,
+                        maxTicks = maxTicks
+                    )
+                }
+            }
             if (intent.getBooleanExtra("move_to_back", false)) {
                 moveTaskToBack(true)
             }

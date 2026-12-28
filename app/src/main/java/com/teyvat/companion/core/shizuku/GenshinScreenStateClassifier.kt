@@ -156,7 +156,8 @@ class GenshinScreenStateClassifier {
         }
 
         if (whiteFrac > 0.74f || blackFrac > 0.82f || creamWhiteFrac > 0.72f ||
-            (darkSlateLoadFrac > 0.74f && centerElementIcons > 0.012f)
+            (darkSlateLoadFrac > 0.74f && centerElementIcons > 0.012f) ||
+            meanLum < 26f || meanLum > 232f
         ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.LOADING_SCREEN,
@@ -372,7 +373,7 @@ class GenshinScreenStateClassifier {
             )
         }
 
-        // 6c. World Map (strong map terrain greens/tans/blues + bottom-right map info bar, no dark edges)
+        // 6c. World Map (strong map terrain greens/tans/blues + top-right resin bar OR right Teleport/Pin drawer)
         val mapPalette = fracPixels(pixels, w, h, 0.10f, 0.90f, 0.10f, 0.90f, 6) { r, g, b ->
             (g > r + 8 && g > b + 15 && g in 90..195) || // map grass
                 (b > r + 25 && g > r + 10 && b in 115..215) || // map water
@@ -381,12 +382,22 @@ class GenshinScreenStateClassifier {
         val topRightResinBar = fracPixels(pixels, w, h, 0.72f, 0.96f, 0.02f, 0.08f, 3) { r, g, b ->
             r in 20..65 && g in 25..75 && b in 35..90
         }
-        if (mapPalette > 0.56f && topRightResinBar > 0.25f) {
+        val rightDrawerParchment = fracPixels(pixels, w, h, 0.72f, 0.96f, 0.16f, 0.82f, 8) { r, g, b ->
+            r in 195..248 && g in 185..242 && b in 160..228 && (r - b) in 5..45
+        }
+        val leftMapPalette = fracPixels(pixels, w, h, 0.08f, 0.68f, 0.10f, 0.90f, 6) { r, g, b ->
+            (g > r + 8 && g > b + 15 && g in 90..195) ||
+                (b > r + 25 && g > r + 10 && b in 115..215) ||
+                (r in 165..225 && g in 148..208 && b in 105..165)
+        }
+        if ((mapPalette > 0.36f && topRightResinBar > 0.20f) ||
+            (rightDrawerParchment > 0.26f && leftMapPalette > 0.30f)
+        ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.WORLD_MAP,
-                confidence = 0.84f,
+                confidence = 0.86f,
                 controlMode = GenshinControlMode.UNKNOWN,
-                detail = "检测到「提瓦特大地图」界面",
+                detail = if (rightDrawerParchment > 0.26f) "检测到「提瓦特大地图·传送/标记抽屉」" else "检测到「提瓦特大地图」界面",
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             )
         }
@@ -622,14 +633,20 @@ class GenshinScreenStateClassifier {
         val mmRed = fracPixels(pixels, w, h, 0.04f, 0.18f, 0.02f, 0.24f, 4) { r, g, b ->
             r > 180 && g < 90 && b < 90 && (r - g) > 95
         }
-        // 2. Floating crimson enemy HP bars in upper-middle viewport (x=0.18..0.82, y=0.10..0.55)
+        // 2. Floating crimson enemy HP bars AND neon-crimson off-screen aggro chevron arrows
+        //    (`x=0.14..0.86, y=0.10..0.90`). Extending to y=0.90 catches BOTH low-profile Slimes
+        //    and off-screen enemy directional chevrons (`◀`, `▼`, `▶`) when enemies are behind the camera!
         var redLeft = 0
         var redRight = 0
         var redTotal = 0
+        var chevLeft = 0
+        var chevRight = 0
+        var chevTotal = 0
         val y0 = (h * 0.10f).toInt()
-        val y1 = (h * 0.55f).toInt()
-        val x0 = (w * 0.18f).toInt()
-        val x1 = (w * 0.82f).toInt()
+        val y1 = (h * 0.90f).toInt()
+        val yBarMax = (h * 0.78f).toInt()
+        val x0 = (w * 0.14f).toInt()
+        val x1 = (w * 0.86f).toInt()
         val midX = w / 2
         var y = y0
         while (y < y1) {
@@ -641,24 +658,29 @@ class GenshinScreenStateClassifier {
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
                 // Pure crimson enemy HP bars (`g ≈ b`, unlike orange/gold autumn maple leaves or lanterns!)
-                if (r > 212 && g in 48..95 && b in 48..95 && abs(g - b) < 18 && (r - g) > 120) {
+                if (y < yBarMax && r > 205 && g in 44..98 && b in 44..98 && abs(g - b) < 20 && (r - g) > 112) {
                     redTotal++
                     if (x < midX) redLeft++ else redRight++
+                } else if (y >= (h * 0.16f).toInt() && r >= 220 && g <= 95 && b <= 125 && (r - g) >= 135 && (r - b) >= 105) {
+                    // Neon coral-red off-screen enemy aggro chevron arrows (zero false positives on terrain)
+                    chevTotal++
+                    if (x < midX) chevLeft++ else chevRight++
                 }
                 x += 4
             }
             y += 4
         }
-        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.32f else 0f
-        val mmScore = (mmRed / 0.045f).coerceIn(0f, 1f)
-        val barScore = (redTotal / 28f).coerceIn(0f, 1f)
-        val score = (0.55f * mmScore + 0.55f * barScore + hpDrop).coerceIn(0f, 1f)
-        val dirHint = if (redTotal >= 6) {
-            ((redRight - redLeft).toFloat() / redTotal).coerceIn(-1f, 1f)
-        } else {
-            0f
+        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.35f else 0f
+        val mmScore = (mmRed / 0.040f).coerceIn(0f, 1f)
+        val barScore = (redTotal / 20f).coerceIn(0f, 1f)
+        val chevScore = if (chevTotal >= 8) (chevTotal / 18f).coerceIn(0f, 1f) else 0f
+        val score = (0.55f * mmScore + 0.60f * maxOf(barScore, chevScore) + hpDrop).coerceIn(0f, 1f)
+        val dirHint = when {
+            redTotal >= 4 -> ((redRight - redLeft).toFloat() / redTotal).coerceIn(-1f, 1f)
+            chevTotal >= 8 -> ((chevRight - chevLeft).toFloat() / chevTotal).coerceIn(-1f, 1f)
+            else -> 0f
         }
-        return Triple(score >= 0.42f, score, dirHint)
+        return Triple(score >= 0.40f, score, dirHint)
     }
 
     /**
@@ -691,11 +713,11 @@ class GenshinScreenStateClassifier {
     }
 
     private fun detectSkillEReady(pixels: IntArray, w: Int, h: Int): Boolean {
-        // RT skill icon around x=0.92..0.96, y=0.69..0.76 (bright icon vs dim cooldown)
-        val bright = fracPixels(pixels, w, h, 0.922f, 0.962f, 0.690f, 0.758f, 2) { r, g, b ->
+        // RT skill icon spans y=0.69..0.79 across 16:9 and 16:10 Xbox layouts (bright glyph vs dim cooldown)
+        val bright = fracPixels(pixels, w, h, 0.920f, 0.972f, 0.690f, 0.788f, 2) { r, g, b ->
             (299 * r + 587 * g + 114 * b) / 1000 > 155
         }
-        return bright > 0.18f
+        return bright > 0.14f
     }
 
     private fun detectBurstQReady(pixels: IntArray, w: Int, h: Int): Boolean {

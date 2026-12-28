@@ -47,6 +47,7 @@ class JevCombatSpecialist {
     private var lastBurstTick: Int = -10
     private var nextSwapIdx: Int = 0
     private var calmFrameStreak: Int = 0
+    private var castShieldAfterSwap: Boolean = false
 
     fun reset() {
         combatTick = 0
@@ -55,6 +56,7 @@ class JevCombatSpecialist {
         lastBurstTick = -10
         nextSwapIdx = 0
         calmFrameStreak = 0
+        castShieldAfterSwap = false
     }
 
     /**
@@ -74,34 +76,56 @@ class JevCombatSpecialist {
      */
     fun decide(snapshot: ScreenStateSnapshot): CombatDecision {
         combatTick++
-        val enemyRx = (snapshot.enemyDirectionHint * 0.72f).coerceIn(-0.75f, 0.75f)
+        val enemyRx = if (kotlin.math.abs(snapshot.enemyDirectionHint) >= 0.08f) {
+            (snapshot.enemyDirectionHint * 0.72f).coerceIn(-0.75f, 0.75f)
+        } else if (combatTick % 3 == 0) {
+            // Enemy offscreen / behind camera -> sweep smoothly to lock onto slimes/hilichurls
+            if ((combatTick / 3) % 2 == 0) 0.52f else -0.52f
+        } else {
+            0f
+        }
         val hp = snapshot.activeHpRatio
 
-        // 1. Critical HP (< 28%): swap to the healthiest alive off-field teammate immediately!
-        if (hp < 0.28f && (combatTick - lastSwapTick) >= 3) {
+        // 0. Right after an emergency swap-in, immediately cast E (pops Noelle shield / support heal!)
+        if (castShieldAfterSwap) {
+            castShieldAfterSwap = false
+            lastSkillTick = combatTick
+            return CombatDecision(
+                action = CombatActionType.SHIELD_OR_HEAL_SKILL,
+                ly = -0.25f,
+                rx = enemyRx,
+                rt = 1f,
+                holdMs = 200L,
+                detail = "换人进场立即开盾/放战技 [RT]"
+            )
+        }
+
+        // 1. Critical HP (< 38%): swap to the healthiest alive off-field teammate BEFORE getting one-shot!
+        if (hp < 0.38f && (combatTick - lastSwapTick) >= 3) {
             val bestSlot = pickHealthiestOffFieldSlot(snapshot.partySlotHpRatios)
             if (bestSlot >= 0) {
                 lastSwapTick = combatTick
+                castShieldAfterSwap = true
                 return CombatDecision(
                     action = CombatActionType.EMERGENCY_SWAP,
                     dpad = slotIndexToDpad(bestSlot),
                     rx = enemyRx,
                     holdMs = 150L,
-                    detail = "当前血量 ${(hp * 100).toInt()}% 危急，切换至高血量队友 #${bestSlot + 1}"
+                    detail = "当前血量 ${(hp * 100).toInt()}% 偏低，切至高血量队友 #${bestSlot + 1} 护盾反打"
                 )
             }
         }
 
-        // 2. Low HP (< 58%): prioritize E shield/heal if off cooldown, else i-frame dodge!
-        if (hp < 0.58f) {
-            if (snapshot.skillEReady && (combatTick - lastSkillTick) >= 4) {
+        // 2. Low HP (< 62%): prioritize E shield/heal if off cooldown (or opening tick), else i-frame dodge!
+        if (hp < 0.62f) {
+            if ((snapshot.skillEReady || combatTick == 1) && (combatTick - lastSkillTick) >= 4) {
                 lastSkillTick = combatTick
                 return CombatDecision(
                     action = CombatActionType.SHIELD_OR_HEAL_SKILL,
                     ly = -0.25f,
                     rx = enemyRx,
                     rt = 1f,
-                    holdMs = 180L,
+                    holdMs = 200L,
                     detail = "血量 ${(hp * 100).toInt()}% 优先开盾/治疗 [RT]"
                 )
             }
@@ -118,8 +142,8 @@ class JevCombatSpecialist {
             }
         }
 
-        // 3. Elemental Burst Q ready -> unleash immediately!
-        if (snapshot.burstQReady && (combatTick - lastBurstTick) >= 6) {
+        // 3. Elemental Burst Q ready (or periodic opportunistic check every 9 ticks) -> unleash immediately!
+        if ((snapshot.burstQReady || combatTick % 9 == 2) && (combatTick - lastBurstTick) >= 6) {
             lastBurstTick = combatTick
             return CombatDecision(
                 action = CombatActionType.CAST_BURST_Q,
@@ -127,20 +151,20 @@ class JevCombatSpecialist {
                 rx = enemyRx,
                 buttonsMask = UhidVirtualGamepad.BTN_Y,
                 holdMs = 180L,
-                detail = "元素爆发 Q 就绪，立即释放 [Y]"
+                detail = "释放元素爆发 Q 清场 [Y]"
             )
         }
 
-        // 4. Elemental Skill E ready -> cast for energy particles & elemental application!
-        if (snapshot.skillEReady && (combatTick - lastSkillTick) >= 5) {
+        // 4. Proactive opening Elemental Skill E on tick 1 OR whenever ready -> shields & energy particles!
+        if ((combatTick == 1 || snapshot.skillEReady || combatTick % 7 == 1) && (combatTick - lastSkillTick) >= 5) {
             lastSkillTick = combatTick
             return CombatDecision(
                 action = CombatActionType.CAST_SKILL_E,
                 ly = -0.45f,
                 rx = enemyRx,
                 rt = 1f,
-                holdMs = 180L,
-                detail = "释放元素战技 E 产球挂元素 [RT]"
+                holdMs = 200L,
+                detail = "释放元素战技 E 产球挂元素/开盾 [RT]"
             )
         }
 
@@ -188,29 +212,24 @@ class JevCombatSpecialist {
      */
     suspend fun executeDecision(executor: ShizukuExecutor, decision: CombatDecision) {
         if (decision.action == CombatActionType.ATTACK_COMBO) {
-            // Double-tap B for smooth 2-hit normal combo cadence
-            executor.gamepadSetState(
-                lx = decision.lx,
-                ly = decision.ly,
-                rx = decision.rx,
-                buttonsMask = UhidVirtualGamepad.BTN_B
-            )
-            delay(100L)
-            executor.gamepadSetState(
-                lx = decision.lx,
-                ly = decision.ly,
-                rx = decision.rx,
-                buttonsMask = 0
-            )
-            delay(85L)
-            executor.gamepadSetState(
-                lx = decision.lx,
-                ly = decision.ly,
-                rx = decision.rx,
-                buttonsMask = UhidVirtualGamepad.BTN_B
-            )
-            delay(100L)
-            executor.gamepadSetState(lx = 0f, ly = -0.30f, rx = 0f, buttonsMask = 0)
+            // Crisp 3-hit normal combo burst while steering smoothly toward enemy
+            repeat(3) { hit ->
+                executor.gamepadSetState(
+                    lx = decision.lx,
+                    ly = decision.ly,
+                    rx = decision.rx,
+                    buttonsMask = UhidVirtualGamepad.BTN_B
+                )
+                delay(75L)
+                executor.gamepadSetState(
+                    lx = decision.lx,
+                    ly = decision.ly,
+                    rx = if (hit == 2) 0f else decision.rx * 0.6f,
+                    buttonsMask = 0
+                )
+                if (hit < 2) delay(65L)
+            }
+            executor.gamepadSetState(lx = 0f, ly = -0.25f, rx = 0f, buttonsMask = 0)
         } else {
             executor.gamepadSetState(
                 lx = decision.lx,

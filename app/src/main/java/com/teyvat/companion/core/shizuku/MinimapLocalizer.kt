@@ -233,11 +233,26 @@ class MinimapLocalizer(
                             val b = Color.blue(c)
                             val cMax = maxOf(r, g, b)
                             val cMin = minOf(r, g, b)
-                            // Mask cyan player/waypoint icons, white icons, gold/yellow town NPC/shop/quest markers,
-                            // black rim border, and (in zoomed city minimaps) dark-grey circular shop/smith/restaurant badges
-                            val isIcon = (b > 180 && g > 165 && r < 130) ||
-                                (r > 215 && g > 215 && b > 215) ||
-                                (r > 188 && g > 152 && b < 112 && (r - b) > 75) ||
+                            fun isBrightIconCore(pxVal: Int): Boolean {
+                                val pr = Color.red(pxVal)
+                                val pg = Color.green(pxVal)
+                                val pb = Color.blue(pxVal)
+                                return (pb > 180 && pg > 165 && pr < 130) ||
+                                    (pr > 205 && pg > 205 && pb > 205) ||
+                                    (pr > 188 && pg > 152 && pb < 112 && (pr - pb) > 75)
+                            }
+                            // Mask bright cyan/white/gold UI icons, their 5px dark drop-shadow halos
+                            // (Statue of the Seven / Waypoint / Boss badges), black rim border, and
+                            // dark-grey city shop badges so nearby icons never degrade terrain NCC.
+                            val halo = (4.5f * scaleVal).roundToInt().coerceAtLeast(3)
+                            val nearIconHalo = (sx - halo >= 0 && isBrightIconCore(frameBitmap.getPixel(sx - halo, sy))) ||
+                                (sx + halo < fw && isBrightIconCore(frameBitmap.getPixel(sx + halo, sy))) ||
+                                (sy - halo >= 0 && isBrightIconCore(frameBitmap.getPixel(sx, sy - halo))) ||
+                                (sy + halo < fh && isBrightIconCore(frameBitmap.getPixel(sx, sy + halo))) ||
+                                (sx - halo >= 0 && sy - halo >= 0 && isBrightIconCore(frameBitmap.getPixel(sx - halo, sy - halo))) ||
+                                (sx + halo < fw && sy + halo < fh && isBrightIconCore(frameBitmap.getPixel(sx + halo, sy + halo)))
+                            val isIcon = isBrightIconCore(c) ||
+                                nearIconHalo ||
                                 (r < 20 && g < 20 && b < 20) ||
                                 (isCityZoom && cMax < 95 && (cMax - cMin) < 18)
                             if (!isIcon && count < dxList.size) {
@@ -374,7 +389,7 @@ class MinimapLocalizer(
         // Global coarse-to-fine fallback only when explicitly requested or local window truly lost (< 0.38).
         // Flat featureless Mondstadt meadows lock accurately at NCC 0.40..0.52 and must not be hijacked.
         if (forceGlobal || bestNcc < 0.38f) {
-            var gBestNcc = bestNcc
+            var gBestNcc = if (forceGlobal) -1f else bestNcc
             var gBestAx = bestAx
             var gBestAy = bestAy
 
@@ -447,49 +462,72 @@ class MinimapLocalizer(
                     }
                 }
             } else {
+                // Keep top-6 spatially separated coarse peaks so narrow rivers/roads never lose
+                // stride-4 coarse refinement to a slightly flatter false patch elsewhere in Teyvat.
+                val topK = 6
+                val topScore = FloatArray(topK) { -2f }
+                val topAx = IntArray(topK)
+                val topAy = IntArray(topK)
                 var ay = maxR + 4
                 while (ay < atlasH - maxR - 4) {
                     var ax = maxR + 4
                     while (ax < atlasW - maxR - 4) {
                         val sc = evalNcc(ax, ay)
-                        if (sc > gBestNcc) {
-                            gBestNcc = sc
-                            gBestAx = ax
-                            gBestAy = ay
+                        if (sc > topScore[topK - 1]) {
+                            var merged = false
+                            for (k in 0 until topK) {
+                                if (topScore[k] > -1.5f && abs(topAx[k] - ax) <= 10 && abs(topAy[k] - ay) <= 10) {
+                                    if (sc > topScore[k]) {
+                                        topScore[k] = sc; topAx[k] = ax; topAy[k] = ay
+                                    }
+                                    merged = true
+                                    break
+                                }
+                            }
+                            if (!merged) {
+                                topScore[topK - 1] = sc; topAx[topK - 1] = ax; topAy[topK - 1] = ay
+                            }
+                            // Insertion-sort tiny 6-element array descending
+                            for (i in 1 until topK) {
+                                val ks = topScore[i]; val kx = topAx[i]; val ky = topAy[i]
+                                var j = i - 1
+                                while (j >= 0 && topScore[j] < ks) {
+                                    topScore[j + 1] = topScore[j]; topAx[j + 1] = topAx[j]; topAy[j + 1] = topAy[j]
+                                    j--
+                                }
+                                topScore[j + 1] = ks; topAx[j + 1] = kx; topAy[j + 1] = ky
+                            }
                         }
                         ax += 4
                     }
                     ay += 4
                 }
-            }
-
-            if (gBestNcc > bestNcc) {
-                if (!isCityZoom) {
-                    val mAx = gBestAx
-                    val mAy = gBestAy
+                for (k in 0 until topK) {
+                    if (topScore[k] < 0.25f) break
+                    var pNcc = topScore[k]
+                    var pAx = topAx[k]
+                    var pAy = topAy[k]
+                    val mAx = pAx; val mAy = pAy
                     for (oy2 in -4..4 step 2) {
                         for (ox2 in -4..4 step 2) {
                             val sc = evalNcc(mAx + ox2, mAy + oy2)
-                            if (sc > gBestNcc) {
-                                gBestNcc = sc
-                                gBestAx = mAx + ox2
-                                gBestAy = mAy + oy2
-                            }
+                            if (sc > pNcc) { pNcc = sc; pAx = mAx + ox2; pAy = mAy + oy2 }
                         }
                     }
-                }
-                val fAx = gBestAx
-                val fAy = gBestAy
-                for (oy3 in -2..2) {
-                    for (ox3 in -2..2) {
-                        val sc = evalNcc(fAx + ox3, fAy + oy3)
-                        if (sc > gBestNcc) {
-                            gBestNcc = sc
-                            gBestAx = fAx + ox3
-                            gBestAy = fAy + oy3
+                    val fAx = pAx; val fAy = pAy
+                    for (oy3 in -2..2) {
+                        for (ox3 in -2..2) {
+                            val sc = evalNcc(fAx + ox3, fAy + oy3)
+                            if (sc > pNcc) { pNcc = sc; pAx = fAx + ox3; pAy = fAy + oy3 }
                         }
                     }
+                    if (pNcc > gBestNcc) {
+                        gBestNcc = pNcc; gBestAx = pAx; gBestAy = pAy
+                    }
                 }
+            }
+
+            if (gBestNcc > -1f) {
                 val acceptGlobalThreshold = when {
                     isCityZoom -> 0.66f
                     isNightTinted -> 0.56f

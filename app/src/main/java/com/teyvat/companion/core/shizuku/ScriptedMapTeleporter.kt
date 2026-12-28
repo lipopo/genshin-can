@@ -589,7 +589,7 @@ class ScriptedMapTeleporter(
                 }
                 y += 8
             }
-            return total > 0 && (parchment.toFloat() / total) > 0.42f
+            return total > 0 && (parchment.toFloat() / total) > 0.26f
         }
 
         /**

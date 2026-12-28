@@ -883,6 +883,13 @@ class GenshinFrameFeatureExtractor {
                         postureClimbing = 1f
                         prevWasClimbing = true
                         prevWasGliding = false
+                    } else if (!prevWasGliding && (verticalFlow >= 0.14f || bWhite >= 0.032f)) {
+                        // Accidental fall off a cliff hides RB/RT while keeping the Plunge-Attack [B] icon
+                        // and fast upward terrain optical flow (verticalFlow > 0). Mark AIRBORNE so the
+                        // controller pulses [A] once to deploy the wind glider before transitioning to GLIDING!
+                        postureAirborne = 1f
+                        prevWasClimbing = false
+                        prevWasGliding = true
                     } else {
                         postureGliding = 1f
                         prevWasGliding = true
@@ -892,8 +899,8 @@ class GenshinFrameFeatureExtractor {
                 else -> {
                     prevWasGliding = false
                     prevWasClimbing = false
-                    // Real-device Xbox HUD truth: B disappears ONLY when genuinely airborne (immune to nighttime blue rocks!)
-                    if (bWhite < 0.025f) {
+                    // Real-device Xbox HUD truth: B disappears when airborne, OR strong freefall optical flow
+                    if (bWhite < 0.025f || (verticalFlow >= 0.22f && lowerDropoffRisk >= 0.12f)) {
                         postureAirborne = 1f
                     }
                 }

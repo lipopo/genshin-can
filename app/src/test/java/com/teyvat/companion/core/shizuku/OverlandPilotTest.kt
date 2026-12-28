@@ -435,4 +435,32 @@ class OverlandPilotTest {
         assertEquals("Expected in-place pivot on 95 deg reversal", 0f, sharp.ly, 0f)
         assertTrue("Expected decisive right pivot, got rx=${sharp.rx}", sharp.rx > 0.7f)
     }
+
+    @Test fun accidentalFallDeploysGliderOnceWithCooldownAndEmergencyRedeploys() {
+        val pilot = OverlandPilot(null)
+        val p = NavPoint(0f, 0f)
+        val target = NavPoint(100f, 0f)
+        val falling = ground.copy(postureAirborne = 1f, postureGliding = 0f, verticalFlow = 0.24f)
+
+        // Tick 1: freefall triggers a single crisp BTN_A glider deploy pulse
+        val d1 = requireNotNull(pilot.decide(decision(5f, falling), p, target, null, 0.0, screen))
+        assertEquals("Expected BTN_A on first falling tick", UhidVirtualGamepad.BTN_A, d1.buttonsMask)
+        assertEquals(150L, d1.holdMs)
+
+        // Ticks 2 & 3: cooldown suppresses repeat BTN_A so an opening glider is never folded back up
+        val d2 = requireNotNull(pilot.decide(decision(5f, falling), p, target, null, 0.0, screen))
+        val d3 = requireNotNull(pilot.decide(decision(5f, falling), p, target, null, 0.0, screen))
+        assertEquals("Tick 2 must not double-tap BTN_A", 0, d2.buttonsMask)
+        assertEquals("Tick 3 must not double-tap BTN_A", 0, d3.buttonsMask)
+
+        // Tick 4: stable gliding holds steady with zero button presses
+        val stableGlide = ground.copy(postureGliding = 1f, verticalFlow = 0.06f)
+        val d4 = requireNotNull(pilot.decide(decision(0f, stableGlide), p, target, null, 0.0, screen))
+        assertEquals(0, d4.buttonsMask)
+
+        // Tick 5: high-speed downward plunge during glide state triggers emergency glider redeploy
+        val fastDrop = ground.copy(postureGliding = 1f, verticalFlow = 0.30f)
+        val d5 = requireNotNull(pilot.decide(decision(0f, fastDrop), p, target, null, 0.0, screen))
+        assertEquals("Expected emergency BTN_A redeploy on fast drop", UhidVirtualGamepad.BTN_A, d5.buttonsMask)
+    }
 }

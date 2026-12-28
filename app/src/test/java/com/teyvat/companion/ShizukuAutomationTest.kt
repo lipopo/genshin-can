@@ -945,6 +945,57 @@ class ShizukuAutomationTest {
     }
 
     @Test
+    fun upgradedCombatSpecialistOpensWithSkillAndEmergencySwapsAt35PercentHp() {
+        val combat = com.teyvat.companion.core.shizuku.JevCombatSpecialist()
+        val healthySnap = com.teyvat.companion.core.shizuku.ScreenStateSnapshot(
+            state = com.teyvat.companion.core.shizuku.GenshinScreenState.OPEN_WORLD_GAMEPAD,
+            confidence = 0.95f,
+            controlMode = com.teyvat.companion.core.shizuku.GenshinControlMode.XBOX_GAMEPAD,
+            combatEngaged = true,
+            combatScore = 0.75f,
+            enemyDirectionHint = 0.1f,
+            activeHpRatio = 0.85f,
+            partySlotHpRatios = floatArrayOf(0.95f, 0.80f, 0.60f),
+            partyAliveCount = 4,
+            skillEReady = false,
+            burstQReady = false
+        )
+        val open = combat.decide(healthySnap)
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.CAST_SKILL_E, open.action)
+        assertEquals(1f, open.rt, 0.01f)
+
+        val lowSnap = healthySnap.copy(activeHpRatio = 0.35f)
+        val swap = combat.decide(lowSnap)
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.EMERGENCY_SWAP, swap.action)
+        assertEquals(UhidVirtualGamepad.DPAD_UP, swap.dpad)
+
+        val shieldAfterSwap = combat.decide(healthySnap.copy(activeHpRatio = 0.95f))
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.SHIELD_OR_HEAL_SKILL, shieldAfterSwap.action)
+        assertEquals(1f, shieldAfterSwap.rt, 0.01f)
+
+        // CLEAR_CAMP routing: always survives at <30% HP, always engages combat when enemies present,
+        // loots when calm, and traverses/patrols otherwise.
+        val router = com.teyvat.companion.core.shizuku.WorkflowBrainRouter
+        val clearCamp = com.teyvat.companion.core.shizuku.AgentMissionType.CLEAR_CAMP
+        assertEquals(
+            com.teyvat.companion.core.shizuku.WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
+            router.decideRoute(healthySnap.copy(activeHpRatio = 0.22f, combatEngaged = true), clearCamp, autoCombatEnabled = false, autoLootEnabled = true)
+        )
+        assertEquals(
+            com.teyvat.companion.core.shizuku.WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT,
+            router.decideRoute(healthySnap.copy(activeHpRatio = 0.80f, combatEngaged = true), clearCamp, autoCombatEnabled = false, autoLootEnabled = true)
+        )
+        assertEquals(
+            com.teyvat.companion.core.shizuku.WorkflowBrainRouter.RouteAction.COLLECT_LOOT,
+            router.decideRoute(healthySnap.copy(combatEngaged = false, lootInteractPrompt = true), clearCamp, autoCombatEnabled = true, autoLootEnabled = true)
+        )
+        assertEquals(
+            com.teyvat.companion.core.shizuku.WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP,
+            router.decideRoute(healthySnap.copy(combatEngaged = false, lootInteractPrompt = false), clearCamp, autoCombatEnabled = true, autoLootEnabled = true)
+        )
+    }
+
+    @Test
     fun jevV864DPolicyWallBrakeStaminaGatesAntiLoopCruiseLockAndPdDampingWork() {
         // 1. Verify 64D feature vector packing from JevV7MotionContext + JevV8TacticalContext
         val feat64 = com.teyvat.companion.core.shizuku.GenshinFrameFeatures(

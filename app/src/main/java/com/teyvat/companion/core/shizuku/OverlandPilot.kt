@@ -35,6 +35,15 @@ internal class ProgressWatch {
         private set
     private var ticks = 0
 
+    fun reset() {
+        anchor = null
+        bestDistance = Float.POSITIVE_INFINITY
+        lastGain = 0
+        nearTicks = 0
+        attempts = 0
+        ticks = 0
+    }
+
     enum class State { FOLLOW, ESCAPE, STOP }
     fun observe(pos: NavPoint, distance: Float, highRisk: Boolean, climbing: Boolean): State {
         ticks++
@@ -72,6 +81,7 @@ internal class OverlandPilot(private val model: StallModel?) {
     private var previousHeading = 0.0
     private var alignedSteps = 0
     private var lastJump = -10
+    private var lastGliderDeploy = -10
     private var step = 0
     private var swapRequested = false
     private var cliffAnchor: NavPoint? = null
@@ -85,6 +95,24 @@ internal class OverlandPilot(private val model: StallModel?) {
     private var rejectScanSide = -1f
     var stopReason = "自主徒步已停止"
         private set
+
+    fun resetAfterTeleport() {
+        watch.reset()
+        escapeSteps = 0
+        dryPos = null
+        swimGoal = null
+        lastHeading = null
+        lastTurn = 0f
+        previousOrigin = null
+        alignedSteps = 0
+        cliffAnchor = null
+        lastCliffPosture = 0
+        climbGlideFlickers = 0
+        climbStagnantTicks = 0
+        rejectScanTicks = 0
+        rejectScanEpisodes = 0
+        rejectScanAnchor = null
+    }
 
     private fun stop(reason: String): AgentActionProposal? {
         stopReason = reason
@@ -148,8 +176,26 @@ internal class OverlandPilot(private val model: StallModel?) {
             climbStagnantTicks = 0
             cliffAnchor = null
         }
-        if (f.isGliding || f.isAirborne) {
-            return base.copy(rt = 0f, dpad = 0, buttonsMask = base.buttonsMask and allowedAirMask, holdMs = 320)
+        if (f.isAirborne && !f.isGliding) {
+            // Accidental fall / jump off ledge: send one crisp [A] tap with 3-tick cooldown to open glider
+            // without ever double-tapping [A] and folding an already-open glider!
+            val shouldDeploy = (step - lastGliderDeploy) >= 3
+            if (shouldDeploy) lastGliderDeploy = step
+            return move(
+                label = if (shouldDeploy) "坠落自动开翼" else "空中调整姿态",
+                ly = -0.80f,
+                rx = (core.bearingDeg / 90f).coerceIn(-0.45f, 0.45f),
+                mask = if (shouldDeploy) UhidVirtualGamepad.BTN_A else 0,
+                ms = if (shouldDeploy) 150L else 260L
+            )
+        }
+        if (f.isGliding) {
+            // Emergency freefall recovery if glider folded unexpectedly while falling fast
+            if (f.verticalFlow >= 0.26f && (step - lastGliderDeploy) >= 4) {
+                lastGliderDeploy = step
+                return move("高速坠落补开滑翔伞", ly = -0.80f, mask = UhidVirtualGamepad.BTN_A, ms = 150L)
+            }
+            return base.copy(rt = 0f, dpad = 0, buttonsMask = 0, holdMs = 320)
         }
         if (f.isClimbing) {
             escapeSteps = 0

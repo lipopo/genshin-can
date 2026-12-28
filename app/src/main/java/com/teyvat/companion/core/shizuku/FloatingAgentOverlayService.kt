@@ -315,9 +315,15 @@ class FloatingAgentOverlayService : Service() {
         panel.addView(vSpace(dp(6)))
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(makeActionBtn("✋ 拾取对话", "#245447", "#E6FFF6") {
+        row2.addView(makeActionBtn("🔥 清怪闭环", "#8A3B12", "#FFF1E0") {
             setExpanded(false)
-            brain().startMission(AgentMissionType.LOOT_AND_DIALOG)
+            brain().startMission(
+                mission = AgentMissionType.CLEAR_CAMP,
+                targetName = "风起地史莱姆营地",
+                targetX = 435f,
+                targetY = 490f,
+                noTeleportOverland = false
+            )
         })
         row2.addView(hSpace(dp(6)))
         row2.addView(makeActionBtn("🎮 切手柄", "#3A3268", "#EFEAFF") {
@@ -371,6 +377,7 @@ class FloatingAgentOverlayService : Service() {
     private fun updateBallAppearance(snap: AgentBrainSnapshot) {
         val (label, strokeHex, textHex) = when {
             !snap.running -> Triple("JEV", "#E6C27A", "#F5DFB0")
+            snap.specialist == ActiveSpecialist.MAP_TELEPORT -> Triple("传送", "#6CC8FF", "#DFF4FF")
             snap.specialist == ActiveSpecialist.COMBAT -> Triple("战斗", "#FF5C6C", "#FFD6DA")
             snap.specialist == ActiveSpecialist.UI_INTERACTION -> Triple("UI", "#FFB84D", "#FFE8C2")
             snap.specialist == ActiveSpecialist.TRAVERSAL_JEV -> Triple("跑图", "#38D39F", "#C8FFEE")
