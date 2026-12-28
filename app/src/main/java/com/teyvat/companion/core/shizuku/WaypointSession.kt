@@ -31,7 +31,8 @@ internal class WaypointSession(
     }
 
     fun observe(tick: Int, time: Long, heading: Double, route: Double, frame: Bitmap,
-                vision: VisualTraversabilityPrediction?, features: GenshinFrameFeatures): VisualWaypoint {
+                vision: VisualTraversabilityPrediction?, features: GenshinFrameFeatures,
+                onRoad: Boolean = false, gridAheadWater: Float = -1f): VisualWaypoint {
         if (tick != previousTick + 1 || time - previousTime !in 1L..2000L) reset()
         previousTick = tick
         previousTime = time
@@ -44,7 +45,8 @@ internal class WaypointSession(
             requireNotNull(it.predictFrame(chw, route - heading).waypointProbabilities)
         }
         return planner.select(tick, time, heading, route, vision, features.lowerDropoffRisk, heatmap,
-            lowVisibility = lowVisibility(pixels), headingObserved = features.headingObserved)
+            lowVisibility = lowVisibility(pixels), headingObserved = features.headingObserved,
+            onRoad = onRoad, gridAheadWater = gridAheadWater)
     }
 
     fun record(session: String, tick: Int, ts: Long, time: Long, pos: NavPoint, heading: Double,

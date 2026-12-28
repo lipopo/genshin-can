@@ -39,7 +39,8 @@ internal class VisualWaypointPlanner {
     fun select(
         tick: Int, timeMs: Long, heading: Double, route: Double,
         vision: VisualTraversabilityPrediction?, lowerDrop: Float,
-        heatmap: FloatArray? = null, lowVisibility: Boolean = false, headingObserved: Boolean = true
+        heatmap: FloatArray? = null, lowVisibility: Boolean = false, headingObserved: Boolean = true,
+        onRoad: Boolean = false, gridAheadWater: Float = -1f
     ): VisualWaypoint {
         fun reject(reason: String): VisualWaypoint {
             reset()
@@ -57,7 +58,14 @@ internal class VisualWaypointPlanner {
             return VisualWaypoint(WaypointState.TURN, "offscreen", route, route)
         }
         if (lowerDrop >= .15f || vision.dropoffRisk >= .48f) return reject("edge")
-        if (vision.waterAheadRisk >= .55f) return reject("water")
+        // When V5 heatmap is active and the official terrain grid confirms dry road/land ahead,
+        // prevent legacy V4 from mistaking nighttime moonlit blue cobblestone for water while
+        // preserving strict refusal for genuine water (gridAheadWater >= 0.30 or extreme V4 risk).
+        val dryConfirmedForV5 = heatmap != null && (onRoad || (gridAheadWater in 0f..0.15f))
+        val waterVetoThreshold = if (dryConfirmedForV5) .80f else .55f
+        if (vision.waterAheadRisk >= waterVetoThreshold || (heatmap != null && gridAheadWater >= .45f && vision.waterAheadRisk >= .45f)) {
+            return reject("water")
+        }
         if (vision.deadWallRisk >= .60f || vision.groundWalkable < .30f) return reject("blocked")
         if (tick != lastTick + 1 || timeMs - lastTime !in 1L..2000L ||
             lastHeading?.let { abs(degrees(heading - it)) > 35 } == true) reset()
@@ -85,12 +93,19 @@ internal class VisualWaypointPlanner {
             // Categorical V5 output: 7 rows x 12 columns, plus "no visible waypoint".
             if (heatmap.size != 85 || heatmap.any { it !in 0f..1f } ||
                 abs(heatmap.sum() - 1f) > .001f) return reject("invalid_heatmap")
-            if (heatmap.last() >= .35f) return reject("no_point")
+            val noPointProb = heatmap.last()
+            if (noPointProb >= .35f) return reject("no_point")
             for (i in 0 until 84) {
-                val u = (i % 12 + .5f) / 12
+                val col = i % 12
+                val u = (col + .5f) / 12
                 val v = (i / 12 + .5f) / 7
-                if (v !in 0.40f..0.87f || u !in 0.10f..0.90f || heatmap[i] < .15f ||
-                    heatmap[i] <= heatmap.last()) continue
+                if (v !in 0.40f..0.87f || u !in 0.10f..0.90f || heatmap[i] <= noPointProb) continue
+                val corridorMass = heatmap[i] +
+                    (if (col > 1) heatmap[i - 1] else 0f) +
+                    (if (col < 10) heatmap[i + 1] else 0f)
+                val strongPeak = heatmap[i] >= .15f
+                val spreadRoadCorridor = noPointProb < .22f && heatmap[i] >= .11f && corridorMass >= .28f
+                if (!strongPeak && !spreadRoadCorridor) continue
                 // Approximate camera model using V4's +/-55 degree span. Verify on each device.
                 val angle = Math.toDegrees(atan((2 * u - 1) * tan(Math.toRadians(55.0))))
                 if (abs(angle - error) > 80) continue

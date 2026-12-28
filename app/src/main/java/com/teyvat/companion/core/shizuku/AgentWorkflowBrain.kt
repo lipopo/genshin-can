@@ -1114,8 +1114,12 @@ class AgentWorkflowBrain(
 
                         val goal = if (navOverrideTag == null && !rawFeat.isSwimming && !rawFeat.isClimbing &&
                             !rawFeat.isAirborne && !rawFeat.isGliding && !rawFeat.isDiving) {
-                            visualSession?.observe(tick, liveSession.observedMs, headingRadNow,
-                                desiredBearingRad, bmp, pred3d, rawFeat)
+                            visualSession?.observe(
+                                tick, liveSession.observedMs, headingRadNow,
+                                desiredBearingRad, bmp, pred3d, rawFeat,
+                                onRoad = hasGps && terrainGrid?.isRoadAt(liveX, liveY) == true,
+                                gridAheadWater = if (hasGps && terrainGrid != null) gridLookahead.aheadWater else -1f
+                            )
                         } else {
                             visualSession?.reset()
                             null

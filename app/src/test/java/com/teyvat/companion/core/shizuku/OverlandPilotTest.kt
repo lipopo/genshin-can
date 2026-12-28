@@ -283,4 +283,38 @@ class OverlandPilotTest {
         assertTrue("Expected stagnant climb guard to stop", stoppedOnStagnant)
         assertTrue(climbPilot.stopReason.contains("攀爬受阻"))
     }
+
+    @Test fun heatmapIgnoresMoonlitCobblestoneFalseWaterButRejectsRealWaterAndSupportsSpreadCorridor() {
+        val planner = VisualWaypointPlanner()
+        val roadHeat = FloatArray(85).apply {
+            this[3 * 12 + 5] = 0.13f
+            this[3 * 12 + 6] = 0.13f
+            this[3 * 12 + 7] = 0.10f
+            this[84] = 0.06f
+            val rem = 1f - 0.42f
+            for (c in 0 until 84) if (this[c] == 0f) this[c] = rem / 81f
+        }
+        val moonlitRoad = open.copy(waterAheadRisk = 0.65f)
+        // Dry road confirmed by terrain grid: calibrated spread corridor tracks cleanly without false water veto.
+        val ok = planner.select(1, 1000, 0.0, 0.0, moonlitRoad, 0f, roadHeat, onRoad = true, gridAheadWater = 0.0f)
+        assertEquals(WaypointState.TRACK, ok.state)
+        assertEquals("heatmap", ok.reason)
+        // Genuine water confirmed by terrain grid or extreme V4 risk still rejects strictly.
+        val realWater = planner.select(2, 1800, 0.0, 0.0, moonlitRoad, 0f, roadHeat, onRoad = false, gridAheadWater = 0.55f)
+        assertEquals(WaypointState.REJECT, realWater.state)
+        assertEquals("water", realWater.reason)
+        val extremeWater = planner.select(3, 2600, 0.0, 0.0, open.copy(waterAheadRisk = 0.85f), 0f, roadHeat, onRoad = true, gridAheadWater = 0.0f)
+        assertEquals(WaypointState.REJECT, extremeWater.state)
+        assertEquals("water", extremeWater.reason)
+        // High no_point probability (0.28) with low peak (<0.15) still rejects as uncertain.
+        val ambiguous = FloatArray(85).apply {
+            this[3 * 12 + 5] = 0.13f
+            this[3 * 12 + 6] = 0.13f
+            this[84] = 0.28f
+            val rem = 1f - 0.54f
+            for (c in 0 until 84) if (this[c] == 0f) this[c] = rem / 82f
+        }
+        val rej = planner.select(4, 3400, 0.0, 0.0, open, 0f, ambiguous, onRoad = true, gridAheadWater = 0.0f)
+        assertEquals(WaypointState.REJECT, rej.state)
+    }
 }
