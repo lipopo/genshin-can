@@ -277,10 +277,12 @@ internal class OverlandPilot(private val model: StallModel?) {
             }
             previousOrigin = null
         }
-        if (abs(error) > 17 && watch.nearTicks <= 6) {
+        // Only halt forward motion to pivot in place on sharp reversals (>42 deg); for moderate
+        // route bends (10..42 deg), keep walking smoothly forward while turning the camera!
+        if (abs(error) > 42 && watch.nearTicks <= 6) {
             previousOrigin = null
             alignedSteps = 0
-            val duration = (1000 * abs(error) / yawSpeed).toLong().coerceIn(115, 580)
+            val duration = (1000 * abs(error) / yawSpeed).toLong().coerceIn(140, 580)
             return move("对准航点", 0f, rx = if (error > 0) .84f else -.84f, ms = duration)
         }
         if (previousOrigin == null) {
@@ -300,11 +302,18 @@ internal class OverlandPilot(private val model: StallModel?) {
             f.staminaRatio > .42f && (f.v8.cnnDeadWallRisk > .55f || f.v8.flowBlockedWhileFwd > .55f))
             return move("跨越障碍", mask = UhidVirtualGamepad.BTN_A, ms = 240)
         alignedSteps++
-        val sprint = !danger && !wet && f.staminaRatio > .64f && abs(error) < 10 &&
+        val sprint = !danger && !wet && f.staminaRatio > .64f && abs(error) < 12 &&
             alignedSteps % 4 in 1..2 && base.buttonsMask and UhidVirtualGamepad.BTN_RB != 0
-        val lateral = (sin(Math.toRadians(error.coerceIn(-40.0, 40.0))) +
+        val smoothRx = if (abs(error) > 10.0) (error / 52.0).coerceIn(-0.65, 0.65).toFloat() else 0f
+        val smoothLy = if (abs(error) <= 32.0) -1f else -0.84f
+        val lateral = (sin(Math.toRadians(error.coerceIn(-40.0, 40.0))) * 0.55 +
             core.rawPolicyDecision.lx.coerceIn(-.18f, .18f) * .35f).toFloat()
-        return move("循路推进", -1f, lateral, mask = if (sprint) UhidVirtualGamepad.BTN_RB else 0,
-            ms = if (danger || wet || pos.distanceTo(target) < 24f) 560 else 1120)
+        val label = if (abs(error) > 10.0) "行进转向" else "循路推进"
+        val stepMs = when {
+            abs(error) > 10.0 -> (1000 * abs(error) / yawSpeed).toLong().coerceIn(130, 480)
+            danger || wet || pos.distanceTo(target) < 24f -> 560L
+            else -> 1120L
+        }
+        return move(label, smoothLy, lateral, rx = smoothRx, mask = if (sprint) UhidVirtualGamepad.BTN_RB else 0, ms = stepMs)
     }
 }

@@ -334,10 +334,19 @@ class UnifiedNavigationCore(
                 note = "改进规则巡航"
             }
             else -> {
-                if (abs(bearingDeg) > 18f) {
-                    outRx = (0.65f * bearingSteer + 0.35f * rawDec.rx).coerceIn(-0.85f, 0.85f)
-                } else if (abs(bearingDeg) <= 10f && abs(rawDec.rx) < 0.28f) {
-                    outRx = 0f
+                if (abs(bearingDeg) > 62f) {
+                    // Only pause forward motion on sharp reversals (>62 deg)
+                    outLy = 0f
+                    outRx = (0.80f * bearingSteer + 0.20f * rawDec.rx).coerceIn(-0.88f, 0.88f)
+                    note = "大幅转向对准"
+                } else {
+                    // Keep walking smoothly while continuously adjusting direction on open terrain
+                    if (grounded && outLy > -0.78f) outLy = if (abs(bearingDeg) <= 34f) -0.96f else -0.82f
+                    if (abs(bearingDeg) > 10f) {
+                        outRx = (0.65f * bearingSteer + 0.35f * rawDec.rx).coerceIn(-0.72f, 0.72f)
+                    } else if (abs(rawDec.rx) < 0.28f) {
+                        outRx = 0f
+                    }
                 }
                 if (f.staminaRatio < 0.35f) outMask = outMask and UhidVirtualGamepad.BTN_RB.inv()
                 outMask = outMask and UhidVirtualGamepad.BTN_B.inv()

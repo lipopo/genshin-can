@@ -141,11 +141,11 @@ object WorkflowBrainRouter {
             return RouteAction.IDLE_MONITOR
         }
 
-        // 4a. Combat preemption (only brawl when HP is safe)
+        // 4a. Combat preemption (engage down to 30% HP; <30% handled by global SURVIVAL_EVADE above)
         val allowCombatNow = when (mission) {
             AgentMissionType.COMBAT_SPECIALIST -> true
-            AgentMissionType.DAILY_FULL_ROUTINE -> autoCombatEnabled && snapshot.activeHpRatio >= 0.35f
-            AgentMissionType.SMART_NAVIGATE -> autoCombatEnabled && snapshot.activeHpRatio >= 0.40f
+            AgentMissionType.DAILY_FULL_ROUTINE -> autoCombatEnabled && snapshot.activeHpRatio >= 0.30f
+            AgentMissionType.SMART_NAVIGATE -> autoCombatEnabled && snapshot.activeHpRatio >= 0.30f
             else -> false
         }
         if (snapshot.combatEngaged && allowCombatNow) {
@@ -506,6 +506,7 @@ class AgentWorkflowBrain(
         if (savedPrior != null) {
             liveX = savedPrior.x
             liveY = savedPrior.y
+            forceNextGlobalSnap = false
         }
         val terrainGrid = planner?.terrainGrid
         val gpsHistory = ArrayDeque<Pair<Float, Float>>()
@@ -759,7 +760,7 @@ class AgentWorkflowBrain(
                                     forceGlobal = false
                                 )
                             } else null
-                            val usedGlobal = localTry == null || localTry.ncc < 0.50f
+                            val usedGlobal = localTry == null || localTry.ncc < 0.38f
                             val fix = if (!usedGlobal) localTry else localizer.localize(
                                 frameBitmap = bmp,
                                 priorPos = NavPoint(liveX, liveY),
@@ -769,14 +770,18 @@ class AgentWorkflowBrain(
                             val jumpDist = if (fix != null && hasGps) {
                                 kotlin.math.hypot((fix.pos.x - liveX).toDouble(), (fix.pos.y - liveY).toDouble())
                             } else 0.0
-                            // - Cold global snap (!hasGps): require >=0.78f in water (blocks Cider Lake) or >=0.68f on dry land
-                            // - Local tracking (jumpDist <= 120): accept >=0.50f so Domain/Waypoint/Boss icons on the minimap NEVER freeze GPS!
-                            // - Medium local (120 < jumpDist <= 180): accept >=0.62f
-                            // - Long global jump (>180u): require >=0.82f so noisy frames never teleport GPS across continents!
+                            // - Cold global snap (!hasGps): require >=0.70f in water or >=0.68f on dry land
+                            // - Tight continuous local tracking (jumpDist <= 28): accept >=0.38f so flat
+                            //   featureless Mondstadt meadows (true NCC 0.40..0.52) never freeze GPS!
+                            // - Medium local (28 < jumpDist <= 120): accept >=0.50f
+                            // - Extended local (120 < jumpDist <= 180): accept >=0.62f
+                            // - Long global jump (>180u): require >=0.82f so noisy frames never teleport GPS!
                             val validFix = fix != null && (
                                 if (!hasGps) {
-                                    if (usedGlobal) fix.ncc >= (if (rawFeat.isSwimming) 0.70f else 0.68f)
-                                    else fix.ncc >= 0.60f
+                                    if (usedGlobal) fix.ncc >= (if (rawFeat.isSwimming) 0.70f else 0.56f)
+                                    else fix.ncc >= 0.50f
+                                } else if (!usedGlobal && jumpDist <= 28.0) {
+                                    fix.ncc >= 0.38f
                                 } else if (jumpDist <= 120.0) {
                                     fix.ncc >= 0.50f
                                 } else if (jumpDist <= 180.0) {
@@ -785,12 +790,20 @@ class AgentWorkflowBrain(
                                     fix.ncc >= 0.82f
                                 }
                             )
-                            if (pilot != null && (!validFix || jumpDist > 48.0 || fix.ncc < .60f)) {
+                            val minPilotNcc = when {
+                                hasGps && !usedGlobal && jumpDist <= 28.0 -> 0.38f
+                                !hasGps && !rawFeat.isSwimming -> 0.56f
+                                else -> 0.60f
+                            }
+                            if (pilot != null && (!validFix || jumpDist > 48.0 || fix.ncc < minPilotNcc)) {
                                 executor.gamepadReset()
                                 replayLogger.discardPending()
                                 arrivalFixes = 0
                                 missedFixes++
-                                forceNextGlobalSnap = missedFixes >= 2
+                                if (missedFixes == 1 || missedFixes == 7) {
+                                    logMissedGpsFix(missedFixes, fix, jumpDist)
+                                }
+                                forceNextGlobalSnap = !hasGps || (missedFixes % 2 == 0)
                                 if (missedFixes >= 8) {
                                     finishWorkflow("无法可靠定位，已停止移动", MissionOutcome.BLOCKED)
                                     return
@@ -1011,38 +1024,12 @@ class AgentWorkflowBrain(
                                 wallFollowTicksLeft = 34
                                 logLine("🛣 脱困回吸最近官道(#2)：离开野区峭壁，重回大路(${wallFollowTicksLeft}步)！")
                             } else if (escapeCountInSpot >= 2) {
-                                val offsetsDeg = doubleArrayOf(0.0, -45.0, 45.0, -90.0, 90.0, -135.0, 135.0, 180.0)
-                                val candidates = offsetsDeg.map { off ->
-                                    val rad = baseGoalRad + Math.toRadians(off)
-                                    val safe = if (hasGps && terrainGrid != null) {
-                                        val la = terrainGrid.sampleDirectionalLookahead(liveX, liveY, rad)
-                                        var rayScore = 0f
-                                        for (d in doubleArrayOf(16.0, 32.0, 48.0)) {
-                                            val cls = terrainGrid.classAtWorld(
-                                                (liveX + kotlin.math.cos(rad) * d).toFloat(),
-                                                (liveY + kotlin.math.sin(rad) * d).toFloat()
-                                            )
-                                            rayScore += when (cls) {
-                                                TeyvatTerrainCostGrid.CLASS_ROAD -> 0.85f
-                                                TeyvatTerrainCostGrid.CLASS_PLAINS -> 0.45f
-                                                TeyvatTerrainCostGrid.CLASS_HILLS -> 0.15f
-                                                else -> -1.4f
-                                            }
-                                        }
-                                        rayScore + 0.4f * (la.leftSafe + la.rightSafe) - 1.2f * la.aheadWater
-                                    } else 0f
-                                    Triple(off, rad, safe)
-                                }.sortedByDescending { it.third }
-                                val positiveSafe = candidates.filter { it.third > 0f }
-                                val pool = if (positiveSafe.isNotEmpty()) positiveSafe else candidates.take(1)
-                                val chosen = pool[(escapeCountInSpot - 2) % minOf(3, pool.size)]
-                                val dryFallback = if (chosen.third <= 0f && hasGps) {
-                                    terrainGrid?.bearingToNearestDryLand(liveX, liveY)
-                                        ?: terrainGrid?.bearingToNearestRoad(liveX, liveY)
-                                } else null
-                                wallFollowTargetRad = dryFallback ?: chosen.second
+                                val (chosenOff, chosenRad, chosenSafe) = pickTerrainEscapeHeading(
+                                    baseGoalRad, escapeCountInSpot, hasGps, terrainGrid, liveX, liveY
+                                )
+                                wallFollowTargetRad = chosenRad
                                 wallFollowTicksLeft = if (escapeCountInSpot >= 3) 36 else 24
-                                logLine("🧭 A*地形避崖脱困(#$escapeCountInSpot)：偏转 ${chosen.first.toInt()}° (safe=${String.format(Locale.US, "%.2f", chosen.third)}, ${wallFollowTicksLeft}步)！")
+                                logLine("🧭 A*地形避崖脱困(#$escapeCountInSpot)：偏转 ${chosenOff.toInt()}° (safe=${String.format(Locale.US, "%.2f", chosenSafe)}, ${wallFollowTicksLeft}步)！")
                             } else {
                                 val (bestHeading, bestScore) = scanOpenCorridorHeading(
                                     baseGoalRad = baseGoalRad,
@@ -1220,11 +1207,31 @@ class AgentWorkflowBrain(
                                 recordGoal("not_applied")
                                 throw blocked
                             }
+                            val keepSmoothStride = finalLy <= -0.5f && finalMask == 0 && action.dpad == 0 &&
+                                !fusedFeat.isClimbing && !fusedFeat.isAirborne && !fusedFeat.isGliding
+                            var completedHold = false
                             try {
                                 delay(action.holdMs)
+                                completedHold = true
                             } finally {
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                                    executor.gamepadReset()
+                                    if (completedHold && keepSmoothStride) {
+                                        // On straight cruise (rx == 0), stick is already held cleanly; only zero
+                                        // camera yaw after curved walk-while-steer steps so ActionGate never expires.
+                                        if (kotlin.math.abs(finalRx) > 0.01f) {
+                                            runCatching {
+                                                executor.gamepadSetState(
+                                                    lx = finalLx * 0.35f,
+                                                    ly = finalLy,
+                                                    rx = 0f,
+                                                    rt = 0f,
+                                                    buttonsMask = 0
+                                                )
+                                            }.onFailure { runCatching { executor.gamepadReset() } }
+                                        }
+                                    } else {
+                                        runCatching { executor.gamepadReset() }
+                                    }
                                 }
                             }
                         } else actuateWithPulseDamping(
@@ -1315,6 +1322,53 @@ class AgentWorkflowBrain(
             markStep("main_loop", stepStatus, "结束状态=${finalOutcome.zhLabel} ($tick 步, 采集${replayLogger.loggedTransitions}条样本)")
             finishWorkflow("运行结束（状态：${finalOutcome.zhLabel}）", outcome = finalOutcome)
         }
+    }
+
+    private fun pickTerrainEscapeHeading(
+        baseGoalRad: Double,
+        escapeCountInSpot: Int,
+        hasGps: Boolean,
+        terrainGrid: TeyvatTerrainCostGrid?,
+        liveX: Float,
+        liveY: Float
+    ): Triple<Double, Double, Float> {
+        val offsetsDeg = doubleArrayOf(0.0, -45.0, 45.0, -90.0, 90.0, -135.0, 135.0, 180.0)
+        val candidates = offsetsDeg.map { off ->
+            val rad = baseGoalRad + Math.toRadians(off)
+            val safe = if (hasGps && terrainGrid != null) {
+                val la = terrainGrid.sampleDirectionalLookahead(liveX, liveY, rad)
+                var rayScore = 0f
+                for (d in doubleArrayOf(16.0, 32.0, 48.0)) {
+                    val cls = terrainGrid.classAtWorld(
+                        (liveX + kotlin.math.cos(rad) * d).toFloat(),
+                        (liveY + kotlin.math.sin(rad) * d).toFloat()
+                    )
+                    rayScore += when (cls) {
+                        TeyvatTerrainCostGrid.CLASS_ROAD -> 0.85f
+                        TeyvatTerrainCostGrid.CLASS_PLAINS -> 0.45f
+                        TeyvatTerrainCostGrid.CLASS_HILLS -> 0.15f
+                        else -> -1.4f
+                    }
+                }
+                rayScore + 0.4f * (la.leftSafe + la.rightSafe) - 1.2f * la.aheadWater
+            } else 0f
+            Triple(off, rad, safe)
+        }.sortedByDescending { it.third }
+        val positiveSafe = candidates.filter { it.third > 0f }
+        val pool = if (positiveSafe.isNotEmpty()) positiveSafe else candidates.take(1)
+        val chosen = pool[(escapeCountInSpot - 2) % minOf(3, pool.size)]
+        val dryFallback = if (chosen.third <= 0f && hasGps) {
+            terrainGrid?.bearingToNearestDryLand(liveX, liveY)
+                ?: terrainGrid?.bearingToNearestRoad(liveX, liveY)
+        } else null
+        return Triple(chosen.first, dryFallback ?: chosen.second, chosen.third)
+    }
+
+    private fun logMissedGpsFix(missedFixes: Int, fix: MinimapFix?, jumpDist: Double) {
+        logLine(
+            "📡 定位未锁定(#$missedFixes): ncc=${String.format(Locale.US, "%.2f", fix?.ncc ?: 0f)} " +
+                "pos=(${fix?.pos?.x?.toInt() ?: 0},${fix?.pos?.y?.toInt() ?: 0}) jump=${jumpDist.toInt()}u"
+        )
     }
 
     private suspend fun performPhysicalUnstick(rawFeat: GenshinFrameFeatures, escapeCountInSpot: Int) {

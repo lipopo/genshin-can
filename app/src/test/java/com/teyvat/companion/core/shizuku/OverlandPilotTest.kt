@@ -420,4 +420,19 @@ class OverlandPilotTest {
         val edgeRej = VisualWaypoint(WaypointState.REJECT, "edge", 0.0, 0.0)
         assertNull(pilotEdge.decide(decision(0f), NavPoint(18f, 0f), target, null, 0.0, screen, edgeRej))
     }
+
+    @Test fun moderateRouteBendWalksSmoothlyWhileSteeringWithoutStopping() {
+        val pilot = OverlandPilot(null)
+        val p = NavPoint(0f, 0f)
+        val target = NavPoint(100f, 50f)
+        // 28 deg bend should keep walking continuously forward while turning camera smoothly
+        val bend = requireNotNull(pilot.decide(decision(28f), p, target, null, 0.0, screen))
+        assertTrue("Expected continuous forward walk on 28 deg bend, got ly=${bend.ly}", bend.ly <= -0.9f)
+        assertTrue("Expected smooth right camera yaw on 28 deg bend, got rx=${bend.rx}", bend.rx in 0.25f..0.65f)
+
+        // Sharp 95 deg reversal should still stop to pivot cleanly in place
+        val sharp = requireNotNull(pilot.decide(decision(95f), p, target, null, 0.0, screen))
+        assertEquals("Expected in-place pivot on 95 deg reversal", 0f, sharp.ly, 0f)
+        assertTrue("Expected decisive right pivot, got rx=${sharp.rx}", sharp.rx > 0.7f)
+    }
 }

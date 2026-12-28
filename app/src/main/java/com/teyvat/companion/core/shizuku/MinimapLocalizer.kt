@@ -107,41 +107,78 @@ class MinimapLocalizer(
             if (zoomFactor == 1.0f && overallBest != null && overallBest.ncc >= 0.72f) break
             if (zoomFactor >= 2.5f && overallBest != null && overallBest.ncc >= 0.78f) break
         }
+        // If a nearby cyan Statue of the Seven / Waypoint icon pulled detectMinimapCenter() off-center
+        // and degraded NCC < 0.72, probe the canonical uncorrupted HUD center at 1.0x wilderness scale.
+        if (overallBest == null || overallBest.ncc < 0.72f) {
+            val canonX = fw * 0.1098f
+            val canonY = fh * 0.1288f
+            if (hypot(mcx - canonX, mcy - canonY) > 2.5f) {
+                val canonFix = localizeAtScale(
+                    frameBitmap = frameBitmap,
+                    fw = fw,
+                    fh = fh,
+                    mcx = canonX,
+                    mcy = canonY,
+                    scaleVal = baseScaleFrom1280,
+                    zoomFactor = 1.0f,
+                    priorPos = priorPos,
+                    headingRad = headingRad,
+                    searchRadiusUnits = searchRadiusUnits,
+                    forceGlobal = forceGlobal,
+                    t0 = t0
+                )
+                if (canonFix != null && (overallBest == null || canonFix.ncc > overallBest.ncc)) {
+                    overallBest = canonFix
+                }
+            }
+        }
         return overallBest
     }
 
     private fun detectMinimapCenter(frameBitmap: Bitmap, fw: Int, fh: Int): Pair<Float, Float> {
         val defaultX = fw * 0.1087f
         val defaultY = fh * 0.1338f
-        val x0 = (fw * 0.065f).toInt().coerceIn(0, fw - 1)
-        val x1 = (fw * 0.155f).toInt().coerceIn(x0 + 1, fw)
-        val y0 = (fh * 0.080f).toInt().coerceIn(0, fh - 1)
-        val y1 = (fh * 0.200f).toInt().coerceIn(y0 + 1, fh)
-        var sumX = 0L
-        var sumY = 0L
-        var hits = 0
-        var y = y0
-        while (y < y1) {
-            var x = x0
-            while (x < x1) {
-                val c = frameBitmap.getPixel(x, y)
-                val r = Color.red(c)
-                val g = Color.green(c)
-                val b = Color.blue(c)
-                if (b > 195 && g > 180 && r < 115 && (b - r) > 90) {
-                    sumX += x
-                    sumY += y
-                    hits++
+        fun scanBox(x0: Int, x1: Int, y0: Int, y1: Int): Pair<Float, Float>? {
+            var sumX = 0L
+            var sumY = 0L
+            var hits = 0
+            var y = y0
+            while (y < y1) {
+                var x = x0
+                while (x < x1) {
+                    val c = frameBitmap.getPixel(x, y)
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val b = Color.blue(c)
+                    if (b > 195 && g > 180 && r < 115 && (b - r) > 90) {
+                        sumX += x
+                        sumY += y
+                        hits++
+                    }
+                    x += 2
                 }
-                x += 2
+                y += 2
             }
-            y += 2
+            if (hits < 8) return null
+            val cx = sumX.toFloat() / hits
+            val cy = sumY.toFloat() / hits
+            return if (hypot(cx - defaultX, cy - defaultY) <= fw * 0.032f) cx to cy else null
         }
-        if (hits < 8) return defaultX to defaultY
-        val cx = sumX.toFloat() / hits
-        val cy = sumY.toFloat() / hits
-        // Guard against outlier cyan sky/water pixels far from expected minimap anchor
-        return if (hypot(cx - defaultX, cy - defaultY) <= fw * 0.032f) cx to cy else defaultX to defaultY
+        // First scan a tight core around the player arrow so nearby cyan Statue/Waypoint icons
+        // inside the minimap circle cannot drag the centroid off-center.
+        val tight = scanBox(
+            (fw * 0.092f).toInt().coerceIn(0, fw - 1),
+            (fw * 0.128f).toInt().coerceIn(1, fw),
+            (fh * 0.112f).toInt().coerceIn(0, fh - 1),
+            (fh * 0.150f).toInt().coerceIn(1, fh)
+        )
+        if (tight != null) return tight
+        return scanBox(
+            (fw * 0.065f).toInt().coerceIn(0, fw - 1),
+            (fw * 0.155f).toInt().coerceIn(1, fw),
+            (fh * 0.080f).toInt().coerceIn(0, fh - 1),
+            (fh * 0.200f).toInt().coerceIn(1, fh)
+        ) ?: (defaultX to defaultY)
     }
 
     private fun localizeAtScale(
@@ -166,12 +203,12 @@ class MinimapLocalizer(
         val maxR = kotlin.math.floor(65f / atlasPxTo1280Px).toInt().coerceIn(7, 32)
         val sampleStep = if (zoomFactor >= 1.6f) 1 else 2
         val isCityZoom = zoomFactor >= 1.6f
-        val dxList = IntArray(400)
-        val dyList = IntArray(400)
-        val prList = FloatArray(400)
-        val pgList = FloatArray(400)
-        val pbList = FloatArray(400)
-        val plList = FloatArray(400)
+        val dxList = IntArray(900)
+        val dyList = IntArray(900)
+        val prList = FloatArray(900)
+        val pgList = FloatArray(900)
+        val pbList = FloatArray(900)
+        val plList = FloatArray(900)
         var count = 0
         var sumPr = 0f
         var sumPg = 0f
@@ -334,8 +371,9 @@ class MinimapLocalizer(
             }
         }
 
-        // Global coarse-to-fine fallback if local window didn't lock strongly
-        if (forceGlobal || bestNcc < 0.68f) {
+        // Global coarse-to-fine fallback only when explicitly requested or local window truly lost (< 0.38).
+        // Flat featureless Mondstadt meadows lock accurately at NCC 0.40..0.52 and must not be hijacked.
+        if (forceGlobal || bestNcc < 0.38f) {
             var gBestNcc = bestNcc
             var gBestAx = bestAx
             var gBestAy = bestAy
@@ -453,11 +491,11 @@ class MinimapLocalizer(
                     }
                 }
                 val acceptGlobalThreshold = when {
-                    isCityZoom -> 0.68f
-                    isNightTinted -> 0.60f
-                    else -> 0.68f
+                    isCityZoom -> 0.66f
+                    isNightTinted -> 0.56f
+                    else -> 0.56f
                 }
-                if (gBestNcc >= acceptGlobalThreshold && gBestNcc > bestNcc + 0.04f) {
+                if (gBestNcc >= acceptGlobalThreshold && (forceGlobal || gBestNcc > bestNcc + 0.04f)) {
                     bestNcc = gBestNcc
                     bestAx = gBestAx
                     bestAy = gBestAy
@@ -466,7 +504,11 @@ class MinimapLocalizer(
         }
 
         val dtMs = System.currentTimeMillis() - t0
-        val minAcceptNcc = if (isCityZoom) 0.62f else MIN_CONFIDENCE_NCC
+        val minAcceptNcc = when {
+            isCityZoom -> 0.62f
+            !forceGlobal -> 0.38f
+            else -> MIN_CONFIDENCE_NCC
+        }
         if (bestNcc < minAcceptNcc) return null
         val matchedPos = NavPoint(
             x = minX + bestAx * unitsPerAtlasPx,

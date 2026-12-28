@@ -83,15 +83,18 @@ object DebugAnchorPositioner {
                     io.gamepadReset()
                     kotlinx.coroutines.delay(550L)
                 }
+                val hintX = args.getOrNull(1)?.toFloatOrNull()
+                val hintY = args.getOrNull(2)?.toFloatOrNull()
                 val bmp = snapBmp()
                 val (feat, fix) = try {
                     val f = extractor.extract(bmp)
                     val h = kotlin.math.atan2(f.headingSin.toDouble(), f.headingCos.toDouble())
-                    f to gps.localize(bmp, NavPoint(0f, 0f), h, forceGlobal = true)
+                    val prior = if (hintX != null && hintY != null) NavPoint(hintX, hintY) else NavPoint(0f, 0f)
+                    f to gps.localize(bmp, prior, h, forceGlobal = (hintX == null || hintY == null))
                 } finally {
                     bmp.recycle()
                 }
-                val startPos = fix?.pos ?: NavPoint(0f, 0f)
+                val startPos = fix?.pos ?: if (hintX != null && hintY != null) NavPoint(hintX, hintY) else NavPoint(0f, 0f)
                 println("START_GPS x=${startPos.x} y=${startPos.y} ncc=${fix?.ncc ?: 0f} openWorld=${feat.isOpenWorld}")
                 if (target == null) return@runBlocking
                 println("TARGET_ANCHOR id=${target.id} name=${target.displayName} x=${target.x} y=${target.y}")

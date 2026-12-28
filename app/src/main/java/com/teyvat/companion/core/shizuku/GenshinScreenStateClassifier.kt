@@ -391,7 +391,7 @@ class GenshinScreenStateClassifier {
             )
         }
 
-        // 6d. Death Revive screen (very desaturated dark center + white/red revive banner)
+        // 6d. Death Revive screen (desaturated dark OR modern crimson-vignette "注意敌人 / 复苏" banner)
         val lowSatDark = fracPixels(pixels, w, h, 0.15f, 0.85f, 0.15f, 0.85f, 6) { r, g, b ->
             val maxC = maxOf(r, maxOf(g, b))
             val minC = minOf(r, minOf(g, b))
@@ -400,10 +400,24 @@ class GenshinScreenStateClassifier {
         val reviveButtonBright = fracPixels(pixels, w, h, 0.35f, 0.65f, 0.68f, 0.86f, 3) { r, g, b ->
             r > 205 && g > 195 && b > 180
         }
-        if (lowSatDark > 0.62f && reviveButtonBright > 0.02f) {
+        val deathDarkVignette = fracPixels(pixels, w, h, 0.15f, 0.85f, 0.15f, 0.85f, 6) { r, g, b ->
+            (299 * r + 587 * g + 114 * b) / 1000 < 78
+        }
+        val deathTitleWhite = fracPixels(pixels, w, h, 0.38f, 0.62f, 0.34f, 0.44f, 3) { r, g, b ->
+            r > 210 && g > 200 && b > 195
+        }
+        val deathCoralSubtitle = fracPixels(pixels, w, h, 0.24f, 0.76f, 0.45f, 0.54f, 3) { r, g, b ->
+            r > 145 && r > g + 38 && r > b + 38
+        }
+        val deathBottomPrompt = fracPixels(pixels, w, h, 0.44f, 0.57f, 0.87f, 0.94f, 2) { r, g, b ->
+            r > 180 && g > 180 && b > 175
+        }
+        if ((lowSatDark > 0.62f && reviveButtonBright > 0.02f) ||
+            (deathDarkVignette > 0.72f && deathTitleWhite > 0.08f && deathCoralSubtitle > 0.035f && deathBottomPrompt > 0.01f)
+        ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.DEATH_REVIVE,
-                confidence = 0.86f,
+                confidence = 0.90f,
                 controlMode = GenshinControlMode.UNKNOWN,
                 detail = "检测到队伍全灭「复苏」提示",
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)

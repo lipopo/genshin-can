@@ -59,10 +59,27 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = (application as TeyvatApp).container
+        handleOverlayIntent(intent)
         setContent {
             TeyvatTheme {
                 val vm: MainViewModel = viewModel(factory = MainViewModel.factory(container))
                 TeyvatScaffold(vm)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOverlayIntent(intent)
+    }
+
+    private fun handleOverlayIntent(intent: android.content.Intent?) {
+        if (intent?.getBooleanExtra("start_overlay", false) == true) {
+            val expand = intent.getBooleanExtra("expand_overlay", false)
+            com.teyvat.companion.core.shizuku.FloatingAgentOverlayService.start(this, expandInitially = expand)
+            if (intent.getBooleanExtra("move_to_back", false)) {
+                moveTaskToBack(true)
             }
         }
     }

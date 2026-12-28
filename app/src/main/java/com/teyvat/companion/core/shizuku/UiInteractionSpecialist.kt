@@ -68,11 +68,15 @@ class UiInteractionSpecialist(
                 if (gamepadConnected) {
                     tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 180L)
                     delay(700L)
+                    tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 180L)
+                    delay(700L)
                     tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 180L)
                 } else {
+                    tapScreenRatio(0.50f, 0.90f)
+                    delay(400L)
                     tapScreenRatio(0.50f, 0.78f)
                 }
-                delay(2500L)
+                delay(2800L)
                 "触发队伍全灭自动「复苏」"
             }
 
