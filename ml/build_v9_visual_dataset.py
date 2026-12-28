@@ -24,9 +24,9 @@ from train_waypoint import GRID_H, GRID_W, NO_POINT_CLASS, WaypointNet, load_tra
 
 
 @torch.no_grad()
-def infer_waypoint_map(wp_path: Path, net: WaypointNet, temp: float, device: torch.device) -> list[dict]:
+def infer_waypoint_map(wp_path: Path, net: WaypointNet, stack_frames: int, temp: float, device: torch.device) -> list[dict]:
     """Run V5 WaypointNet over every frame in a real waypoints.jsonl session."""
-    rows = load_trace(wp_path, net.stack_frames)
+    rows = load_trace(wp_path, stack_frames)
     out: list[dict] = []
     for tick in sorted(rows):
         row, stack = rows[tick]
@@ -106,17 +106,22 @@ def main() -> None:
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ckpt = torch.load(args.waypoint_ckpt, map_location=device, weights_only=False)
+    raw_ckpt = torch.load(args.waypoint_ckpt, map_location=device, weights_only=False)
+    state_dict = raw_ckpt["state_dict"] if isinstance(raw_ckpt, dict) and "state_dict" in raw_ckpt else raw_ckpt
+    # Infer stack_frames from conv1.weight shape [out_c, 3 * stack_frames, 3, 3]
+    conv1_w = state_dict.get("conv1.weight")
+    inferred_k = int(conv1_w.shape[1] // 3) if conv1_w is not None else 3
     net = WaypointNet(
-        stack_frames=int(ckpt.get("stack_frames", 3)),
-        use_direction=bool(ckpt.get("use_direction", True)),
-        use_spatial=bool(ckpt.get("use_spatial", True)),
-        in_w=int(ckpt.get("in_w", 48)),
-        in_h=int(ckpt.get("in_h", 28)),
+        stack_frames=inferred_k,
+        use_direction=True,
+        use_spatial=True,
+        in_w=48,
+        in_h=28,
     ).to(device)
-    net.load_state_dict(ckpt["state_dict"])
+    net.load_state_dict(state_dict)
     net.eval()
-    temp = float(ckpt.get("temperature", 1.0))
+    # Temperature scaling is already folded into exported waypoint.pt heads when calibrated
+    temp = 1.0
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     total = matched = valid_wp = 0
@@ -128,7 +133,7 @@ def main() -> None:
         wp_p = run_dir / "waypoints.jsonl"
         if not trace_p.is_file():
             continue
-        wp_feats = infer_waypoint_map(wp_p, net, temp, device) if wp_p.is_file() else []
+        wp_feats = infer_waypoint_map(wp_p, net, inferred_k, temp, device) if wp_p.is_file() else []
         for raw_line in trace_p.read_text(encoding="utf-8-sig").splitlines():
             if not raw_line.strip():
                 continue

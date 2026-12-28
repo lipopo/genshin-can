@@ -564,4 +564,77 @@ class AgentUpgradeVerificationTest {
             assertTrue("$rel parity diff $maxDiff exceeded 1e-4", maxDiff < 1e-4f)
         }
     }
+
+    @Test
+    fun optionalRealColabV9VisualR2AndV5Latency_matchPythonProbes() {
+        val v9Dir = listOf(File("ml/artifacts/v9_real_visual_r2"), File("../ml/artifacts/v9_real_visual_r2"))
+            .firstOrNull { it.isDirectory }
+        if (v9Dir != null) {
+            for (name in listOf("gru_bc_base", "gru_bc_visual_frozen", "gru_bc_visual_joint", "tcn_bc_visual", "gru_iql_visual")) {
+                val modelFile = File(v9Dir, "$name/policy_android.json")
+                val metricsFile = File(v9Dir, "$name/metrics.json")
+                if (!modelFile.isFile || !metricsFile.isFile) continue
+                val policy = JevTemporalPolicy.fromJson(modelFile.readText())
+                val metrics = Json.parseToJsonElement(metricsFile.readText()).jsonObject
+                val probe = metrics["probe"]!!.jsonObject
+                val xArr = probe["x"]!!.jsonArray[0].jsonArray
+                val window = Array(xArr.size) { t ->
+                    val row = xArr[t].jsonArray
+                    FloatArray(row.size) { c -> row[c].jsonPrimitive.float }
+                }
+                val outputs = probe["outputs"]!!.jsonArray
+                val expAxes = outputs[1].jsonArray[0].jsonArray.map { it.jsonPrimitive.float }
+                val expBtn = outputs[2].jsonArray[0].jsonArray.map { it.jsonPrimitive.float }
+                val latenciesUs = LongArray(60)
+                var dec = policy.decideWindow(window)
+                for (i in 0 until 60) {
+                    val t0 = System.nanoTime()
+                    dec = policy.decideWindow(window)
+                    latenciesUs[i] = (System.nanoTime() - t0) / 1_000L
+                }
+                latenciesUs.sort()
+                val maxDiff = maxOf(
+                    abs(dec.rx - expAxes[0]),
+                    abs(dec.ly - expAxes[1]),
+                    abs(dec.lx - expAxes[2]),
+                    abs(dec.sprintProb - expBtn[0]),
+                    abs(dec.jumpOrGlideProb - expBtn[1]),
+                    abs(dec.interactProb - expBtn[2]),
+                    abs(dec.dropOrAttackProb - expBtn[3]),
+                    abs(dec.skillProb - expBtn[4])
+                )
+                // Also verify real learned visual_proj modulates outputs when valid 10D visual goal is supplied
+                var visualModDelta = 0f
+                if (policy.hasVisualGoalBranch) {
+                    val vgValid = Array(window.size) { floatArrayOf(0.25f, 0.96f, 0.54f, 0.50f, 0.35f, 0.12f, 0.30f, 0.05f, 1.0f, 0.0f) }
+                    val vgInvalid = Array(window.size) { floatArrayOf(0.25f, 0.96f, 0.54f, 0.50f, 0.35f, 0.12f, 0.30f, 0.05f, 0.0f, 0.0f) }
+                    val decOff = policy.decideWindowWithVisualGoal(window, vgValid, visualEnabled = false)
+                    val decMask = policy.decideWindowWithVisualGoal(window, vgInvalid, visualEnabled = true)
+                    val decOn = policy.decideWindowWithVisualGoal(window, vgValid, visualEnabled = true)
+                    assertEquals(dec.rx, decOff.rx, 1e-6f)
+                    assertEquals(dec.rx, decMask.rx, 1e-6f)
+                    visualModDelta = maxOf(abs(decOn.rx - dec.rx), abs(decOn.ly - dec.ly), abs(decOn.stateValue - dec.stateValue))
+                }
+                println("REAL_V9_VISUAL_R2_PARITY $name maxAbsDiff=$maxDiff p50=${latenciesUs[30]}us p95=${latenciesUs[57]}us hasVisual=${policy.hasVisualGoalBranch} visualModDelta=$visualModDelta")
+                assertTrue("$name parity diff $maxDiff exceeded 1e-4", maxDiff < 1e-4f)
+            }
+        }
+        val v5File = listOf(
+            File("ml/artifacts/waypoint_real_v5_r2/E_calibrated_s13/jev_waypoint_v5.json"),
+            File("../ml/artifacts/waypoint_real_v5_r2/E_calibrated_s13/jev_waypoint_v5.json")
+        ).firstOrNull { it.isFile }
+        if (v5File != null) {
+            val net = TinyVisualTraversabilityV5Net.fromJson(v5File.readText())
+            val input = FloatArray(3 * net.stackFrames * 28 * 48) { (it % 256) / 127.5f - 1f }
+            val latenciesUs = LongArray(60)
+            net.predictStackedChw(input, 0.4)
+            for (i in 0 until 60) {
+                val t0 = System.nanoTime()
+                net.predictStackedChw(input, 0.4)
+                latenciesUs[i] = (System.nanoTime() - t0) / 1_000L
+            }
+            latenciesUs.sort()
+            println("REAL_V5_R2_LATENCY E_calibrated_s13 p50=${latenciesUs[30]}us p95=${latenciesUs[57]}us")
+        }
+    }
 }

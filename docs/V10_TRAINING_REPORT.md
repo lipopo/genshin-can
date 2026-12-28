@@ -157,7 +157,57 @@ Staged experimental candidate weights into gitignored `app/src/debug/assets/mode
 
 ---
 
-## 6. Reproducible Commands for Next Iteration
+## 6. Phase 7 (Round 2): 1,016-Label 11-Route V5 Training, Real-Visual V9 10D Integration & Cobblestone-Fixed Field Acceptance
+
+### Code Upgrades (`25c3721` + parity verification)
+- **V5 Dry-Road Cobblestone Gate & Spread Corridor (`VisualWaypoint.kt`, `WaypointSession.kt`, `AgentWorkflowBrain.kt`)**: Passed `onRoad` and `gridAheadWater` from `TeyvatTerrainCostGrid` into `VisualWaypointPlanner.select()`. When V5 heatmap is active and terrain confirms dry road/land (`onRoad || gridAheadWater in 0..0.15`), raised the legacy V4 water veto threshold from `0.55 → 0.80` (preventing false water stops on moonlit blue cobblestone while preserving strict refusal for genuine water) and added horizontal 3-cell corridor support (`no_point < 0.22 && cell >= 0.11 && corridorMass >= 0.28`) for temperature-calibrated heatmaps.
+- **Paired V5 → V9 Real 10D Feature Builder (`ml/build_v9_visual_dataset.py`)**: Runs trained V5 `waypoint.pt` over real `build/overland/*/waypoints.jsonl` traces and aligns genuine 10D visual-goal features (`routeBearingSin`, `routeBearingCos`, `waypointX`, `waypointY`, `waypointConfidence`, `waypointRisk`, `waypointWidth`, `waypointAge`, `waypointValid`, `goalVisible=0.0` explicitly masked) with `trace.jsonl`.
+
+### Expanded Real Dataset (`ml/data/waypoints/labels.jsonl`, gitignored)
+- **1,016 visually verified labels** (`815` reachable points + `201` explicit `null` = `19.8%` refusal balance + `189` counterfactual `route_rad` contrast frames) across **11 independent `farmer-pad:5555` routes** (`is_clean = true, errors = 0`), adding `dihua_night` (moonlit cobblestone vs teal water), `wangshu_road` (sunset stone bridge), `jueyun_karst` (steep night rock walls & cave overhangs), and `dawn_winery` (Statue approach) for **14 scene classes**.
+
+### Colab Tesla T4 V5 Round-2 Ablations A–F (1,016 Labels / 11 Routes, `epochs=40`, `ml/artifacts/waypoint_real_v5_r2/`)
+
+| Run | Config | Val N | Val Loss | Val Top-1 | Val Top-3 | Test N | Test Loss | Test Top-1 | Test Top-3 | Coord Err | No-Pt Recall | Danger Fwd | Temp |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `A_single_frame_s42` | 1-frame, full | 319 | 2.273 | 0.245 | 0.583 | 113 | 2.964 | 0.168 | 0.478 | 0.397 | 0.632 | 0.368 | 1.00 |
+| `B_no_direction_s42` | 3-frame, no dir | 319 | 2.234 | 0.276 | 0.561 | 113 | 2.700 | 0.142 | 0.531 | 0.406 | 0.684 | 0.316 | 1.00 |
+| `C_no_spatial_s42` | 3-frame, no spatial | 319 | 2.148 | 0.285 | 0.574 | 113 | 3.023 | 0.150 | 0.522 | 0.396 | 0.684 | 0.316 | 1.00 |
+| `D_full_s42` | 3-frame, full | 319 | 2.226 | 0.282 | 0.605 | 113 | 2.912 | 0.159 | 0.522 | 0.401 | 0.684 | 0.316 | 1.00 |
+| `D_full_s7` | 3-frame, full | 21 | 1.735 | 0.429 | 0.714 | 205 | 2.731 | 0.200 | 0.537 | 0.229 | 0.333 | 0.667 | 1.00 |
+| `D_full_s13` | 3-frame, full | 198 | 2.011 | 0.333 | 0.631 | 201 | 2.216 | 0.274 | 0.512 | 0.183 | 0.556 | 0.444 | 1.00 |
+| `E_calibrated_s42` | 3-frame, `w_np=1.5`, cal | 319 | 2.216 | 0.288 | 0.577 | 113 | 2.709 | 0.168 | 0.522 | 0.400 | 0.684 | 0.316 | 1.25 |
+| `E_calibrated_s7` | 3-frame, `w_np=1.5`, cal | 21 | 1.790 | 0.429 | 0.714 | 205 | 2.691 | 0.190 | 0.546 | 0.244 | 0.417 | 0.583 | 1.00 |
+| **`E_calibrated_s13`** | 3-frame, `w_np=1.5`, cal | 198 | **1.967** | 0.328 | 0.611 | 201 | **2.209** | **0.254** | 0.522 | 0.263 | **0.750** | **0.250** | 1.00 |
+| `F_highres_72x42_s42` | 3-frame, `72×42`, cal | 319 | 2.242 | 0.279 | 0.555 | 113 | 2.736 | 0.150 | 0.531 | 0.399 | 0.684 | 0.316 | 1.25 |
+
+- **3-Seed Stability (`42, 7, 13`)**: `E_calibrated` (`No-Pt Recall 0.617 ± 0.177`, `Danger Fwd 0.383`, `Loss 2.536 ± 0.283`, `Top-3 0.530 ± 0.014`) again strictly improved refusal safety and loss over `D_full` (`No-Pt Recall 0.524`, `Danger Fwd 0.476`, `Loss 2.620`).
+- **Android Parity & Latency**: All 4 exported candidates (`D_full_s42`, `E_calibrated_s42/s7/s13`) passed `< 1e-5` exact 85-prob parity (`OverlandPilotTest.optionalExportedHeatmapMatchesPython`); pure-Kotlin V5 R2 latency measured at **`P50 = 9.00 ms / P95 = 27.60 ms`**.
+
+### Colab Tesla T4 V9 Temporal + Real V5 10D Visual-Goal Benchmark (14,707 Real Transitions / 22 Sessions, `751` Matched Real V5 Frames, `ml/artifacts/v9_real_visual_r2/`)
+
+| Run | Encoder / Algo | Val Score | Val `rx` | Val `ly` | Test Score | Test `rx` | Test `ly` | Test `lx` | Test Btn | Kotlin Parity `maxAbsDiff` | JVM P50 / P95 | Visual Mod `Δ` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `gru_bc_base` | GRU + BC (64D+8D) | 0.2991 | 0.2467 | 0.3313 | 0.3122 | 0.3179 | 0.3430 | 0.2013 | 97.52% | `4.99e-7` | `1.64 / 5.58 ms` | `0.000` |
+| **`gru_bc_visual_frozen`** | GRU + BC + 10D (frozen trunk) | **0.2926** | 0.2522 | **0.3106** | 0.3153 | **0.3121** | **0.3354** | 0.2151 | 97.23% | `4.34e-7` | `1.44 / 2.04 ms` | `0.093` |
+| `gru_bc_visual_joint` | GRU + BC + 10D (joint finetune) | **0.2903** | **0.2304** | **0.3095** | 0.3297 | 0.3606 | 0.3371 | 0.2169 | 97.52% | `3.28e-7` | `1.44 / 3.66 ms` | `0.110` |
+| **`tcn_bc_visual`** | **Causal TCN + BC + 10D** | 0.3036 | **0.2201** | 0.3406 | **0.3066** | **0.2595** | 0.3817 | **0.1998** | 97.37% | `8.34e-7` | `4.84 / 8.50 ms` | `0.106` |
+| `gru_iql_visual` | GRU + IQL + 10D | 0.3254 | 0.2473 | 0.3784 | 0.3425 | 0.3438 | 0.3832 | 0.2042 | 96.79% | `4.62e-7` | `1.86 / 2.24 ms` | `1.593` |
+
+- **Key Stage 4 Takeaways**:
+  1. Adding the 16 new real overland sessions cut `GRU+BC` held-out test score from `1.306` (Round 1) → `0.312` (Round 2).
+  2. Freezing the GRU trunk and training ONLY the zero-initialized 10D visual-goal residual branch (`gru_bc_visual_frozen`) improved both validation score (`0.2991 → 0.2926`) and held-out test `rx` & `ly` MAE without hurting baseline invariance when masked (`maxDiff < 1e-6`).
+  3. `tcn_bc_visual` achieved the lowest held-out test score (`0.3066`) and lowest steering error (`rx_mae = 0.2595`, `-18.4%` vs `gru_bc_base`).
+
+### Round-2 Real-Device Wangshu Bridge `SHADOW`/`ACTIVE --heatmap` Acceptance (`farmer-pad:5555`, `E_calibrated_s13` R2 + Dry-Road Gate)
+- **`SHADOW --heatmap` (`1798423041294`, 15 steps)**: `TRACK(heatmap) = 9`, `TURN = 2`, `REJECT(water) = 4` (only at actual river edge), zero crashes.
+- **`ACTIVE --heatmap` (`1798423066122`, Dihua → Wangshu road beside broken cart)**:
+  - **Eliminated all false `REJECT (water)` and `REJECT (uncertain)` stops** on the nighttime cobblestone road (`TRACK(heatmap)` on all 6 in-view frames, `score = 0.209..0.292`, navigating cleanly past the broken cart obstacle for `+12.6u` forward across 3 forward steps).
+  - **Next-iteration control finding**: On `T1/T2/T4/T8`, a `-30.8°` (`u = 0.292`) off-center obstacle-avoidance waypoint exceeded `OverlandPilot`'s `22°` stop-and-turn threshold (`ly = 0, rx = -0.84`), pushing the macro route past the `±55°` `offscreen` boundary on `T3/T6/T10` so `ProgressWatch` halted at `T10` (`视觉航点未产生足够位移`). Widening continuous-advance tracking to `±32°` with smooth lateral steering and temporal `u` EMA will resolve this boundary oscillation before promoting V5/V9 to default production assets.
+
+---
+
+## 7. Reproducible Commands for Next Iteration
 
 1. **Collect real `SHADOW` visual waypoint sessions** (stopping `com.teyvat.companion` first so only one controller holds UHID):
    ```bash
