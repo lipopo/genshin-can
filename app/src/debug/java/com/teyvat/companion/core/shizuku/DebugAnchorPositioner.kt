@@ -98,7 +98,7 @@ object DebugAnchorPositioner {
                 println("START_GPS x=${startPos.x} y=${startPos.y} ncc=${fix?.ncc ?: 0f} openWorld=${feat.isOpenWorld}")
                 if (target == null) return@runBlocking
                 println("TARGET_ANCHOR id=${target.id} name=${target.displayName} x=${target.x} y=${target.y}")
-                val teleporter = ScriptedMapTeleporter(io, extractor)
+                val teleporter = ScriptedMapTeleporter(io, extractor, gps)
                 val res = teleporter.teleportToAnchor(startPos, target) { msg -> println("TELEPORT: $msg") }
                 println("RESULT success=${res.success} landed=(${res.landedPos.x},${res.landedPos.y}) detail=${res.detail}")
                 if (!res.success) {

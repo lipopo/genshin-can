@@ -8,7 +8,9 @@ import java.util.zip.ZipFile
 
 /** Debug-only, bounded ADB field run. Requires an already foreground game in controller mode. */
 object OverlandRun {
-    private class FieldExecutor : ShizukuExecutor {
+    private class FieldExecutor(private val dir: File?) : ShizukuExecutor {
+        private val camp = dir != null
+        private var capture = 0
         private val service = ShizukuShellUserService()
         override val status = MutableStateFlow(ShizukuStatus(ShizukuAvailability.READY_ADB))
         override fun refreshStatus() = status.value
@@ -28,12 +30,18 @@ object OverlandRun {
         override suspend fun gamepadReset() = service.gamepadReset()
         override suspend fun gamepadSetState(lx: Float, ly: Float, rx: Float, ry: Float, lt: Float,
             rt: Float, dpad: Int, buttonsMask: Int): Boolean {
-            if (buttonsMask and (UhidVirtualGamepad.BTN_A or UhidVirtualGamepad.BTN_RB).inv() != 0 ||
-                (dpad != 0 && dpad != UhidVirtualGamepad.DPAD_DOWN) || lt != 0f || rt != 0f) return false
+            if (!camp && (buttonsMask and (UhidVirtualGamepad.BTN_A or UhidVirtualGamepad.BTN_RB).inv() != 0 ||
+                (dpad != 0 && dpad != UhidVirtualGamepad.DPAD_DOWN) || lt != 0f || rt != 0f)) return false
             return service.gamepadSetState(lx, ly, rx, ry, lt, rt, dpad, buttonsMask)
         }
-        override suspend fun captureScreenBase64Jpeg(maxWidth: Int, quality: Int) =
-            service.captureScreenBase64Jpeg(maxWidth, quality)
+        override suspend fun captureScreenBase64Jpeg(maxWidth: Int, quality: Int): String {
+            val data = service.captureScreenBase64Jpeg(maxWidth, quality)
+            if (dir != null && capture < 75 && data.isNotBlank()) {
+                File(dir, "frame${1000 + capture++}.${maxWidth}.jpg").writeBytes(
+                    android.util.Base64.decode(data, android.util.Base64.DEFAULT))
+            }
+            return data
+        }
         fun close() = service.gamepadDisconnect()
     }
 
@@ -45,7 +53,11 @@ object OverlandRun {
         val budget = args[0].toInt().also { require(it in 1..2000) }
         val dir = File(args[1]).canonicalFile
         require(dir.parent == "/data/local/tmp" && dir.name.matches(Regex("jev_walk_[0-9]+")) && dir.isDirectory)
-        val io = FieldExecutor()
+        runField(dir, budget, mode, heatmap, null)
+    }
+
+    internal fun runField(dir: File, budget: Int, mode: WaypointMode, heatmap: Boolean, camp: CampRun.Route?) {
+        val io = FieldExecutor(if (camp != null) dir else null)
         try {
             val brain = ZipFile(System.getenv("CLASSPATH")!!).use { zip ->
                 fun bytes(name: String) = zip.getInputStream(zip.getEntry("assets/$name")).use { it.readBytes() }
@@ -64,13 +76,19 @@ object OverlandRun {
                 AgentWorkflowBrain(io, GenshinFrameFeatureExtractor(), { policy }, { vision }, { planner }, { gps },
                     waypointMode = mode, waypointModel = waypointNet, waypointLog = File(dir, "waypoints.jsonl"),
                     stallModel = StallModel.load(String(bytes(StallModel.ASSET))),
-                    movementOnly = true, replayPath = File(dir, "trace.jsonl").path)
+                    movementOnly = camp == null, replayPath = File(dir, "trace.jsonl").path)
             }
             val stop = File(dir, "stop")
             if (stop.exists()) return
             brain.setAutoLootEnabled(false)
-            brain.setAutoCombatEnabled(false)
-            brain.startMission(AgentMissionType.SMART_NAVIGATE, noTeleportOverland = true, maxTicks = budget)
+            brain.setAutoCombatEnabled(camp != null)
+            if (camp == null) {
+                brain.startMission(AgentMissionType.SMART_NAVIGATE, noTeleportOverland = true, maxTicks = budget)
+            } else {
+                brain.startMission(AgentMissionType.CLEAR_CAMP, "鹰翔海滩", camp.x, camp.y,
+                    noTeleportOverland = !camp.viaStatue, maxTicks = budget,
+                    startStatueId = if (camp.viaStatue) 13 else null)
+            }
             var last = ""
             val deadline = android.os.SystemClock.elapsedRealtime() + budget * 2600L + 20000L
             while (true) {

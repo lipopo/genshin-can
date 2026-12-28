@@ -15,103 +15,46 @@ data class MapTeleportResult(
     val detail: String
 )
 
-/**
- * Scripted closed-loop World Map teleporter driven 100% by Native Xbox Controller inputs
- * over Shizuku `/dev/uhid`:
- * 1. Opens Map deterministically (`Start` -> `2x Down, 2x Right` -> `B`).
- * 2. Pans quantitatively along `(dx, dy)` using calibrated pan velocity (`1500 map_units/stick-sec`).
- * 3. Visually detects nearest Teleport Waypoint / Statue of the Seven near screen center `(640, 400)`
- *    and micro-nudges Left Stick so Genshin's magnetic cursor locks cleanly onto it.
- * 4. Presses `B`, verifies the warm parchment Teleport Drawer opened on the right panel,
- *    presses `B` again to confirm teleport, and waits for loading screen -> safe landing (`open_world == 1`).
- */
+/** Xbox map actions with measured crosshair feedback and a separate HUD landing fix. */
 class ScriptedMapTeleporter(
     private val executor: ShizukuExecutor,
-    private val extractor: GenshinFrameFeatureExtractor
+    private val extractor: GenshinFrameFeatureExtractor,
+    private val localizer: MinimapLocalizer? = null
 ) {
     suspend fun teleportToAnchor(
         currentPos: NavPoint,
         targetAnchor: TeyvatNavAnchor,
         onStatus: (String) -> Unit = {}
     ): MapTeleportResult {
-        val layerTag = if (targetAnchor.isUnderground) " [${targetAnchor.layerEnum.zhLabel}]" else ""
-        onStatus("打开大地图准备传送至「${targetAnchor.displayName}」$layerTag...")
+        if (localizer == null || currentPos.mapId != 2 || currentPos.layer != 0 ||
+            targetAnchor.mapId != 2 || targetAnchor.layer != 0) {
+            return MapTeleportResult(false, currentPos, "当前图层无可用的地图定位底图")
+        }
+        onStatus("打开大地图准备传送至「${targetAnchor.displayName}」...")
         if (!openWorldMap()) {
             return MapTeleportResult(false, currentPos, "未能通过手柄打开提瓦特大地图")
         }
 
-        // Cross-SubMap switch (e.g. Teyvat <-> Chasm Underground / Enkanomiya / Sea of Bygone Eras)
-        val switchedSubMap = if (currentPos.mapId != targetAnchor.mapId) {
-            onStatus("检测到跨子图目标，按 Y 打开地图切换菜单前往 mapId=${targetAnchor.mapId}...")
-            switchSubMapOnOpenMap(targetAnchor.mapId)
-        } else {
-            false
+        if (!moveCursor(currentPos, targetAnchor.point, onStatus)) {
+            tapButton(UhidVirtualGamepad.BTN_A, 120L)
+            return MapTeleportResult(false, currentPos, "地图定位或准星对齐未通过")
         }
-
-        val effectiveStart = if (switchedSubMap) NavPoint(0f, 0f, mapId = targetAnchor.mapId) else currentPos
-        val dx = targetAnchor.x - effectiveStart.x
-        val dy = targetAnchor.y - effectiveStart.y
-        val totalDist = hypot(dx, dy)
-
-        // Zoom out briefly for very long cross-region jumps (> 2400 map units), then zoom back in
-        val zoomedOut = totalDist > 2400f
-        if (zoomedOut) {
-            onStatus("跨区远距传送（${totalDist.toInt()} 单位），先缩小地图加速平移...")
-            holdTrigger(rt = 1f, durationMs = 700L)
-            delay(250)
-        }
-
-        val panSpeed = if (zoomedOut) PAN_SPEED_ZOOMED_OUT_UNITS_PER_SEC else PAN_SPEED_DEFAULT_UNITS_PER_SEC
-        onStatus("平移大地图至目标锚点 (Δx=${dx.toInt()}, Δy=${dy.toInt()})...")
-        panByDeltaUnits(dx, dy, panSpeed)
-        delay(300)
-
-        if (zoomedOut) {
-            holdTrigger(lt = 1f, durationMs = 700L)
-            delay(300)
-        }
-
-        // Visual magnetic snap: find nearest bright waypoint/statue icon near screen center and nudge onto it
-        for (attempt in 1..4) {
-            val bmp = captureBitmap() ?: break
-            val snapOffset = try {
-                findNearestAnchorIconOffsetPx(bmp)
-            } finally {
-                bmp.recycle()
-            }
-            if (snapOffset == null) break
-            val (errX, errY) = snapOffset
-            val errDist = hypot(errX.toFloat(), errY.toFloat())
-            if (errDist <= 18f) break
-            onStatus("视觉微调准星吸附锚点（偏差 ${errDist.toInt()}px）...")
-            nudgeByPixels(errX.toFloat(), errY.toFloat())
-            delay(250)
-        }
-
-        // Try selecting anchor (B) and visually confirming the right-hand Teleport Drawer opened
-        var drawerOpened = false
-        val microSpiral = arrayOf(0f to 0f, 22f to 0f, -44f to 0f, 22f to 22f, 0f to -44f)
-        for ((nx, ny) in microSpiral) {
-            if (nx != 0f || ny != 0f) {
-                nudgeByPixels(nx, ny)
-                delay(220)
-            }
+        tapButton(UhidVirtualGamepad.BTN_B, 130L)
+        delay(700L)
+        val selected = captureBitmap() ?: return MapTeleportResult(false, currentPos, "无法复核选择")
+        val list = targetAnchor.kind == "statue" && isStatueFirstChoice(selected)
+        val drawer = if (list) {
+            selected.recycle()
+            onStatus("已核验候选列表首行神像，选择后检查传送详情")
             tapButton(UhidVirtualGamepad.BTN_B, 130L)
-            delay(650)
-            val bmp = captureBitmap()
-            if (bmp != null) {
-                val isDrawer = try {
-                    isTeleportDrawerVisible(bmp)
-                } finally {
-                    bmp.recycle()
-                }
-                if (isDrawer) {
-                    drawerOpened = true
-                    break
-                }
-            }
+            delay(750)
+            captureBitmap()
+        } else selected
+        val drawerOpened = drawer != null && try {
+            isTeleportDrawerVisible(drawer) && isTeleportHeaderIconPresent(drawer)
+        } finally {
+            drawer.recycle()
         }
-
         if (!drawerOpened) {
             // Safely close map back to open world
             tapButton(UhidVirtualGamepad.BTN_A, 130L)
@@ -120,56 +63,29 @@ class ScriptedMapTeleporter(
             return MapTeleportResult(false, currentPos, "地图准星附近未吸附到已解锁传送锚点，已安全退出地图")
         }
 
-        // Confirm Teleport (press B while Teleport Drawer is open; for multi-layer underground clusters
-        // where a layered sub-list opens, press B once to pick the underground anchor, then B again to teleport)
-        if (targetAnchor.isUnderground) {
-            onStatus("已锁定地下/分层目标「${targetAnchor.displayName}」，展开分层抽屉并按 B 确认传送...")
-            tapButton(UhidVirtualGamepad.BTN_B, 140L)
-            delay(550)
-            val checkAfterB = captureBitmap()
-            if (checkAfterB != null) {
-                val stillDrawer = try {
-                    isTeleportDrawerVisible(checkAfterB)
-                } finally {
-                    checkAfterB.recycle()
-                }
-                if (stillDrawer) {
-                    tapButton(UhidVirtualGamepad.BTN_B, 140L)
-                }
-            }
-        } else {
-            onStatus("已锁定「${targetAnchor.displayName}」，按下 B 确认传送并等待加载落地...")
-            tapButton(UhidVirtualGamepad.BTN_B, 140L)
-        }
-
-        // Wait for loading screen to finish and open world to become active (up to 16s)
+        onStatus("已核验「${targetAnchor.displayName}」传送详情，等待落地定位")
+        tapButton(UhidVirtualGamepad.BTN_B, 140L)
         delay(2200)
-        var landed = false
         for (poll in 1..28) {
             val bmp = captureBitmap()
             if (bmp != null) {
-                val feat = try {
-                    extractor.extract(bmp)
+                try {
+                    val feat = extractor.extract(bmp)
+                    if (feat.isOpenWorld) {
+                        val heading = kotlin.math.atan2(feat.headingSin.toDouble(), feat.headingCos.toDouble())
+                        val fix = localizer.localize(bmp, targetAnchor.point, heading)
+                        if (fix != null && fix.ncc >= .65f && fix.pos.distanceTo(targetAnchor.point) <= 40f) {
+                            return MapTeleportResult(true, fix.pos,
+                                "传送落地已定位 (${fix.pos.x}, ${fix.pos.y}) NCC=${fix.ncc}")
+                        }
+                    }
                 } finally {
                     bmp.recycle()
-                }
-                if (feat.isOpenWorld) {
-                    landed = true
-                    break
                 }
             }
             delay(500)
         }
-
-        return if (landed) {
-            MapTeleportResult(
-                success = true,
-                landedPos = targetAnchor.point,
-                detail = "已成功传送并落地至「${targetAnchor.displayName}」(${targetAnchor.x.toInt()}, ${targetAnchor.y.toInt()})"
-            )
-        } else {
-            MapTeleportResult(false, currentPos, "传送后等待大世界加载超时")
-        }
+        return MapTeleportResult(false, currentPos, "未在目标锚点附近确认落地位置")
     }
 
     /**
@@ -219,42 +135,14 @@ class ScriptedMapTeleporter(
         targetPos: NavPoint,
         onStatus: (String) -> Unit = {}
     ): Boolean {
+        if (localizer == null || currentPos.mapId != 2 || currentPos.layer != 0 ||
+            targetPos.mapId != 2 || targetPos.layer != 0) return false
         onStatus("打开大地图并在目标点 (${targetPos.x.toInt()}, ${targetPos.y.toInt()}) 放置自定义标记...")
         if (!openWorldMap()) return false
 
-        val dx = targetPos.x - currentPos.x
-        val dy = targetPos.y - currentPos.y
-        val totalDist = hypot(dx, dy)
-        val zoomedOut = totalDist > 2400f
-        if (zoomedOut) {
-            holdTrigger(rt = 1f, durationMs = 700L)
-            delay(250)
-        }
-        val panSpeed = if (zoomedOut) PAN_SPEED_ZOOMED_OUT_UNITS_PER_SEC else PAN_SPEED_DEFAULT_UNITS_PER_SEC
-        panByDeltaUnits(dx, dy, panSpeed)
-        delay(320)
-        if (zoomedOut) {
-            holdTrigger(lt = 1f, durationMs = 700L)
-            delay(250)
-        }
-
-        // Guard against magnetic snap onto an existing Waypoint/Statue/Domain icon (68px clearance!)
-        // so pressing B deterministically opens Custom Pin Picker ("添加标记") instead of Teleport Drawer!
-        for (clearTry in 1..3) {
-            val checkBmp = captureBitmap() ?: break
-            val nearAnchor = try {
-                findNearestAnchorIconOffsetPx(checkBmp)
-            } finally {
-                checkBmp.recycle()
-            }
-            if (nearAnchor == null) break
-            val anchorDist = hypot(nearAnchor.first.toFloat(), nearAnchor.second.toFloat())
-            if (anchorDist >= 68f) break
-            val awayX = if (abs(dx) > 5f || abs(dy) > 5f) dx else -nearAnchor.first.toFloat()
-            val awayY = if (abs(dx) > 5f || abs(dy) > 5f) dy else -nearAnchor.second.toFloat()
-            val awayLen = hypot(awayX, awayY).coerceAtLeast(1f)
-            nudgeByPixels((awayX / awayLen) * 74f, (awayY / awayLen) * 74f)
-            delay(280)
+        if (!moveCursor(currentPos, targetPos, onStatus)) {
+            tapButton(UhidVirtualGamepad.BTN_A, 120L)
+            return false
         }
 
         // Press B (标记) -> verify parchment Pin Picker drawer opens AND is NOT a Teleport Drawer!
@@ -282,32 +170,6 @@ class ScriptedMapTeleporter(
         tapButton(UhidVirtualGamepad.BTN_A, 140L)
         delay(700)
         return pinConfirmed
-    }
-
-    /**
-     * Switches between independent Genshin sub-maps (e.g., 提瓦特 ↔ 渊下宫 / 层岩巨渊·地下矿区 / 旧日之海 / 远古圣山)
-     * via the Native Xbox World Map `Y` (选区切换) drawer.
-     */
-    private suspend fun switchSubMapOnOpenMap(targetMapId: Int): Boolean {
-        tapButton(UhidVirtualGamepad.BTN_Y, 140L)
-        delay(750)
-        // Map list order in Genshin's Y-menu puts independent sub-maps at the bottom of the region selector
-        val downSteps = when (targetMapId) {
-            7 -> 8   // 渊下宫
-            9 -> 9   // 层岩巨渊·地下矿区
-            34 -> 10 // 旧日之海
-            36 -> 11 // 远古圣山
-            else -> 0 // 提瓦特主图 (蒙德/璃月)
-        }
-        repeat(downSteps) {
-            executor.gamepadSetState(dpad = UhidVirtualGamepad.DPAD_DOWN)
-            delay(90)
-            executor.gamepadReset()
-            delay(110)
-        }
-        tapButton(UhidVirtualGamepad.BTN_B, 140L)
-        delay(1200)
-        return true
     }
 
     private suspend fun openWorldMap(): Boolean {
@@ -360,42 +222,58 @@ class ScriptedMapTeleporter(
         }
     }
 
-    private suspend fun panByDeltaUnits(dx: Float, dy: Float, unitsPerSec: Float) {
-        val dist = hypot(dx, dy)
-        if (dist < 15f) return
-        val totalSec = dist / unitsPerSec
-        val ux = (dx / dist).coerceIn(-1f, 1f)
-        val uy = (dy / dist).coerceIn(-1f, 1f)
-
-        var remainMs = (totalSec * 1000f).toLong().coerceIn(40L, 12_000L)
-        while (remainMs > 0L) {
-            val chunk = min(remainMs, 750L)
-            executor.gamepadSetState(lx = ux, ly = uy)
-            delay(chunk)
-            executor.gamepadReset()
-            remainMs -= chunk
-            if (remainMs > 0L) delay(80)
+    private suspend fun moveCursor(start: NavPoint, goal: NavPoint, onStatus: (String) -> Unit): Boolean {
+        val atlas = localizer?.worldMap ?: return false
+        if (start.mapId != 2 || goal.mapId != 2 || start.layer != 0 || goal.layer != 0) return false
+        val controller = WorldMapController(goal)
+        var prior = start
+        var scale: Float? = null
+        var misses = 0
+        var aligned = 0
+        var radius = 240f
+        for (tick in 1..32) {
+            val bmp = captureBitmap() ?: return false
+            val fix = try {
+                val pixels = IntArray(bmp.width * bmp.height)
+                bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                atlas.locate(pixels, bmp.width, bmp.height, prior, scale, radius)
+            } finally {
+                bmp.recycle()
+            }
+            if (fix == null) {
+                aligned = 0
+                executor.gamepadReset()
+                onStatus("地图定位丢失，停止摇杆等待重定位")
+                if (++misses >= 3) return false
+                scale = null
+                delay(420)
+                continue
+            }
+            misses = 0
+            prior = fix.center
+            scale = fix.pxPerUnit
+            val remaining = prior.distanceTo(goal)
+            val pulse = controller.next(fix)
+            onStatus("准星=(${prior.x},${prior.y}) 目标=(${goal.x},${goal.y}) 距离=${remaining.toInt()} " +
+                "缩放=$scale 匹配=${fix.score} 指令=$pulse")
+            if (controller.blocked) return false
+            if (pulse == null) {
+                if (++aligned >= 2) return true
+                radius = 60f
+                delay(260)
+                continue
+            }
+            aligned = 0
+            radius = (pulse.ms * 1.1f / scale + 96f).coerceAtMost(1400f)
+            try {
+                executor.gamepadSetState(lx = pulse.lx, ly = pulse.ly)
+                delay(pulse.ms)
+            } finally {
+                executor.gamepadReset()
+            }
+            delay(360L)
         }
-    }
-
-    private suspend fun nudgeByPixels(dxPx: Float, dyPx: Float) {
-        val distPx = hypot(dxPx, dyPx)
-        if (distPx < 5f) return
-        val ux = (dxPx / distPx).coerceIn(-1f, 1f)
-        val uy = (dyPx / distPx).coerceIn(-1f, 1f)
-        val mag = if (distPx < 45f) 0.45f else 0.75f
-        val durationMs = ((distPx / (PAN_SPEED_DEFAULT_PX_PER_SEC * mag)) * 1000f)
-            .toLong()
-            .coerceIn(35L, 450L)
-        executor.gamepadSetState(lx = ux * mag, ly = uy * mag)
-        delay(durationMs)
-        executor.gamepadReset()
-    }
-
-    private suspend fun holdTrigger(lt: Float = 0f, rt: Float = 0f, durationMs: Long) {
-        executor.gamepadSetState(lt = lt, rt = rt)
-        delay(durationMs)
-        executor.gamepadReset()
+        return false
     }
 
     private suspend fun tapButton(mask: Int, holdMs: Long) {
@@ -412,13 +290,28 @@ class ScriptedMapTeleporter(
     }
 
     companion object {
-        // Real-device calibrated on HA1XTDAB (Genshin 7.3.0 Native Xbox Controller World Map):
-        // At default zoom (1280x800): lx=1.0 pans ~760 px/sec ≈ ~1500 official map_units/sec!
-        const val PAN_SPEED_DEFAULT_UNITS_PER_SEC = 1500f
-        const val PAN_SPEED_ZOOMED_OUT_UNITS_PER_SEC = 3400f
-        const val PAN_SPEED_DEFAULT_PX_PER_SEC = 760f
-        // Calibrated on HA1XTDAB 1280x800 default-zoom World Map: Dawn Winery -> Windrise (690 units = 340px)
+        // Legacy constellation estimator only. Panning measures scale from the current frame.
         const val DEFAULT_MAP_PX_PER_UNIT_AT_1280 = 0.493f
+
+        internal fun isStatueFirstChoice(bmp: Bitmap): Boolean {
+            val w = bmp.width
+            val h = bmp.height
+            fun count(x: Int, y: Int, dx: Int, dy: Int, match: (Int,Int,Int) -> Boolean): Int {
+                var n = 0
+                for (v in y-dy..y+dy) for (u in x-dx..x+dx) {
+                    val c = bmp.getPixel(u*w/1280,v*h/800)
+                    if (match(Color.red(c),Color.green(c),Color.blue(c))) n++
+                }
+                return n
+            }
+            val disc = count(824,478,10,10) { r,g,b -> b > 180 && g > 165 && b-r > 38 }
+            val text = count(909,478,64,11) { r,g,b -> minOf(r,g,b) > 178 }
+            val panel = count(1030,478,45,12) { r,g,b -> r < 95 && b < 130 && b > r }
+            val marker = count(824,541,12,12) { r,g,b -> minOf(r,g,b) > 175 }
+            return disc > 160 && text > 170 && panel > 950 && marker > 85
+        }
+
+
 
         /**
          * Finds ALL visible bright cyan Waypoint/Statue/Domain cores across the central World Map viewport,

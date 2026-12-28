@@ -96,7 +96,8 @@ class MainActivity : ComponentActivity() {
                         targetX = targetX,
                         targetY = targetY,
                         noTeleportOverland = !allowTeleport,
-                        maxTicks = maxTicks
+                        maxTicks = maxTicks,
+                        startStatueId = intent.getIntExtra("start_statue_id", -1).takeIf { it > 0 }
                     )
                 }
             }

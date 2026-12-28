@@ -46,7 +46,6 @@ class JevCombatSpecialist {
     private var lastSkillTick: Int = -10
     private var lastBurstTick: Int = -10
     private var nextSwapIdx: Int = 0
-    private var calmFrameStreak: Int = 0
     private var castShieldAfterSwap: Boolean = false
 
     fun reset() {
@@ -55,20 +54,7 @@ class JevCombatSpecialist {
         lastSkillTick = -10
         lastBurstTick = -10
         nextSwapIdx = 0
-        calmFrameStreak = 0
         castShieldAfterSwap = false
-    }
-
-    /**
-     * Returns true once combat has genuinely cleared for [calmThreshold] consecutive ticks.
-     */
-    fun isCombatCleared(snapshot: ScreenStateSnapshot, calmThreshold: Int = 5): Boolean {
-        if (snapshot.combatEngaged) {
-            calmFrameStreak = 0
-            return false
-        }
-        calmFrameStreak++
-        return calmFrameStreak >= calmThreshold
     }
 
     /**
@@ -102,13 +88,13 @@ class JevCombatSpecialist {
 
         // 1. Critical HP (< 38%): swap to the healthiest alive off-field teammate BEFORE getting one-shot!
         if (hp < 0.38f && (combatTick - lastSwapTick) >= 3) {
-            val bestSlot = pickHealthiestOffFieldSlot(snapshot.partySlotHpRatios)
+            val bestSlot = pickHealthiestOffFieldSlot(snapshot)
             if (bestSlot >= 0) {
                 lastSwapTick = combatTick
                 castShieldAfterSwap = true
                 return CombatDecision(
                     action = CombatActionType.EMERGENCY_SWAP,
-                    dpad = slotIndexToDpad(bestSlot),
+                    dpad = snapshot.swapKey(bestSlot),
                     rx = enemyRx,
                     holdMs = 150L,
                     detail = "当前血量 ${(hp * 100).toInt()}% 偏低，切至高血量队友 #${bestSlot + 1} 护盾反打"
@@ -170,12 +156,12 @@ class JevCombatSpecialist {
 
         // 5. Periodic 4-character quick-swap rotation every 11 ticks (~3.2s) across alive teammates
         if ((combatTick - lastSwapTick) >= 11 && snapshot.partyAliveCount >= 2) {
-            val slot = pickNextAliveSlot(snapshot.partySlotHpRatios)
+            val slot = pickNextAliveSlot(snapshot)
             if (slot >= 0) {
                 lastSwapTick = combatTick
                 return CombatDecision(
                     action = CombatActionType.ROTATE_TEAMMATE,
-                    dpad = slotIndexToDpad(slot),
+                    dpad = snapshot.swapKey(slot),
                     rx = enemyRx,
                     holdMs = 150L,
                     detail = "速切循环：切换队友 #${slot + 1} 放技能"
@@ -244,11 +230,12 @@ class JevCombatSpecialist {
         }
     }
 
-    private fun pickHealthiestOffFieldSlot(hps: FloatArray): Int {
+    private fun pickHealthiestOffFieldSlot(snapshot: ScreenStateSnapshot): Int {
+        val hps = snapshot.partySlotHpRatios
         var best = -1
         var bestHp = 0.32f
         for (i in hps.indices) {
-            if (hps[i] > bestHp) {
+            if (hps[i] > bestHp && snapshot.swapKey(i) != 0) {
                 bestHp = hps[i]
                 best = i
             }
@@ -256,11 +243,12 @@ class JevCombatSpecialist {
         return best
     }
 
-    private fun pickNextAliveSlot(hps: FloatArray): Int {
+    private fun pickNextAliveSlot(snapshot: ScreenStateSnapshot): Int {
+        val hps = snapshot.partySlotHpRatios
         if (hps.isEmpty()) return -1
         for (offset in hps.indices) {
             val idx = (nextSwapIdx + offset) % hps.size
-            if (hps[idx] > 0.25f) {
+            if (hps[idx] > 0.25f && snapshot.swapKey(idx) != 0) {
                 nextSwapIdx = (idx + 1) % hps.size
                 return idx
             }
@@ -268,9 +256,5 @@ class JevCombatSpecialist {
         return -1
     }
 
-    private fun slotIndexToDpad(offFieldIdx: Int): Int = when (offFieldIdx) {
-        0 -> UhidVirtualGamepad.DPAD_UP
-        1 -> UhidVirtualGamepad.DPAD_RIGHT
-        else -> UhidVirtualGamepad.DPAD_LEFT
-    }
+    fun cancelPendingSwap() { castShieldAfterSwap = false }
 }

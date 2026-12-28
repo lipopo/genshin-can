@@ -1,5 +1,6 @@
 package com.teyvat.companion.core.agent
 
+import com.teyvat.companion.core.shizuku.UhidVirtualGamepad
 import com.teyvat.companion.core.shizuku.GenshinControlMode
 import com.teyvat.companion.core.shizuku.GenshinScreenState
 
@@ -89,6 +90,11 @@ class ActionGate(
         if (ctx.screenState == GenshinScreenState.UNKNOWN) {
             return reject("未知界面禁止盲目确认或移动操作")
         }
+        if (ctx.screenState == GenshinScreenState.REVIVE_FOOD && with(arbitratedProposal) {
+                !ctx.gamepadConnected || ctx.controlMode != GenshinControlMode.XBOX_GAMEPAD ||
+                    buttonsMask != UhidVirtualGamepad.BTN_A || dpad != 0 ||
+                    lx != 0f || ly != 0f || rx != 0f || rt != 0f
+            }) return reject("复苏食物框仅允许手柄 A 取消")
         if (arbitratedProposal.isDestructiveUiAction) {
             return reject("拒绝高风险不可逆 UI 操作")
         }

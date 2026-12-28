@@ -1,5 +1,7 @@
 # 当前限制与下一步
 
+> 最新进度见 [风起地至鹰翔海滩实机记录](WINDRISE_FIELD_REPORT.md) 和 [修复计划](REPAIR_PLAN.md)。地表地图反馈定位、神像回血、徒步和清营已分段验证。单次连续运行、独立子图配准、复苏食物框真机识别、战斗专项训练和悬崖开伞仍待验证。下方保留原始事故记录。
+
 ## 已在本轮补齐的能力（离线与端侧基础设施）
 
 1. **非大世界画面分类扩展**：`GenshinScreenStateClassifier` 已补齐暗色元素条/暖白加载屏 (`LOADING_SCREEN`)、黄昏与星空夜间登录门 (`TITLE_OR_DOOR`)、16:10 银蓝空月祝福 (`WELKIN_MOON`) 与深灰获得物品条幅 (`REWARD_POPUP`)，同时保持真正未知画面归入 `UNKNOWN` 拒绝操作（由 `AgentUpgradeVerificationTest` 回归验证）。

@@ -1,0 +1,30 @@
+package com.teyvat.companion.core.shizuku
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class WorldMapFeedbackTest {
+    private fun fix(x: Float, y: Float) = MapFix(NavPoint(x,y), .65f, .9f)
+
+    @Test fun shortensPulseAndReversesAfterOvershoot() {
+        val controller = WorldMapController(NavPoint(516f,404f))
+        val far = requireNotNull(controller.next(fix(0f,600f)))
+        assertTrue(far.lx > 0 && far.ly < 0)
+        val near = requireNotNull(controller.next(fix(468f,404f)))
+        assertTrue(near.ms < far.ms)
+        assertTrue(requireNotNull(controller.next(fix(540f,404f))).lx < 0)
+        assertNull(controller.next(fix(520f,404f)))
+        assertFalse(controller.blocked)
+    }
+
+    @Test fun immobileMapAndWrongWayMotionStopWithoutConfirmation() {
+        val controller = WorldMapController(NavPoint(500f,0f))
+        repeat(4) { assertNotNull(controller.next(fix(0f,0f))) }
+        assertNull(controller.next(fix(0f,0f)))
+        assertTrue(controller.blocked)
+        val reversed = WorldMapController(NavPoint(500f,0f))
+        reversed.next(fix(0f,0f))
+        assertNull(reversed.next(fix(-100f,0f)))
+        assertTrue(reversed.blocked)
+    }
+}

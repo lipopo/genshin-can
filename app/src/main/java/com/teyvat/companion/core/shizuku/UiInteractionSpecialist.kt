@@ -64,6 +64,14 @@ class UiInteractionSpecialist(
                 "点击登录开门进入提瓦特"
             }
 
+            GenshinScreenState.REVIVE_FOOD -> {
+                if (gamepadConnected) {
+                    tapGamepadButton(UhidVirtualGamepad.BTN_A)
+                    delay(450L)
+                    "复苏食物框已请求取消，等待下一帧确认"
+                } else "复苏食物框缺少手柄，暂停输入"
+            }
+
             GenshinScreenState.DEATH_REVIVE -> {
                 if (gamepadConnected) {
                     tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 180L)

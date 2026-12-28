@@ -288,9 +288,9 @@ internal class OverlandPilot(private val model: StallModel?) {
                 val safeDash = f.staminaRatio > .55f && f.v8.cnnDropoffRisk < .4f &&
                     f.lowerDropoffRisk < .15f && f.v7.cnnWaterAheadRisk < .48f
                 if (n == 6 && watch.attempts >= 3 && !swapRequested && !snap.combatEngaged &&
-                    snap.partySlotHpRatios.getOrNull(2)?.let { it > .65f } == true) {
+                    snap.swapKey(2) != 0 && snap.partySlotHpRatios.getOrNull(2)?.let { it > .65f } == true) {
                     swapRequested = true
-                    return move("尝试切换队员脱困", 0f, ms = 160).copy(dpad = UhidVirtualGamepad.DPAD_DOWN)
+                    return move("尝试切换队员脱困", 0f, ms = 160).copy(dpad = snap.swapKey(2))
                 }
                 val reverse = watch.attempts == 2 || watch.attempts == 5
                 if (n == 6 && !reverse) return move("换向脱困", 0f, rx = .84f * escapeSide, ms = 570)

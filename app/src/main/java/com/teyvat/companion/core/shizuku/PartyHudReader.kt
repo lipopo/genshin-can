@@ -1,0 +1,94 @@
+package com.teyvat.companion.core.shizuku
+
+import kotlin.math.roundToInt
+
+/** Xbox HUD elements are anchored to the right edge and scale with screen height. */
+internal object PartyHudReader {
+    data class Slots(val hp: FloatArray = FloatArray(3), val keys: IntArray = IntArray(3))
+
+    fun read(p: IntArray, w: Int, h: Int): Slots {
+        val slots = Slots()
+        if (h < 320 || w < h) return slots
+        fun x(offset: Float) = w - (h * offset).roundToInt()
+        for (i in 0..2) {
+            val cy = ((.282f + .095f * i) * h).roundToInt()
+            val cx = x(.074f)
+            val radius = (.019f * h).roundToInt()
+            var color = 0
+            for (y in cy - radius..cy + radius) for (u in cx - radius..cx + radius) {
+                val c = p[y * w + u]
+                val r = c shr 16 and 255
+                val g = c shr 8 and 255
+                val b = c and 255
+                if (maxOf(r,g,b) - minOf(r,g,b) >= 28) color++
+            }
+            if (color < (2 * radius + 1) * (2 * radius + 1) * .12f) continue
+
+            val start = x(.194f)
+            val end = x(.121f)
+            fun green(u: Int, y: Int): Boolean {
+                val c = p[y * w + u]
+                val r = c shr 16 and 255
+                val g = c shr 8 and 255
+                val b = c and 255
+                return g >= 110 && g - b > 55 && g - r > 18 && r >= 55
+            }
+            // A thin contiguous bar starts on the left. Reject broad green scenery and red text.
+            val bar = ((.299f + .095f * i) * h).roundToInt()
+            val margin = (.008f * h).roundToInt()
+            for (y in bar - margin..bar + margin) {
+                var u = start
+                while (u < start + (end - start) / 10 && !green(u, y)) u++
+                val first = u
+                var thin = 0
+                while (u < end && green(u, y)) {
+                    val c = p[y*w+u]
+                    val g = c shr 8 and 255
+                    val above = p[(y-margin)*w+u] shr 8 and 255
+                    val below = p[(y+margin)*w+u] shr 8 and 255
+                    // A bright narrow HP strip remains visible even over a green field.
+                    if ((!green(u, y-margin) && !green(u, y+margin)) ||
+                        (g >= 178 && g - (c and 255) > 95 &&
+                            g - maxOf(above, below) >= 22)) thin++
+                    u++
+                }
+                if (thin > (u - first) * .7f) {
+                    slots.hp[i] = maxOf(slots.hp[i], (u - first).toFloat() / (end - start))
+                }
+            }
+            slots.keys[i] = readKey(p, w, h, cy)
+        }
+        // The same direction cannot select two different characters.
+        val repeated = slots.keys.firstOrNull { key -> key != 0 && slots.keys.count { it == key } > 1 }
+        if (repeated != null) for (i in slots.keys.indices) if (slots.keys[i] == repeated) slots.keys[i] = 0
+        return slots
+    }
+
+    private fun readKey(p: IntArray, w: Int, h: Int, cy: Int): Int {
+        val cx = w - (.031f * h).roundToInt()
+        val offset = (.010f * h).roundToInt()
+        val radius = (.003f * h).roundToInt()
+        var key = 0
+        fun sample(x: Int, y: Int, direction: Int): Boolean {
+            var white = 0
+            var dark = 0
+            for (v in y - radius..y + radius) for (u in x - radius..x + radius) {
+                val c = p[v * w + u]
+                val r = c shr 16 and 255
+                val g = c shr 8 and 255
+                val b = c and 255
+                if (minOf(r,g,b) > 185) white++
+                if (maxOf(r,g,b) < 115) dark++
+            }
+            val area = (radius * 2 + 1) * (radius * 2 + 1)
+            if (dark > area * .5f) return true
+            if (white <= area * .5f || key != 0) return false
+            key = direction
+            return true
+        }
+        return if (sample(cx, cy - offset, UhidVirtualGamepad.DPAD_UP) &&
+            sample(cx, cy + offset, UhidVirtualGamepad.DPAD_DOWN) &&
+            sample(cx - offset, cy, UhidVirtualGamepad.DPAD_LEFT) &&
+            sample(cx + offset, cy, UhidVirtualGamepad.DPAD_RIGHT)) key else 0
+    }
+}

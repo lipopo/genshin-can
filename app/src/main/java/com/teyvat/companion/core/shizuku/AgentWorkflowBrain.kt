@@ -270,7 +270,8 @@ class AgentWorkflowBrain(
         targetX: Float = -3093.5f,
         targetY: Float = 2331.8f,
         noTeleportOverland: Boolean = true,
-        maxTicks: Int = 15_000
+        maxTicks: Int = 15_000,
+        startStatueId: Int? = null
     ) {
         activeJob?.cancel()
         val lease = leaseManager.acquire("AgentWorkflowBrain", "${mission.name}@${System.currentTimeMillis()}")
@@ -304,7 +305,8 @@ class AgentWorkflowBrain(
                     targetX = targetX,
                     targetY = targetY,
                     noTeleportOverland = noTeleportOverland,
-                    maxTicks = maxTicks
+                    maxTicks = maxTicks,
+                    startStatueId = startStatueId
                 )
             } catch (_: CancellationException) {
                 runCatching { executor.gamepadReset() }
@@ -331,7 +333,8 @@ class AgentWorkflowBrain(
         targetX: Float,
         targetY: Float,
         noTeleportOverland: Boolean,
-        maxTicks: Int
+        maxTicks: Int,
+        startStatueId: Int?
     ) {
         val setup = runBootstrapAndEntrySetup(mission) ?: return
         val gamepadOk = setup
@@ -347,8 +350,9 @@ class AgentWorkflowBrain(
         val pilot = if (mission == AgentMissionType.SMART_NAVIGATE || mission == AgentMissionType.CLEAR_CAMP)
             OverlandPilot(stallModel) else null
         var teleportedToAnchor = false
+        var recovery: StatueRecovery? = null
         var campArrived = false
-        var campCombatEngaged = false
+        val combat = CombatSession()
         var campSearchTicks = 0
         val visualSession = if (pilot != null && waypointMode != WaypointMode.OFF)
             WaypointSession(waypointMode, waypointModel, waypointLog) else null
@@ -357,6 +361,13 @@ class AgentWorkflowBrain(
         val liveSession = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
         val visual3d = visual3dNetProvider()
         val planner = navPlannerProvider()
+        val requiredStart = startStatueId?.let { id ->
+            planner?.anchors?.firstOrNull { it.id == id && it.kind == "statue" }
+        }
+        if (startStatueId != null && (noTeleportOverland || requiredStart == null || mission != AgentMissionType.CLEAR_CAMP)) {
+            finishWorkflow("任务起点神像无效或禁止传送", MissionOutcome.BLOCKED)
+            return
+        }
         val localizer = minimapLocalizerProvider()
 
         var liveX = -173.5f
@@ -366,7 +377,7 @@ class AgentWorkflowBrain(
         var waypoints: List<NavPoint> = emptyList()
         var wpIdx = 0
         var lastGpsTick = -99
-        var inCombatSession = false
+        var foodCancelSent = false
         var touchModeStreak = 0
         var prevLy = 0f
         var prevRx = 0f
@@ -459,20 +470,7 @@ class AgentWorkflowBrain(
                 stageProfiler.recordNs("Classify", System.nanoTime() - tCls0)
                 liveSession.snapshot = snap
                 liveSession.navigation = snap.isPlayable
-                val perfSnap = if (tick % 8 == 0) stageProfiler.snapshot() else null
-                val latStr = if (perfSnap != null) {
-                    String.format(
-                        Locale.US,
-                        "cap=%.0fms dec=%.1fms cls=%.1fms",
-                        (perfSnap.stages["Capture"]?.p50Us ?: 0.0) / 1000.0,
-                        (perfSnap.stages["Decode"]?.p50Us ?: 0.0) / 1000.0,
-                        (perfSnap.stages["Classify"]?.p50Us ?: 0.0) / 1000.0
-                    )
-                } else _snapshot.value.latencyText
-                _snapshot.value = _snapshot.value.copy(
-                    screenState = snap.state, controlMode = snap.controlMode, ticksExecuted = tick,
-                    latencyText = latStr
-                )
+                publishFrame(tick, snap, stageProfiler)
                 if (movementOnly && (!snap.isGamepadReady || !cachedForeground ||
                         (snap.combatEngaged && snap.activeHpRatio < .35f))) {
                     executor.gamepadReset()
@@ -484,9 +482,25 @@ class AgentWorkflowBrain(
                     snapshot = snap,
                     mission = mission,
                     autoCombatEnabled = _snapshot.value.autoCombatEnabled,
-                    autoLootEnabled = _snapshot.value.autoLootEnabled && tick >= lootCooldownUntilTick
+                    autoLootEnabled = requiredStart == null && recovery == null && _snapshot.value.autoLootEnabled && tick >= lootCooldownUntilTick
                 )
 
+                if (mission == AgentMissionType.CLEAR_CAMP) logCampFrame(tick, snap, route)
+                val nearCamp = mission == AgentMissionType.CLEAR_CAMP && hasGps &&
+                    tick - lastTrustedFixTick <= 3 && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 45f
+                val enteredCombat = combat.observe(tick, snap, route, nearCamp)
+                if (!snap.isPlayable) combatSpecialist.cancelPendingSwap()
+                // A missed or ambiguous food overlay must never enter a generic B-confirm flow.
+                if (liveSession.awaitingSwapFrame || foodCancelSent) {
+                    if (snap.isGamepadReady && snap.activeHpRatio > 0f) {
+                        liveSession.awaitingSwapFrame = false
+                        foodCancelSent = false
+                    } else if (snap.state != GenshinScreenState.REVIVE_FOOD) {
+                        executor.gamepadReset()
+                        finishWorkflow("切人或取消后未确认大世界血条，停止输入", MissionOutcome.BLOCKED)
+                        return
+                    }
+                }
                 if (route != WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP) {
                     pivotGuard.reset()
                     replayLogger.discardPending()
@@ -511,6 +525,17 @@ class AgentWorkflowBrain(
                             specialist = ActiveSpecialist.UI_INTERACTION,
                             statusLine = "自愈：${snap.state.labelZh}"
                         )
+                        if (mission == AgentMissionType.CLEAR_CAMP && snap.state == GenshinScreenState.DEATH_REVIVE) {
+                            finishWorkflow("队伍全灭，清营中止", MissionOutcome.BLOCKED)
+                            return
+                        }
+                        if (snap.state == GenshinScreenState.REVIVE_FOOD) {
+                            if (foodCancelSent || !gamepadOk) {
+                                finishWorkflow("复苏食物框未确认关闭，停止输入", MissionOutcome.BLOCKED)
+                                return
+                            }
+                            foodCancelSent = true
+                        }
                         val desc = uiSpecialist.handleBlockingState(snap, gamepadOk)
                         incrementUiRecovery(desc)
                         // After revive or menu exit, force GPS resync
@@ -529,51 +554,24 @@ class AgentWorkflowBrain(
                             touchModeStreak++
                             if (touchModeStreak >= 10) {
                                 touchModeStreak = 0
-                                executor.gamepadReset()
-                                _snapshot.value = _snapshot.value.copy(
-                                    specialist = ActiveSpecialist.UI_INTERACTION,
-                                    statusLine = "连续检测到触屏模式，闭环切回手柄"
-                                )
-                                val ok = uiSpecialist.switchTouchToGamepadVerified(
-                                    captureAndClassify = { captureAndClassify() },
-                                    ensureGamepadConnected = { ensureGamepadConnected() },
-                                    onProgress = { msg -> logLine(msg) }
-                                )
-                                if (ok) {
-                                    touchSwitchCooldownUntilTick = tick + 120
-                                }
-                                incrementUiRecovery(if (ok) "触屏→手柄闭环切换成功" else "触屏→手柄切换待重试")
+                                if (restoreGamepad()) touchSwitchCooldownUntilTick = tick + 120
                             } else {
                                 delay(220L)
                             }
                         }
                     }
 
-                    WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE -> {
-                        if (mission == AgentMissionType.CLEAR_CAMP &&
-                            (campArrived || (hasGps && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 45f))
-                        ) {
-                            campCombatEngaged = true
-                            campSearchTicks = 0
-                        }
-                        executeCombatOrSwimRecovery(bmp, snap, isSurvival = true, hasGps = hasGps, terrainGrid = terrainGrid, liveX = liveX, liveY = liveY)
-                    }
-
+                    WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
                     WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT -> {
-                        if (!inCombatSession) {
-                            inCombatSession = true
+                        if (enteredCombat) {
                             combatSpecialist.reset()
-                            val cnt = _snapshot.value.combatEncounters + 1
-                            _snapshot.value = _snapshot.value.copy(combatEncounters = cnt)
-                            logLine("⚔ 遇怪切入「战斗专家」(#$cnt, score=${String.format(Locale.US, "%.2f", snap.combatScore)})")
+                            _snapshot.value = _snapshot.value.copy(combatEncounters = combat.encounters)
+                            logLine("⚔ 遇怪切入「战斗专家」(#${combat.encounters}, score=${snap.combatScore})")
                         }
-                        if (mission == AgentMissionType.CLEAR_CAMP &&
-                            (campArrived || (hasGps && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 45f))
-                        ) {
-                            campCombatEngaged = true
-                            campSearchTicks = 0
-                        }
-                        executeCombatOrSwimRecovery(bmp, snap, isSurvival = false, hasGps = hasGps, terrainGrid = terrainGrid, liveX = liveX, liveY = liveY)
+                        if (nearCamp) campSearchTicks = 0
+                        executeCombatOrSwimRecovery(bmp, snap,
+                            isSurvival = route == WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
+                            hasGps = hasGps, terrainGrid = terrainGrid, liveX = liveX, liveY = liveY)
                     }
 
                     WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
@@ -600,17 +598,7 @@ class AgentWorkflowBrain(
                     WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP -> {
                         touchModeStreak = 0
                         consecutiveLootTicks = 0
-                        if (inCombatSession && combatSpecialist.isCombatCleared(snap, calmThreshold = 6)) {
-                            inCombatSession = false
-                            if (_snapshot.value.autoLootEnabled) {
-                                logLine("✓ 战斗清场完毕，自动拾取并切回「Jev跑图专家」")
-                                uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
-                                // Refresh frame on next tick so post-loot traversal never uses a stale observation
-                                continue
-                            } else {
-                                logLine("✓ 战斗清场完毕，切回「Jev跑图专家」（自动拾取已关闭）")
-                            }
-                        }
+                        // Loot is only dispatched by COLLECT_LOOT on a fresh interaction prompt.
 
                         // Overland actions require a fresh fix. Other missions retain the six-tick cadence.
                         val rawFeat = featureExtractor.extract(
@@ -627,7 +615,7 @@ class AgentWorkflowBrain(
                             continue
                         }
                         val headingRadNow = kotlin.math.atan2(rawFeat.headingSin.toDouble(), rawFeat.headingCos.toDouble())
-                        if (localizer != null && (pilot != null || tick - lastGpsTick >= 6 || !hasGps)) {
+                        if (localizer != null && (recovery != null || pilot != null || tick - lastGpsTick >= 6 || !hasGps)) {
                             // Always prefer local match around known prior (or persisted lastVerifiedPos) first,
                             // so valid Liyue/Sumeru matches (NCC 0.66-0.76 with minimap icons) are NEVER rejected!
                             val canTryLocal = hasGps || (!forceNextGlobalSnap && savedPrior != null)
@@ -674,7 +662,7 @@ class AgentWorkflowBrain(
                                 !hasGps && !rawFeat.isSwimming -> 0.56f
                                 else -> 0.60f
                             }
-                            if (pilot != null && (!validFix || jumpDist > 48.0 || fix.ncc < minPilotNcc)) {
+                            if ((pilot != null || recovery != null) && (!validFix || jumpDist > 48.0 || fix.ncc < minPilotNcc)) {
                                 executor.gamepadReset()
                                 replayLogger.discardPending()
                                 arrivalFixes = 0
@@ -721,6 +709,29 @@ class AgentWorkflowBrain(
                                     )
                                 }
 
+                                if (!teleportedToAnchor && requiredStart != null &&
+                                    fix.ncc >= .72f && fix.pos.distanceTo(requiredStart.point) <= 24f) {
+                                    teleportedToAnchor = true
+                                    recovery = StatueRecovery(requiredStart.point)
+                                    logLine("已在指定神像附近，核验全队血条")
+                                }
+                                val pending = recovery
+                                if (pending != null) {
+                                    replayLogger.discardPending()
+                                    navigationCore.reset()
+                                    when (recoverAtStatue(pending, snap, fix, rawFeat, headingRadNow)) {
+                                        StatueRecovery.Step.READY -> {
+                                            recovery = null
+                                            logLine("神像补给检查通过，恢复路线")
+                                        }
+                                        StatueRecovery.Step.BLOCKED -> {
+                                            finishWorkflow("神像补给或定位未确认，已停止出发", MissionOutcome.BLOCKED)
+                                            return
+                                        }
+                                        else -> continue
+                                    }
+                                }
+
                                 // Replan road-aware A* path on first fix, completion, or >65u drift off current waypoint
                                 val distToCurWp = if (wpIdx < waypoints.size) {
                                     kotlin.math.hypot((waypoints[wpIdx].x - liveX).toDouble(), (waypoints[wpIdx].y - liveY).toDouble())
@@ -731,14 +742,15 @@ class AgentWorkflowBrain(
                                         targetPos = NavPoint(targetX, targetY),
                                         targetLabel = targetName,
                                         steepCliffCells = softCliffCells.toSet(),
-                                        allowTeleport = !noTeleportOverland,
+                                        allowTeleport = !noTeleportOverland && !teleportedToAnchor && requiredStart == null,
                                         teleportThresholdUnits = if (noTeleportOverland) 1_000_000f else TeyvatNavigationPlanner.DEFAULT_TELEPORT_THRESHOLD_UNITS
                                     )
                                     if (!plan.isFeasible) {
                                         finishWorkflow(plan.infeasibleReason ?: "不可达的目的地", MissionOutcome.BLOCKED)
                                         return
                                     }
-                                    val tpAnchor = if (!noTeleportOverland && !teleportedToAnchor && plan.shouldTeleport) {
+                                    val tpAnchor = if (!teleportedToAnchor && requiredStart != null) requiredStart
+                                    else if (!noTeleportOverland && !teleportedToAnchor && plan.shouldTeleport) {
                                         plan.teleportAnchor
                                     } else null
                                     if (tpAnchor != null) {
@@ -748,10 +760,18 @@ class AgentWorkflowBrain(
                                             NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ),
                                             tpAnchor
                                         )
+                                        if (!tpRes.success && requiredStart != null) {
+                                            finishWorkflow("指定起点传送未确认，停止前往营地", MissionOutcome.BLOCKED)
+                                            return
+                                        }
                                         if (tpRes.success) {
                                             liveX = tpRes.landedPos.x
                                             liveY = tpRes.landedPos.y
                                             lastVerifiedPos = tpRes.landedPos
+                                            if (tpAnchor.kind == "statue") {
+                                                recovery = StatueRecovery(tpAnchor.point)
+                                                logLine("神像落地，先核验全队血量")
+                                            }
                                         }
                                         hasGps = false
                                         forceNextGlobalSnap = !tpRes.success
@@ -774,15 +794,16 @@ class AgentWorkflowBrain(
                                     if (!campArrived && distance <= 22f && !rawFeat.isSwimming) {
                                         campArrived = true
                                         campSearchTicks = 0
-                                        logLine("🎯 已抵达营地「$targetName」，进入索敌清怪闭环（必须清完敌人并拾取后才结束）")
+                                        logLine("🎯 已抵达营地「$targetName」，进入索敌清怪闭环")
                                     }
-                                    if (campArrived) {
+                                    if (campArrived && distance <= 45f) {
                                         val campDone = handleClearCampAtTarget(
                                             targetName = targetName,
-                                            inCombatSession = inCombatSession,
-                                            campCombatEngaged = campCombatEngaged,
-                                            campSearchTick = if (!inCombatSession && !campCombatEngaged) ++campSearchTicks else 0,
-                                            gamepadOk = gamepadOk,
+                                            confirming = combat.active || combat.foughtNearCamp,
+                                            cleared = combat.canFinishCamp(distance,
+                                                !rawFeat.isSwimming && !rawFeat.isDiving && !rawFeat.isClimbing &&
+                                                    !rawFeat.isAirborne && !rawFeat.isGliding),
+                                            campSearchTick = if (!combat.active && !combat.foughtNearCamp) ++campSearchTicks else 0,
                                             liveX = liveX,
                                             liveY = liveY,
                                             targetX = targetX,
@@ -795,7 +816,7 @@ class AgentWorkflowBrain(
                                 }
                                 if (pilot != null) {
                                     arrivalFixes = if (distance <= 6f && fix.ncc >= .72f &&
-                                        !inCombatSession && !snap.combatEngaged &&
+                                        !combat.active && !snap.combatEngaged &&
                                         !rawFeat.isClimbing && !rawFeat.isSwimming && !rawFeat.isAirborne &&
                                         !rawFeat.isGliding && !rawFeat.isDiving) arrivalFixes + 1 else 0
                                     if (arrivalFixes == 1) {
@@ -805,7 +826,7 @@ class AgentWorkflowBrain(
                                         continue
                                     }
                                 }
-                                if (!inCombatSession && !snap.combatEngaged &&
+                                if (!combat.active && !snap.combatEngaged &&
                                     if (pilot != null) arrivalFixes >= 2 else distance <= GuidedJevNavigator.ARRIVAL_RADIUS_UNITS
                                 ) {
                                     executor.gamepadReset()
@@ -1096,31 +1117,7 @@ class AgentWorkflowBrain(
                             }
                             val keepSmoothStride = finalLy <= -0.5f && finalMask == 0 && action.dpad == 0 &&
                                 !fusedFeat.isClimbing && !fusedFeat.isAirborne && !fusedFeat.isGliding
-                            var completedHold = false
-                            try {
-                                delay(action.holdMs)
-                                completedHold = true
-                            } finally {
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                                    if (completedHold && keepSmoothStride) {
-                                        // On straight cruise (rx == 0), stick is already held cleanly; only zero
-                                        // camera yaw after curved walk-while-steer steps so ActionGate never expires.
-                                        if (kotlin.math.abs(finalRx) > 0.01f) {
-                                            runCatching {
-                                                executor.gamepadSetState(
-                                                    lx = finalLx * 0.35f,
-                                                    ly = finalLy,
-                                                    rx = 0f,
-                                                    rt = 0f,
-                                                    buttonsMask = 0
-                                                )
-                                            }.onFailure { runCatching { executor.gamepadReset() } }
-                                        }
-                                    } else {
-                                        runCatching { executor.gamepadReset() }
-                                    }
-                                }
-                            }
+                            holdStride(action.holdMs, keepSmoothStride, finalLx, finalLy, finalRx)
                         } else actuateWithPulseDamping(
                             lx = finalLx,
                             ly = finalLy,
@@ -1148,13 +1145,7 @@ class AgentWorkflowBrain(
                     }
 
                     WorkflowBrainRouter.RouteAction.IDLE_MONITOR -> {
-                        if (inCombatSession && combatSpecialist.isCombatCleared(snap, calmThreshold = 4)) {
-                            inCombatSession = false
-                            if (_snapshot.value.autoLootEnabled) {
-                                logLine("✓ 战斗已结束，执行自动清场拾取 [X]")
-                                uiSpecialist.collectLootInteract(gamepadOk, burstCount = 3)
-                            }
-                        }
+                        // Continue monitoring until a fresh prompt or engagement.
                         executor.gamepadReset()
                         _snapshot.value = _snapshot.value.copy(
                             specialist = when (mission) {
@@ -1253,10 +1244,9 @@ class AgentWorkflowBrain(
 
     private suspend fun handleClearCampAtTarget(
         targetName: String,
-        inCombatSession: Boolean,
-        campCombatEngaged: Boolean,
+        confirming: Boolean,
+        cleared: Boolean,
         campSearchTick: Int,
-        gamepadOk: Boolean,
         liveX: Float,
         liveY: Float,
         targetX: Float,
@@ -1264,17 +1254,13 @@ class AgentWorkflowBrain(
         headingRad: Double,
         rawFeat: GenshinFrameFeatures
     ): Boolean {
-        if (inCombatSession) {
+        if (confirming && !cleared) {
             performCampPatrolStep(0, liveX, liveY, targetX, targetY, headingRad, rawFeat)
             return false
         }
-        if (campCombatEngaged) {
+        if (cleared) {
             executor.gamepadReset()
-            if (_snapshot.value.autoLootEnabled) {
-                logLine("✦ 营地战斗已清场，执行清场拾取 [X]")
-                uiSpecialist.collectLootInteract(gamepadOk, burstCount = 4)
-            }
-            markStep("main_loop", WorkflowStepStatus.DONE, "已完成「$targetName」清怪与拾取")
+            markStep("main_loop", WorkflowStepStatus.DONE, "已完成「$targetName」清怪")
             finishWorkflow(
                 "已完成「$targetName」清怪闭环（战斗 ${_snapshot.value.combatEncounters} 次，拾取 ${_snapshot.value.lootInteractions} 次）",
                 MissionOutcome.SUCCESS
@@ -1377,6 +1363,7 @@ class AgentWorkflowBrain(
             },
             jevTelemetry = decision.detail
         )
+        android.util.Log.i("TeyvatBrain", "combat=${decision.action} dpad=${decision.dpad}")
         combatSpecialist.executeDecision(executor, decision)
     }
 
@@ -1461,6 +1448,7 @@ class AgentWorkflowBrain(
         markStep("clear_entry", WorkflowStepStatus.RUNNING, "实时监测画面并清理开屏/空月/重连弹窗")
         var entryReadySnap: ScreenStateSnapshot? = null
         var entryAttempts = 0
+        var cancelledFood = false
         while (scope.isActive && activeJob?.isActive == true && entryAttempts < 24) {
             entryAttempts++
             val snap = captureAndClassify()
@@ -1477,6 +1465,25 @@ class AgentWorkflowBrain(
                 statusLine = "处理「${snap.state.labelZh}」(#$entryAttempts)"
             )
             if (movementOnly) break
+            if (mission == AgentMissionType.CLEAR_CAMP && snap.state !in setOf(
+                    GenshinScreenState.PAIMON_MENU, GenshinScreenState.WORLD_MAP, GenshinScreenState.REVIVE_FOOD,
+                    GenshinScreenState.LOADING_SCREEN, GenshinScreenState.RECONNECTING_SERVER)) {
+                if (entryAttempts < 5) {
+                    executor.gamepadReset()
+                    delay(600)
+                    continue
+                }
+                finishWorkflow("清营入口未确认大世界或地图，停止输入", MissionOutcome.BLOCKED)
+                return null
+            }
+            if (cancelledFood || (mission == AgentMissionType.CLEAR_CAMP && snap.state == GenshinScreenState.DEATH_REVIVE)) {
+                finishWorkflow("开场复苏界面未恢复，停止输入", MissionOutcome.BLOCKED)
+                return null
+            }
+            if (snap.state == GenshinScreenState.REVIVE_FOOD) {
+                cancelledFood = true
+                kotlin.coroutines.coroutineContext[InputSession]?.snapshot = snap
+            }
             val actionDesc = uiSpecialist.handleBlockingState(snap, gamepadOk)
             incrementUiRecovery(actionDesc)
         }
@@ -1543,6 +1550,95 @@ class AgentWorkflowBrain(
         return gamepadOk
     }
 
+    private fun publishFrame(tick: Int, snap: ScreenStateSnapshot, stageProfiler: com.teyvat.companion.core.agent.PerformanceProfiler) {
+        val perfSnap = if (tick % 8 == 0) stageProfiler.snapshot() else null
+        val latStr = if (perfSnap != null) {
+            String.format(
+                Locale.US,
+                "cap=%.0fms dec=%.1fms cls=%.1fms",
+                (perfSnap.stages["Capture"]?.p50Us ?: 0.0) / 1000.0,
+                (perfSnap.stages["Decode"]?.p50Us ?: 0.0) / 1000.0,
+                (perfSnap.stages["Classify"]?.p50Us ?: 0.0) / 1000.0
+            )
+        } else _snapshot.value.latencyText
+        _snapshot.value = _snapshot.value.copy(
+            screenState = snap.state, controlMode = snap.controlMode, ticksExecuted = tick,
+            latencyText = latStr
+        )
+    }
+
+    private suspend fun holdStride(holdMs: Long, keepSmoothStride: Boolean, finalLx: Float, finalLy: Float, finalRx: Float) {
+        var completedHold = false
+        try {
+            delay(holdMs)
+            completedHold = true
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                if (completedHold && keepSmoothStride) {
+                    // On straight cruise (rx == 0), stick is already held cleanly; only zero
+                    // camera yaw after curved walk-while-steer steps so ActionGate never expires.
+                    if (kotlin.math.abs(finalRx) > 0.01f) {
+                        runCatching {
+                            executor.gamepadSetState(
+                                lx = finalLx * 0.35f,
+                                ly = finalLy,
+                                rx = 0f,
+                                rt = 0f,
+                                buttonsMask = 0
+                            )
+                        }.onFailure { runCatching { executor.gamepadReset() } }
+                    }
+                } else {
+                    runCatching { executor.gamepadReset() }
+                }
+            }
+        }
+    }
+
+    private suspend fun restoreGamepad(): Boolean {
+        executor.gamepadReset()
+        _snapshot.value = _snapshot.value.copy(
+            specialist = ActiveSpecialist.UI_INTERACTION,
+            statusLine = "连续检测到触屏模式，闭环切回手柄"
+        )
+        val ok = uiSpecialist.switchTouchToGamepadVerified(
+            captureAndClassify = { captureAndClassify() },
+            ensureGamepadConnected = { ensureGamepadConnected() },
+            onProgress = { msg -> logLine(msg) }
+        )
+
+        incrementUiRecovery(if (ok) "触屏→手柄闭环切换成功" else "触屏→手柄切换待重试")
+        return ok
+    }
+
+    private suspend fun recoverAtStatue(
+        recovery: StatueRecovery, snap: ScreenStateSnapshot, fix: MinimapFix,
+        f: GenshinFrameFeatures, heading: Double
+    ): StatueRecovery.Step {
+        val safe = f.headingObserved && !f.isClimbing && !f.isSwimming && !f.isDiving &&
+            !f.isAirborne && !f.isGliding && f.lowerDropoffRisk < .15f &&
+            f.v8.cnnDropoffRisk < .4f && f.v7.cnnWaterAheadRisk < .4f
+        val base = recovery.base
+        val step = recovery.step(snap, fix.pos.distanceTo(base), fix.ncc, safe)
+        when (step) {
+            StatueRecovery.Step.APPROACH -> {
+                val rel = kotlin.math.atan2((base.y - fix.pos.y).toDouble(), (base.x - fix.pos.x).toDouble()) - heading
+                logLine("短步靠近神像基座")
+                executor.gamepadSetState(lx = .65f * kotlin.math.sin(rel).toFloat(),
+                    ly = -.65f * kotlin.math.cos(rel).toFloat())
+                delay(340L)
+                executor.gamepadReset()
+            }
+            StatueRecovery.Step.WAIT -> {
+                executor.gamepadReset()
+                logLine("停留 2 秒，重新检查全队血条与定位")
+                delay(2000L)
+            }
+            else -> executor.gamepadReset()
+        }
+        return step
+    }
+
     private suspend fun maybeTeleportToPlanAnchor(
         liveSession: InputSession,
         currentPos: NavPoint,
@@ -1556,7 +1652,7 @@ class AgentWorkflowBrain(
         logLine("🌀 距离较远，传送至最近锚点「${anchor.displayName}」(${anchor.x.toInt()}, ${anchor.y.toInt()})")
         liveSession.navigation = false
         val result = try {
-            ScriptedMapTeleporter(executor, featureExtractor).teleportToAnchor(currentPos, anchor) { msg ->
+            ScriptedMapTeleporter(executor, featureExtractor, minimapLocalizerProvider()).teleportToAnchor(currentPos, anchor) { msg ->
                 _snapshot.value = _snapshot.value.copy(statusLine = msg)
                 logLine(msg)
             }
@@ -1996,6 +2092,12 @@ class AgentWorkflowBrain(
         )
     }
 
+    private fun logCampFrame(tick: Int, s: ScreenStateSnapshot, route: WorkflowBrainRouter.RouteAction) {
+        android.util.Log.i("TeyvatBrain", "camp=$tick ${s.state} $route hp=${s.activeHpRatio} " +
+            "party=${s.partySlotHpRatios.joinToString()} keys=${s.partySlotKeys.joinToString()} " +
+            "threat=${s.combatScore} indicator=${s.enemyIndicatorVisible}")
+    }
+
     private fun logLine(msg: String) {
         val cur = _snapshot.value
         _snapshot.value = cur.copy(recentLogs = appendLog(cur.recentLogs, msg))
@@ -2014,6 +2116,7 @@ class AgentWorkflowBrain(
     }
 
     private fun appendLog(existing: List<String>, line: String): List<String> {
+        android.util.Log.i("TeyvatBrain", line)
         val stamped = "${timeFmt.format(Date())} $line"
         return (listOf(stamped) + existing).take(16)
     }

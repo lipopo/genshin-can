@@ -64,6 +64,38 @@ class DeviceFrameProbeTest {
         val atlas = load(File(assets, "map/teyvat_minimap_atlas.jpg"), Int.MAX_VALUE)
         val localizer = MinimapLocalizer.fromBitmap(atlas)
         atlas.recycle()
+        // Optional map.csv: file,priorX,priorY,expectedX,expectedY,tolerance in map units.
+        File(directory, "map.csv").takeIf { it.isFile }?.forEachLine { row ->
+            if (row.isNotBlank()) {
+                val fields = row.split(',')
+                val bitmap = load(File(directory, fields[0]), 1280)
+                try {
+                    val p = IntArray(bitmap.width * bitmap.height)
+                    bitmap.getPixels(p, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                    val prior = NavPoint(fields[1].toFloat(), fields[2].toFloat())
+                    val expected = NavPoint(fields[3].toFloat(), fields[4].toFloat())
+                    val fix = requireNotNull(localizer.worldMap.locate(p, bitmap.width, bitmap.height, prior)) { row }
+                    assertTrue("$row got $fix", fix.center.distanceTo(expected) <= fields[5].toFloat())
+                    println("MAP ${fields[0]} $fix")
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+        }
+        File(directory, "threat.csv").takeIf { it.isFile }?.forEachLine { row ->
+            if (row.isNotBlank()) {
+                val (file, expected) = row.split(',')
+                val bitmap = load(File(directory, file), 1280)
+                try {
+                    val s = GenshinScreenStateClassifier().classify(bitmap)
+                    assertTrue(file, s.isGamepadReady)
+                    assertEquals(file, expected.toBooleanStrict(), s.enemyIndicatorVisible)
+                    println("THREAT $file visible=${s.enemyIndicatorVisible} engaged=${s.combatEngaged}")
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+        }
         val classifier = GenshinScreenStateClassifier()
         val extractor = GenshinFrameFeatureExtractor()
         val core = UnifiedNavigationCore(policy)
@@ -76,10 +108,32 @@ class DeviceFrameProbeTest {
                 val (name, ly, rx) = row.split(',')
                 name to (ly.toFloat() to rx.toFloat())
             }.orEmpty()
+        // Optional safety.csv (no header): filename,state,emergency D-pad direction or NONE.
+        val expected = File(directory, "safety.csv").takeIf { it.isFile }?.readLines()
+            ?.filter { it.isNotBlank() }?.associate { row ->
+                val (name, state, key) = row.split(',').map { it.trim() }
+                name to (GenshinScreenState.valueOf(state) to key)
+            }.orEmpty()
+        assertTrue("Missing labelled screenshot", files.map { it.name }.containsAll(expected.keys))
         for (file in files) {
             val bitmap = load(file, 1280)
             try {
                 val snap = classifier.classify(bitmap)
+                expected[file.name]?.let { (state, key) ->
+                    assertEquals(file.name, state, snap.state)
+                    val direction = if (!snap.isGamepadReady) 0 else JevCombatSpecialist().decide(
+                        snap.copy(activeHpRatio = .22f, combatEngaged = true)
+                    ).dpad
+                    val name = when (direction) {
+                        UhidVirtualGamepad.DPAD_UP -> "UP"
+                        UhidVirtualGamepad.DPAD_LEFT -> "LEFT"
+                        UhidVirtualGamepad.DPAD_RIGHT -> "RIGHT"
+                        UhidVirtualGamepad.DPAD_DOWN -> "DOWN"
+                        UhidVirtualGamepad.DPAD_CENTER -> "NONE"
+                        else -> error("Invalid swap key $direction")
+                    }
+                    assertEquals(file.name, key, name)
+                }
                 val prior = controls[file.name]
                 val f = extractor.extract(bitmap, prevLy = prior?.first ?: 0f, prevRx = prior?.second ?: 0f)
                 val pred = vision.predict(bitmap)

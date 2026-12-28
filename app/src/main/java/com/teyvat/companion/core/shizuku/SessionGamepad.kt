@@ -24,6 +24,7 @@ internal class InputSession(val lease: ControlLease, val pkg: String) : Abstract
     var observedMs = 0L
     var snapshot: ScreenStateSnapshot? = null
     var navigation = false
+    var awaitingSwapFrame = false
     val classifier = GenshinScreenStateClassifier()
 
     fun beginFrame() {
@@ -92,7 +93,14 @@ internal class SessionGamepad(
             if (!manager.isValid(run.lease)) throw CancellationException("控制权已切换")
         }
         checkOwner()
+        val before = run.snapshot?.state
         if (!run.navigation) run.observeUi(delegate)
+        if (before == GenshinScreenState.REVIVE_FOOD || run.snapshot?.state == GenshinScreenState.REVIVE_FOOD) {
+            if (before != run.snapshot?.state || lt != 0f || ry != 0f) {
+                if (manager.isValid(run.lease)) delegate.gamepadReset()
+                error("复苏弹窗状态变化或输入无效，等待重新观察")
+            }
+        }
         val now = System.nanoTime() / 1_000_000L
         val activity = delegate.execShell(
             "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'", 1500L
@@ -120,6 +128,7 @@ internal class SessionGamepad(
         checkOwner()
         check(delegate.gamepadSetState(a.lx, a.ly, a.rx, ry.coerceIn(-1f, 1f),
             lt.coerceIn(0f, 1f), a.rt, a.dpad, a.buttonsMask)) { "手柄写入失败" }
+        if (run.navigation && a.dpad != UhidVirtualGamepad.DPAD_CENTER) run.awaitingSwapFrame = true
         true
     }
 }

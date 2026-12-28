@@ -16,6 +16,7 @@ enum class GenshinScreenState(val labelZh: String, val isOpenWorldPlayable: Bool
     WELKIN_MOON("空月祝福领取页", false),
     TITLE_OR_DOOR("登录/开门界面", false),
     LOADING_SCREEN("加载界面", false),
+    REVIVE_FOOD("使用道具复苏角色", false),
     DEATH_REVIVE("队伍全灭·待复苏", false),
     PAIMON_MENU("派蒙菜单", false),
     SETTINGS_SCREEN("设置界面", false),
@@ -47,15 +48,18 @@ data class ScreenStateSnapshot(
     val enemyDirectionHint: Float = 0f,
     val lootInteractPrompt: Boolean = false,
     val activeHpRatio: Float = 1f,
-    /** Estimated HP ratio [0..1] for the 3 off-field party slots shown on the right HUD. */
-    val partySlotHpRatios: FloatArray = floatArrayOf(1f, 1f, 1f),
-    val partyAliveCount: Int = 4,
+    /** Positive only for verified green strips on colored portraits. Zero includes unreadable slots. */
+    val partySlotHpRatios: FloatArray = FloatArray(3),
+    val partyAliveCount: Int = 1,
+    val partySlotKeys: IntArray = IntArray(3),
+    val enemyIndicatorVisible: Boolean = false,
     val skillEReady: Boolean = false,
     val burstQReady: Boolean = false,
     val minimapPresent: Boolean = false,
     val detail: String = "",
     val classifyMs: Long = 0L
 ) {
+    fun swapKey(slot: Int): Int = partySlotKeys.getOrNull(slot) ?: UhidVirtualGamepad.DPAD_CENTER
     val isPlayable: Boolean get() = state.isOpenWorldPlayable
     val isGamepadReady: Boolean get() = state == GenshinScreenState.OPEN_WORLD_GAMEPAD
     val needsSwitchToGamepad: Boolean get() = state == GenshinScreenState.OPEN_WORLD_TOUCH
@@ -182,6 +186,18 @@ class GenshinScreenStateClassifier {
         }
         val minimapPresent = cyanArrowCount >= 8 && paimonBright > 0.14f
 
+        // Check before the world HUD, reward and wipe classifiers. The minimap can show through.
+        val foodState = reviveFoodState(pixels, w, h)
+        if (foodState != null) {
+            val verified = foodState == GenshinScreenState.REVIVE_FOOD
+            return ScreenStateSnapshot(
+                foodState, if (verified) .86f else .40f,
+                if (verified) GenshinControlMode.XBOX_GAMEPAD else GenshinControlMode.UNKNOWN,
+                detail = if (verified) "疑似复苏食物选择框，仅允许取消" else "疑似物品弹窗，手柄提示不明",
+                classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+        }
+
         // 3. Reconnecting Server modal ("重新连接服务器": dark slate rounded box dead-center)
         val centerBoxSlate = fracPixels(pixels, w, h, 0.32f, 0.68f, 0.45f, 0.55f, 4) { r, g, b ->
             r in 32..68 && g in 40..78 && b in 54..96 && (b - r) in 8..34
@@ -231,11 +247,12 @@ class GenshinScreenStateClassifier {
             val controlMode = if (isXbox) GenshinControlMode.XBOX_GAMEPAD else GenshinControlMode.TOUCH_SCREEN
 
             val activeHp = readActiveHpRatio(pixels, w, h)
-            val partyHps = extractPartySlotHpRatios(pixels, w, h)
+            val party = PartyHudReader.read(pixels, w, h)
+            val partyHps = party.hp
             val aliveOffField = partyHps.count { it > 0.04f }
             val partyAliveCount = (if (activeHp > 0.02f) 1 else 0) + aliveOffField
 
-            val (combatEngaged, combatScore, enemyDir) = detectCombatSignals(pixels, w, h, activeHp)
+            val (combatEngaged, combatScore, enemyDir, indicator) = detectCombatSignals(pixels, w, h, activeHp)
             val lootPrompt = detectLootInteractPrompt(pixels, w, h, isXbox)
             val skillEReady = detectSkillEReady(pixels, w, h)
             val burstQReady = detectBurstQReady(pixels, w, h)
@@ -260,6 +277,8 @@ class GenshinScreenStateClassifier {
                 lootInteractPrompt = lootPrompt,
                 activeHpRatio = activeHp,
                 partySlotHpRatios = partyHps,
+                partySlotKeys = party.keys,
+                enemyIndicatorVisible = indicator,
                 partyAliveCount = partyAliveCount.coerceIn(0, 4),
                 skillEReady = skillEReady,
                 burstQReady = burstQReady,
@@ -323,7 +342,15 @@ class GenshinScreenStateClassifier {
         val paimonMidPanel = fracPixels(pixels, w, h, 0.07f, 0.45f, 0.36f, 0.86f, 5) { r, g, b ->
             r in 100..220 && g in 100..220 && b in 95..215 && abs(r - b) < 32
         }
-        if (paimonLeftStrip > 0.65f && paimonMidPanel > 0.62f && settingsRightPills < 0.35f) {
+        // Xbox Paimon grid has dark slate tiles, unlike the touch menu.
+        val xboxTiles = fracPixels(pixels, w, h, .067f, .491f, .368f, .89f, 4) { r, g, b ->
+            r in 53..100 && g in 63..109 && b in 78..130 && b-r in 14..44
+        }
+        val profile = fracPixels(pixels, w, h, .075f, .47f, .06f, .30f, 4) { r, g, b ->
+            r > 165 && g > 150 && b > 125 && r-b in 10..70
+        }
+        if ((paimonLeftStrip > .60f && xboxTiles > .48f && profile > .32f) ||
+            (paimonLeftStrip > 0.65f && paimonMidPanel > 0.62f && settingsRightPills < 0.35f)) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.PAIMON_MENU,
                 confidence = 0.88f,
@@ -580,42 +607,31 @@ class GenshinScreenStateClassifier {
         return score.coerceIn(0f, 1f)
     }
 
-    /**
-     * Reads the 3 off-field party member HP strips on the right HUD (`x ≈ 0.875..0.925`,
-     * `y ≈ 0.278, 0.358, 0.438`).
-     */
-    private fun extractPartySlotHpRatios(pixels: IntArray, w: Int, h: Int): FloatArray {
-        // Xbox HUD health bars are below the name row; the HUD dims while idle.
-        val slotYs = floatArrayOf(.299f, .394f, .489f)
-        val out = FloatArray(3)
-        val x0 = (w * .879f).toInt()
-        val x1 = (w * .924f).toInt()
-        for (s in 0 until 3) {
-            var bestFrac = 0f
-            for (dy in -4..4 step 2) {
-                val y = ((h * slotYs[s]).toInt() + dy).coerceIn(0, h - 1)
-                val row = y * w
-                var filled = 0
-                var tot = 0
-                var x = x0
-                while (x < x1) {
-                    val c = pixels[row + x]
-                    val r = (c shr 16) and 0xFF
-                    val g = (c shr 8) and 0xFF
-                    val b = c and 0xFF
-                    tot++
-                    val green = g >= 110 && g - b > 55 && g - r > 18 && r >= 55
-                    val red = r >= 110 && r - g >= 34 && r - b >= 40
-                    if (green || red) filled++
-                    x += 2
-                }
-                val f = if (tot > 0) filled.toFloat() / tot else 0f
-                if (f > bestFrac) bestFrac = f
-            }
-            out[s] = bestFrac.coerceIn(0f, 1f)
+    // Conservative Xbox layout heuristic, not OCR. Require a shaded surround, pale dialog,
+    // warm food icon and BOTH gamepad button hints. Never use a generic bright button as proof.
+    private fun reviveFoodState(p: IntArray, w: Int, h: Int): GenshinScreenState? {
+        fun dark(x0: Float, x1: Float) = fracPixels(p, w, h, x0, x1, .27f, .73f, 6) { r, g, b ->
+            r + g + b < 315
         }
-        return out
+        if (dark(.06f, .23f) < .55f || dark(.77f, .94f) < .55f) return null
+        val panel = fracPixels(p, w, h, .34f, .66f, .32f, .64f, 4) { r, g, b ->
+            r > 180 && g > 170 && b > 145 && r >= b && r - b < 65
+        }
+        if (panel < .36f) return null
+        val food = fracPixels(p, w, h, .38f, .62f, .37f, .60f, 2) { r, g, b ->
+            r > 185 && g in 95..210 && r - g > 24 && g - b > 45
+        }
+        if (food !in .009f..0.35f) return null
+        val cancel = countPixels(p, w, h, .28f, .96f, .63f, .97f, 2) { r, g, b ->
+            g > 155 && g - r > 34 && g - b > 54
+        }
+        val confirm = countPixels(p, w, h, .28f, .96f, .63f, .97f, 2) { r, g, b ->
+            r > 185 && r - g > 72 && r - b > 62
+        }
+        return if (cancel >= 3 && confirm >= 3) GenshinScreenState.REVIVE_FOOD else GenshinScreenState.UNKNOWN
     }
+
+    private data class CombatSignals(val engaged: Boolean, val score: Float, val direction: Float, val indicator: Boolean)
 
     /**
      * Detects live combat engagement via:
@@ -628,7 +644,7 @@ class GenshinScreenStateClassifier {
         w: Int,
         h: Int,
         activeHp: Float
-    ): Triple<Boolean, Float, Float> {
+    ): CombatSignals {
         // 1. Minimap red aggro border (x=0.04..0.18, y=0.02..0.24)
         val mmRed = fracPixels(pixels, w, h, 0.04f, 0.18f, 0.02f, 0.24f, 4) { r, g, b ->
             r > 180 && g < 90 && b < 90 && (r - g) > 95
@@ -661,26 +677,29 @@ class GenshinScreenStateClassifier {
                 if (y < yBarMax && r > 205 && g in 44..98 && b in 44..98 && abs(g - b) < 20 && (r - g) > 112) {
                     redTotal++
                     if (x < midX) redLeft++ else redRight++
-                } else if (y >= (h * 0.16f).toInt() && r >= 220 && g <= 95 && b <= 125 && (r - g) >= 135 && (r - b) >= 105) {
-                    // Neon coral-red off-screen enemy aggro chevron arrows (zero false positives on terrain)
+                } else if (y >= (h * 0.16f).toInt() && r >= 175 && g in 42..116 && b in 70..150 && b-g in 9..55 && r-g >= 85 && r-b >= 56) {
+                    // JPEG chroma subsampling softens the narrow coral chevrons on dark terrain.
                     chevTotal++
                     if (x < midX) chevLeft++ else chevRight++
                 }
-                x += 4
+                x += 2
             }
-            y += 4
+            y += 2
         }
+        redTotal /= 4
+        redLeft /= 4
+        redRight /= 4
         val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.35f else 0f
         val mmScore = (mmRed / 0.040f).coerceIn(0f, 1f)
         val barScore = (redTotal / 20f).coerceIn(0f, 1f)
-        val chevScore = if (chevTotal >= 8) (chevTotal / 18f).coerceIn(0f, 1f) else 0f
+        val chevScore = if (chevTotal >= 10) (chevTotal / 22f).coerceIn(0f, 1f) else 0f
         val score = (0.55f * mmScore + 0.60f * maxOf(barScore, chevScore) + hpDrop).coerceIn(0f, 1f)
         val dirHint = when {
             redTotal >= 4 -> ((redRight - redLeft).toFloat() / redTotal).coerceIn(-1f, 1f)
             chevTotal >= 8 -> ((chevRight - chevLeft).toFloat() / chevTotal).coerceIn(-1f, 1f)
             else -> 0f
         }
-        return Triple(score >= 0.40f, score, dirHint)
+        return CombatSignals(score >= 0.40f, score, dirHint, redTotal >= 4 || chevTotal >= 8)
     }
 
     /**

@@ -39,6 +39,8 @@ class MinimapLocalizer(
     val minY: Float = DEFAULT_MIN_Y,
     val unitsPerAtlasPx: Float = DEFAULT_UNITS_PER_ATLAS_PX
 ) {
+    internal val worldMap = WorldMapRegistration(atlasW, atlasH, atlasR, atlasG, atlasB, minX, minY, unitsPerAtlasPx)
+
     fun localize(
         frameBitmap: Bitmap,
         priorPos: NavPoint,

@@ -151,7 +151,7 @@ class GuidedJevNavigator(
         delay(2200)
 
         val extractor = GenshinFrameFeatureExtractor()
-        val teleporter = ScriptedMapTeleporter(executor, extractor)
+        val teleporter = ScriptedMapTeleporter(executor, extractor, minimapLocalizer)
         var estPos = currentPos
         var teleported = false
         var pinPlaced = false

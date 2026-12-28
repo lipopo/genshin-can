@@ -886,6 +886,7 @@ class ShizukuAutomationTest {
             enemyDirectionHint = 0.4f,
             activeHpRatio = 0.18f,
             partySlotHpRatios = floatArrayOf(0.45f, 0.92f, 0.0f),
+            partySlotKeys = intArrayOf(UhidVirtualGamepad.DPAD_UP, UhidVirtualGamepad.DPAD_RIGHT, 0),
             partyAliveCount = 3
         )
         val d1 = combat.decide(critSnap)
@@ -956,6 +957,7 @@ class ShizukuAutomationTest {
             enemyDirectionHint = 0.1f,
             activeHpRatio = 0.85f,
             partySlotHpRatios = floatArrayOf(0.95f, 0.80f, 0.60f),
+            partySlotKeys = intArrayOf(UhidVirtualGamepad.DPAD_UP, UhidVirtualGamepad.DPAD_RIGHT, 0),
             partyAliveCount = 4,
             skillEReady = false,
             burstQReady = false
