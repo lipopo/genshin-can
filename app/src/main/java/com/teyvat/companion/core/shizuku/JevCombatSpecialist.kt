@@ -59,9 +59,17 @@ class JevCombatSpecialist {
 
     /**
      * Pure deterministic tactical policy (100% JVM unit-testable) for a single combat tick.
+     * Incorporates interpretable shoreline/cliff hazard restraint and prolonged-shield escalation.
      */
-    fun decide(snapshot: ScreenStateSnapshot): CombatDecision {
+    fun decide(
+        snapshot: ScreenStateSnapshot,
+        terrain: CombatTerrainContext = CombatTerrainContext()
+    ): CombatDecision {
         combatTick++
+        val edgeHazard = terrain.waterAheadRisk >= 0.45f || terrain.dropoffRisk >= 0.30f
+        val safeStrafeX = if ((combatTick / 2) % 2 == 0) 0.72f else -0.72f
+        val safeApproachY = if (edgeHazard) 0.22f else -0.72f
+        val safeCastY = if (edgeHazard) 0.15f else -0.40f
         val enemyRx = if (kotlin.math.abs(snapshot.enemyDirectionHint) >= 0.08f) {
             (snapshot.enemyDirectionHint * 0.72f).coerceIn(-0.75f, 0.75f)
         } else if (combatTick % 3 == 0) {
@@ -78,7 +86,8 @@ class JevCombatSpecialist {
             lastSkillTick = combatTick
             return CombatDecision(
                 action = CombatActionType.SHIELD_OR_HEAL_SKILL,
-                ly = -0.25f,
+                lx = if (edgeHazard) safeStrafeX * 0.5f else 0f,
+                ly = if (edgeHazard) 0.20f else -0.25f,
                 rx = enemyRx,
                 rt = 1f,
                 holdMs = 200L,
@@ -133,7 +142,8 @@ class JevCombatSpecialist {
             lastBurstTick = combatTick
             return CombatDecision(
                 action = CombatActionType.CAST_BURST_Q,
-                ly = -0.40f,
+                lx = if (edgeHazard) safeStrafeX * 0.5f else 0f,
+                ly = safeCastY,
                 rx = enemyRx,
                 buttonsMask = UhidVirtualGamepad.BTN_Y,
                 holdMs = 180L,
@@ -141,16 +151,18 @@ class JevCombatSpecialist {
             )
         }
 
-        // 4. Proactive opening Elemental Skill E on tick 1 OR whenever ready -> shields & energy particles!
-        if ((combatTick == 1 || snapshot.skillEReady || combatTick % 7 == 1) && (combatTick - lastSkillTick) >= 5) {
+        // 4. Proactive opening Elemental Skill E on tick 1, ready, OR prolonged-engagement shield break!
+        val shieldBreakDue = combatTick >= 5 && (combatTick % 6 == 0) && snapshot.enemyIndicatorVisible
+        if ((combatTick == 1 || snapshot.skillEReady || shieldBreakDue || combatTick % 7 == 1) && (combatTick - lastSkillTick) >= 4) {
             lastSkillTick = combatTick
             return CombatDecision(
                 action = CombatActionType.CAST_SKILL_E,
-                ly = -0.45f,
+                lx = if (edgeHazard) safeStrafeX * 0.5f else 0f,
+                ly = safeCastY,
                 rx = enemyRx,
                 rt = 1f,
                 holdMs = 200L,
-                detail = "释放元素战技 E 产球挂元素/开盾 [RT]"
+                detail = if (shieldBreakDue) "破盾/挂元素战技 E [RT]" else "释放元素战技 E 产球挂元素/开盾 [RT]"
             )
         }
 
@@ -169,27 +181,32 @@ class JevCombatSpecialist {
             }
         }
 
-        // 6. Rhythmic i-frame dodge every 5th tick to avoid hilichurl/mitachurl slams
-        if (combatTick % 5 == 0) {
+        // 6. Rhythmic i-frame dodge every 5th tick (or shoreline pullback if facing water/cliff edge!)
+        if (combatTick % 5 == 0 || (edgeHazard && combatTick % 2 == 0)) {
             return CombatDecision(
                 action = CombatActionType.DODGE_IFRAME,
-                lx = if ((combatTick / 5) % 2 == 0) 0.65f else -0.65f,
-                ly = -0.65f,
+                lx = if (edgeHazard) safeStrafeX else if ((combatTick / 5) % 2 == 0) 0.65f else -0.65f,
+                ly = if (edgeHazard) 0.55f else -0.65f,
                 rx = enemyRx,
                 buttonsMask = UhidVirtualGamepad.BTN_RB,
                 holdMs = 190L,
-                detail = "节奏冲刺闪避走位 [RB]"
+                detail = if (edgeHazard) "水边/崖边后撤侧闪防落水 [RB]" else "节奏冲刺闪避走位 [RB]"
             )
         }
 
-        // 7. Default: advance toward enemy & execute rapid Normal Attack [B] combo!
+        // 7. Default: advance toward enemy & execute rapid Normal Attack [B] combo (pulling back at water/cliff edge!)
         return CombatDecision(
             action = CombatActionType.ATTACK_COMBO,
-            ly = -0.72f,
+            lx = if (edgeHazard) safeStrafeX else 0f,
+            ly = safeApproachY,
             rx = enemyRx,
             buttonsMask = UhidVirtualGamepad.BTN_B,
             holdMs = 150L,
-            detail = "普攻连段输出 [B] (敌方位=${String.format(java.util.Locale.US, "%+.2f", snapshot.enemyDirectionHint)})"
+            detail = if (edgeHazard) {
+                "水边稳态连击输出 [B] (水险=${String.format(java.util.Locale.US, "%.2f", terrain.waterAheadRisk)})"
+            } else {
+                "普攻连段输出 [B] (敌方位=${String.format(java.util.Locale.US, "%+.2f", snapshot.enemyDirectionHint)})"
+            }
         )
     }
 

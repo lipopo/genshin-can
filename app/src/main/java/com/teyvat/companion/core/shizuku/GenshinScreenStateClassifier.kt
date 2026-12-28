@@ -409,22 +409,40 @@ class GenshinScreenStateClassifier {
         val topRightResinBar = fracPixels(pixels, w, h, 0.72f, 0.96f, 0.02f, 0.08f, 3) { r, g, b ->
             r in 20..65 && g in 25..75 && b in 35..90
         }
-        val rightDrawerParchment = fracPixels(pixels, w, h, 0.72f, 0.96f, 0.16f, 0.82f, 8) { r, g, b ->
-            r in 195..248 && g in 185..242 && b in 160..228 && (r - b) in 5..45
+        val rightDrawerParchment = fracPixels(pixels, w, h, 0.70f, 0.96f, 0.16f, 0.84f, 8) { r, g, b ->
+            r in 165..248 && g in 160..242 && b in 135..228 && (r - b) in 4..55
+        }
+        val rightDrawerHeaderDark = fracPixels(pixels, w, h, 0.68f, 0.98f, 0.00f, 0.08f, 4) { r, g, b ->
+            r in 26..82 && g in 32..92 && b in 44..108
+        }
+        val rightDrawerDarkSlate = fracPixels(pixels, w, h, 0.60f, 0.96f, 0.14f, 0.84f, 8) { r, g, b ->
+            r in 32..92 && g in 38..102 && b in 46..118 && (b - r) in 2..36
+        }
+        val mapBottomXboxBRed = fracPixels(pixels, w, h, 0.79f, 0.86f, 0.91f, 0.98f, 2) { r, g, b ->
+            r > 125 && r > g + 35 && r > b + 35
+        }
+        val mapBottomXboxAGreen = fracPixels(pixels, w, h, 0.88f, 0.95f, 0.91f, 0.98f, 2) { r, g, b ->
+            g > 110 && g > r + 20 && g > b + 20
         }
         val leftMapPalette = fracPixels(pixels, w, h, 0.08f, 0.68f, 0.10f, 0.90f, 6) { r, g, b ->
             (g > r + 8 && g > b + 15 && g in 90..195) ||
                 (b > r + 25 && g > r + 10 && b in 115..215) ||
                 (r in 165..225 && g in 148..208 && b in 105..165)
         }
-        if ((mapPalette > 0.36f && topRightResinBar > 0.20f) ||
-            (rightDrawerParchment > 0.26f && leftMapPalette > 0.30f)
+        if ((mapPalette > 0.24f && topRightResinBar > 0.24f) ||
+            (mapPalette > 0.24f && mapBottomXboxBRed > 0.010f && mapBottomXboxAGreen > 0.010f) ||
+            (rightDrawerParchment > 0.26f && leftMapPalette > 0.26f) ||
+            (rightDrawerHeaderDark > 0.65f && rightDrawerDarkSlate > 0.45f && leftMapPalette > 0.26f)
         ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.WORLD_MAP,
                 confidence = 0.86f,
                 controlMode = GenshinControlMode.UNKNOWN,
-                detail = if (rightDrawerParchment > 0.26f) "检测到「提瓦特大地图·传送/标记抽屉」" else "检测到「提瓦特大地图」界面",
+                detail = when {
+                    rightDrawerParchment > 0.26f -> "检测到「提瓦特大地图·传送/标记抽屉」"
+                    rightDrawerDarkSlate > 0.45f -> "检测到「提瓦特大地图·地区切换菜单」"
+                    else -> "检测到「提瓦特大地图」界面"
+                },
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             )
         }
@@ -607,12 +625,40 @@ class GenshinScreenStateClassifier {
         return score.coerceIn(0f, 1f)
     }
 
-    // Conservative Xbox layout heuristic, not OCR. Require a shaded surround, pale dialog,
-    // warm food icon and BOTH gamepad button hints. Never use a generic bright button as proof.
+    // Conservative Xbox layout heuristic, not OCR. Supports BOTH:
+    // 1) Real Android/Xbox dark-slate "使用道具复苏角色" modal (#3D4555 body, food card row y=0.25..0.41,
+    //    bottom (B) red confirm + (A) green cancel badges at y=0.73..0.81)
+    // 2) Pale parchment modal variant (shaded surround + warm food icon + both Xbox button hints).
+    // Never uses a generic bright button as proof.
     private fun reviveFoodState(p: IntArray, w: Int, h: Int): GenshinScreenState? {
         fun dark(x0: Float, x1: Float) = fracPixels(p, w, h, x0, x1, .27f, .73f, 6) { r, g, b ->
             r + g + b < 315
         }
+        // Branch A: Real Android/Xbox dark-slate revive-food modal ("使用道具复苏角色")
+        val outerDarkL = fracPixels(p, w, h, .02f, .14f, .25f, .75f, 4) { r, g, b -> r + g + b < 240 }
+        val outerDarkR = fracPixels(p, w, h, .86f, .98f, .25f, .75f, 4) { r, g, b -> r + g + b < 240 }
+        if (outerDarkL >= .65f && outerDarkR >= .65f) {
+            val slateBody = fracPixels(p, w, h, .20f, .80f, .44f, .72f, 4) { r, g, b ->
+                r in 42..98 && g in 46..105 && b in 58..125 && (b - r) in 6..36
+            }
+            val cardsBright = fracPixels(p, w, h, .20f, .80f, .25f, .41f, 4) { r, g, b ->
+                r > 175 && g > 160 && b > 130
+            }
+            val cardsWarmFood = fracPixels(p, w, h, .20f, .80f, .25f, .41f, 2) { r, g, b ->
+                r > 185 && g in 95..215 && r - g > 18 && g - b > 35
+            }
+            if (slateBody >= .60f && cardsBright >= .10f && cardsWarmFood in .012f..0.45f) {
+                val bConfirm = countPixels(p, w, h, .38f, .48f, .72f, .82f, 2) { r, g, b ->
+                    r > 150 && r - g > 45 && r - b > 45
+                }
+                val aCancel = countPixels(p, w, h, .48f, .58f, .72f, .82f, 2) { r, g, b ->
+                    g > 125 && g - r > 20 && g - b > 25
+                }
+                return if (bConfirm >= 6 && aCancel >= 6) GenshinScreenState.REVIVE_FOOD else GenshinScreenState.UNKNOWN
+            }
+        }
+
+        // Branch B: Pale parchment dialog variant
         if (dark(.06f, .23f) < .55f || dark(.77f, .94f) < .55f) return null
         val panel = fracPixels(p, w, h, .34f, .66f, .32f, .64f, 4) { r, g, b ->
             r > 180 && g > 170 && b > 145 && r >= b && r - b < 65

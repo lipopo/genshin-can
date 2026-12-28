@@ -21,6 +21,7 @@ SOURCES = (
     "train_jev_v9_temporal.py",
     "train_tiny_cnn_v5.py",
     "train_waypoint.py",
+    "train_combat_policy.py",
 )
 
 
@@ -206,6 +207,23 @@ def package(args, path: Path) -> None:
         if args.waypoint_labels:
             summary = add_waypoint_labels(archive, args.waypoint_labels)
             print(json.dumps({"waypoint_bundle": summary}, ensure_ascii=False))
+        if getattr(args, "combat_data", None):
+            combat_path = args.combat_data
+            sessions = set()
+            valid = 0
+            with combat_path.open(encoding="utf-8-sig") as src:
+                for line in src:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if row.get("schema") != "combat_v1" or len(row.get("obs", [])) != 20:
+                        raise ValueError("Invalid combat_v1 row in combat dataset")
+                    sessions.add(str(row.get("session", "")))
+                    valid += 1
+            if valid < 8 or len(sessions - {""}) < 2:
+                raise ValueError("Combat dataset needs >= 8 valid rows across >= 2 sessions")
+            archive.write(combat_path, "combat.jsonl")
+            print(json.dumps({"combat_bundle": {"rows": valid, "sessions": len(sessions)}}, ensure_ascii=False))
         if args.backbone:
             archive.write(args.backbone, "backbone.pt")
         if args.resume:
@@ -213,8 +231,25 @@ def package(args, path: Path) -> None:
 
 
 def command(args):
+    is_combat = bool(getattr(args, "combat_data", None))
     is_waypoint = bool(args.waypoint_labels or args.demo == "waypoint")
     is_vision = bool(args.manifest or args.demo == "vision")
+    if is_combat:
+        arch = "gru" if args.encoder == "gru" else "mlp"
+        folder = f"combat_{arch}_{args.seed}"
+        params = [
+            "train_combat_policy.py",
+            "--data", "combat.jsonl",
+            "--out-dir", f"out/{folder}",
+            "--arch", arch,
+            "--hidden-dim", str(min(args.hidden_dim, 128)),
+            "--seq-len", str(args.seq_len),
+            "--epochs", str(args.epochs),
+            "--batch-size", str(args.batch_size or 32),
+            "--seed", str(args.seed),
+        ]
+        files = ["latest.pt", "best.pt", "metrics.json", "jev_combat_policy.json", "combat_parity.txt"]
+        return params, folder, files
     if is_waypoint:
         folder = f"waypoint_k{args.stack_frames}_{args.ablation}_{args.seed}"
         params = [
@@ -299,6 +334,7 @@ def main():
     inputs.add_argument("--dataset", type=Path, help="64D V9 replay JSONL")
     inputs.add_argument("--manifest", type=Path, help="V5 12D visual traversability manifest JSONL")
     inputs.add_argument("--waypoint-labels", type=Path, help="V5 2D visual waypoint labels JSONL")
+    inputs.add_argument("--combat-data", type=Path, help="20D combat_v1 replay JSONL for JevCombatPolicy")
     inputs.add_argument("--demo", choices=("policy", "vision", "waypoint"))
     parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
     parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")

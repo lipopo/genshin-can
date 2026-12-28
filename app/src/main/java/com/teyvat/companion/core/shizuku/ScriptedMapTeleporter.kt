@@ -231,6 +231,7 @@ class ScriptedMapTeleporter(
         var misses = 0
         var aligned = 0
         var radius = 240f
+        var jumpedToMondstadt = false
         for (tick in 1..32) {
             val bmp = captureBitmap() ?: return false
             val fix = try {
@@ -243,6 +244,30 @@ class ScriptedMapTeleporter(
             if (fix == null) {
                 aligned = 0
                 executor.gamepadReset()
+                if (!jumpedToMondstadt && tick <= 2) {
+                    // Opened on a region outside the surface atlas (e.g. Snezhnaya / Nod-Krai / Fontaine / Natlan):
+                    // press Y (Region Selector), clamp Left Stick to top-left cell (6x UP, 2x LEFT = 蒙德), then press B!
+                    jumpedToMondstadt = true
+                    onStatus("当前地图不在地表图集内，按 Y→左上→B 切换至蒙德区域...")
+                    tapButton(UhidVirtualGamepad.BTN_Y, 140L)
+                    delay(750L)
+                    val toTopLeft = listOf(
+                        0f to -1f, 0f to -1f, 0f to -1f, 0f to -1f, 0f to -1f, 0f to -1f,
+                        -1f to 0f, -1f to 0f
+                    )
+                    for ((lx, ly) in toTopLeft) {
+                        executor.gamepadSetState(lx = lx, ly = ly)
+                        delay(110L)
+                        executor.gamepadReset()
+                        delay(140L)
+                    }
+                    tapButton(UhidVirtualGamepad.BTN_B, 140L)
+                    delay(1100L)
+                    prior = NavPoint(250f, 150f)
+                    scale = null
+                    radius = 900f
+                    continue
+                }
                 onStatus("地图定位丢失，停止摇杆等待重定位")
                 if (++misses >= 3) return false
                 scale = null
@@ -474,8 +499,8 @@ class ScriptedMapTeleporter(
                     val g = Color.green(c)
                     val b = Color.blue(c)
                     total++
-                    // Warm Genshin parchment panel (#E5DEC9 ~ #F0EAD8)
-                    if (r in 195..248 && g in 185..242 && b in 160..228 && (r - b) in 5..45) {
+                    // Warm Genshin parchment panel (daytime #E5DEC9~#F0EAD8 and dimmed semi-transparent #B5B2A5+)
+                    if (r in 165..248 && g in 160..242 && b in 135..228 && (r - b) in 4..55) {
                         parchment++
                     }
                     x += 8

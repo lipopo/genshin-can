@@ -208,6 +208,9 @@ class AgentWorkflowBrain(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateClassifier = GenshinScreenStateClassifier()
     private val combatSpecialist = JevCombatSpecialist()
+    private val combatLogger = JevCombatReplayLogger()
+    private var lastCombatHp: Float = -1f
+    private var combatStepCounter: Int = 0
 
     @Volatile
     private var currentLease: ControlLease? = null
@@ -279,6 +282,10 @@ class AgentWorkflowBrain(
         stateClassifier.reset()
         combatSpecialist.reset()
         featureExtractor.reset()
+        combatLogger.discardPending()
+        combatLogger.open()
+        lastCombatHp = -1f
+        combatStepCounter = 0
 
         val initialSteps = buildStepsForMission(mission)
         _snapshot.value = _snapshot.value.copy(
@@ -565,13 +572,17 @@ class AgentWorkflowBrain(
                     WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT -> {
                         if (enteredCombat) {
                             combatSpecialist.reset()
+                            combatLogger.discardPending()
+                            combatStepCounter = 0
                             _snapshot.value = _snapshot.value.copy(combatEncounters = combat.encounters)
                             logLine("⚔ 遇怪切入「战斗专家」(#${combat.encounters}, score=${snap.combatScore})")
                         }
                         if (nearCamp) campSearchTicks = 0
                         executeCombatOrSwimRecovery(bmp, snap,
                             isSurvival = route == WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
-                            hasGps = hasGps, terrainGrid = terrainGrid, liveX = liveX, liveY = liveY)
+                            hasGps = hasGps, terrainGrid = terrainGrid, visual3d = visual3d,
+                            liveX = liveX, liveY = liveY,
+                            sessionId = lease.leaseId, campName = targetName, monoMs = liveSession.observedMs)
                     }
 
                     WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
@@ -1184,6 +1195,7 @@ class AgentWorkflowBrain(
         } finally {
             // No next observation on interruption. Never fabricate a terminal self-loop.
             replayLogger.close()
+            combatLogger.close()
             runCatching { executor.gamepadReset() }
         }
 
@@ -1332,28 +1344,51 @@ class AgentWorkflowBrain(
         isSurvival: Boolean,
         hasGps: Boolean,
         terrainGrid: TeyvatTerrainCostGrid?,
+        visual3d: TinyVisualTraversabilityNet?,
         liveX: Float,
-        liveY: Float
+        liveY: Float,
+        sessionId: String,
+        campName: String,
+        monoMs: Long
     ) {
         val raw = featureExtractor.extract(bmp)
+        val headingRad = kotlin.math.atan2(raw.headingSin.toDouble(), raw.headingCos.toDouble())
+        val pred3d = visual3d?.predict(bmp)
+        val gridAheadWater = if (hasGps && terrainGrid != null) {
+            terrainGrid.sampleDirectionalLookahead(liveX, liveY, headingRad).aheadWater
+        } else 0f
+        val terrainCtx = CombatTerrainContext(
+            waterAheadRisk = maxOf(pred3d?.waterAheadRisk ?: 0f, gridAheadWater),
+            dropoffRisk = raw.lowerDropoffRisk,
+            isSwimming = raw.isSwimming,
+            blockedAhead = 1f - raw.clearCenter,
+            staminaRatio = raw.staminaRatio
+        )
+        combatStepCounter++
+        val obs = CombatObservation.fromSnapshot(snap, terrainCtx, lastCombatHp, combatStepCounter)
+        lastCombatHp = snap.activeHpRatio
         if (raw.isSwimming) {
-            val headingRad = kotlin.math.atan2(raw.headingSin.toDouble(), raw.headingCos.toDouble())
             val shoreRad = if (hasGps) terrainGrid?.bearingToNearestDryLand(liveX, liveY) else null
             val rel = if (shoreRad != null) shoreRad - headingRad else 0.0
             _snapshot.value = _snapshot.value.copy(
                 specialist = ActiveSpecialist.COMBAT,
                 statusLine = "战斗落水：先游回岸边再反打"
             )
-            executor.gamepadSetState(
+            val swimDecision = CombatDecision(
+                action = CombatActionType.DODGE_IFRAME,
                 lx = kotlin.math.sin(rel).toFloat().coerceIn(-1f, 1f),
                 ly = (-kotlin.math.cos(rel)).toFloat().coerceIn(-1f, 1f),
-                rx = (kotlin.math.sin(rel) * 0.45).toFloat().coerceIn(-0.5f, 0.5f)
+                rx = (kotlin.math.sin(rel) * 0.45).toFloat().coerceIn(-0.5f, 0.5f),
+                holdMs = 520L,
+                detail = "战斗落水游回岸边"
             )
+            executor.gamepadSetState(lx = swimDecision.lx, ly = swimDecision.ly, rx = swimDecision.rx)
+            combatLogger.recordStep(sessionId, campName, monoMs, obs, swimDecision, executed = true, overridden = true)
             delay(520L)
             executor.gamepadReset()
             return
         }
-        val decision = combatSpecialist.decide(snap)
+        val decision = combatSpecialist.decide(snap, terrainCtx)
         _snapshot.value = _snapshot.value.copy(
             specialist = ActiveSpecialist.COMBAT,
             statusLine = if (isSurvival) {
@@ -1363,8 +1398,9 @@ class AgentWorkflowBrain(
             },
             jevTelemetry = decision.detail
         )
-        android.util.Log.i("TeyvatBrain", "combat=${decision.action} dpad=${decision.dpad}")
+        android.util.Log.i("TeyvatBrain", "combat=${decision.action} dpad=${decision.dpad} water=${String.format(Locale.US, "%.2f", terrainCtx.waterAheadRisk)}")
         combatSpecialist.executeDecision(executor, decision)
+        combatLogger.recordStep(sessionId, campName, monoMs, obs, decision, executed = true, overridden = false)
     }
 
     private suspend fun performCampPatrolStep(
@@ -2101,9 +2137,11 @@ class AgentWorkflowBrain(
     private fun logLine(msg: String) {
         val cur = _snapshot.value
         _snapshot.value = cur.copy(recentLogs = appendLog(cur.recentLogs, msg))
+        runCatching { android.util.Log.i("TeyvatBrain", msg) }
     }
 
     private fun finishWorkflow(summary: String, outcome: MissionOutcome) {
+        runCatching { android.util.Log.i("TeyvatBrain", "FINISH [${outcome.name}] $summary") }
         val cur = _snapshot.value
         _snapshot.value = cur.copy(
             running = false,

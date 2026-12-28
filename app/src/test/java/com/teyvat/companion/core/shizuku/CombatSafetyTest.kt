@@ -104,6 +104,22 @@ class CombatSafetyTest {
         assertNotEquals(GenshinScreenState.REVIVE_FOOD, state())
     }
 
+    @Test fun darkSlateRealReviveFoodDialogRequiresSlateFoodCardsAndBothXboxButtons() {
+        fun state() = GenshinScreenStateClassifier().classifyPixels(pixels, 1280, 800).state
+        pixels.fill(0x161a22) // dimmed outer backdrop
+        rect(220, 120, 840, 540, 0x3d4555) // real Android/Xbox dark slate modal body
+        rect(270, 208, 120, 110, 0xe8dec8) // food slot card background
+        rect(290, 226, 80, 64, 0xf2a82e) // warm fried egg food icon
+        rect(420, 208, 120, 110, 0xe8dec8)
+        rect(440, 226, 80, 64, 0xe08a24)
+        // Missing Xbox badges -> must stay UNKNOWN, never guess
+        assertEquals(GenshinScreenState.UNKNOWN, state())
+        // Add both (B) red confirm and (A) green cancel badges at real bottom row (y=0.73..0.81)
+        rect(544, 608, 16, 16, 0xd84438)
+        rect(662, 608, 16, 16, 0x4db848)
+        assertEquals(GenshinScreenState.REVIVE_FOOD, state())
+    }
+
     @Test fun statueRecoveryRequiresFreshHealthAfterApproachAndStopsOnUnknownHealth() {
         val healthy = world.copy(partySlotHpRatios = floatArrayOf(1f, .97f, .99f))
         val base = NavPoint(0f, 0f)
@@ -131,5 +147,70 @@ class CombatSafetyTest {
         assertFalse(gate.evaluate(a, a.copy(buttonsMask = UhidVirtualGamepad.BTN_B), ctx).allowed)
         assertFalse(gate.evaluate(a, a.copy(lx = .5f), ctx).allowed)
         assertFalse(gate.evaluate(a, a, ctx.copy(gamepadConnected = false)).allowed)
+    }
+
+    @Test fun shorelineHazardPreventsForwardLungeAndLoggerEmitsValidCombatV1Schema() {
+        val specialist = JevCombatSpecialist()
+        val engaged = world.copy(combatEngaged = true, enemyIndicatorVisible = true, activeHpRatio = .85f)
+        val waterEdge = CombatTerrainContext(waterAheadRisk = 0.72f, dropoffRisk = 0.05f, staminaRatio = 0.8f)
+        // Consume opening E tick, then verify combat actions pull back (ly > 0) instead of lunging into ocean
+        specialist.decide(engaged, waterEdge)
+        var checkedPullback = 0
+        repeat(6) {
+            val d = specialist.decide(engaged, waterEdge)
+            if (d.action == CombatActionType.ATTACK_COMBO || d.action == CombatActionType.DODGE_IFRAME) {
+                assertTrue("Expected backward/lateral restraint near water edge, got ly=${d.ly}", d.ly > 0f)
+                assertTrue("Expected nonzero lateral strafe near water edge, got lx=${d.lx}", kotlin.math.abs(d.lx) >= 0.5f)
+                checkedPullback++
+            }
+        }
+        assertTrue("Expected at least 3 restrained water-edge combat ticks", checkedPullback >= 3)
+
+        // Verify independent combat JSONL replay logger emits valid 20D combat_v1 schema
+        val tmp = java.io.File.createTempFile("combat_replay", ".jsonl")
+        try {
+            val logger = JevCombatReplayLogger(tmp.absolutePath)
+            logger.open()
+            val obs1 = CombatObservation.fromSnapshot(engaged, waterEdge, -1f, 1)
+            val obs2 = CombatObservation.fromSnapshot(engaged.copy(activeHpRatio = .80f), waterEdge, .85f, 2)
+            logger.recordStep("sess_1", "windrise", 1000L, obs1, specialist.decide(engaged, waterEdge))
+            logger.recordStep("sess_1", "windrise", 1600L, obs2, specialist.decide(engaged, waterEdge))
+            val obsClear = CombatObservation.fromSnapshot(world, waterEdge, .80f, 3)
+            logger.finishEncounter(obsClear, cleared = true)
+            logger.close()
+            val lines = tmp.readLines().filter { it.isNotBlank() }
+            assertEquals(2, lines.size)
+            assertTrue(lines[0].contains("\"schema\":\"combat_v1\""))
+            assertTrue(lines[1].contains("\"terminated\":true"))
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test fun optionalExportedCombatPolicyMatchesPythonParity() {
+        val dir = System.getProperty("combatPolicyDir")?.let { java.io.File(it) }
+            ?: java.io.File("../ml/artifacts/combat_policy")
+        val jsonFile = java.io.File(dir, "jev_combat_policy.json")
+        val probeFile = java.io.File(dir, "combat_parity.txt")
+        if (!jsonFile.isFile || !probeFile.isFile) return
+        val net = JevCombatPolicyNet.fromJson(jsonFile.readText())
+        net.reset()
+        var maxDiff = 0f
+        var count = 0
+        probeFile.readLines().filter { it.isNotBlank() }.forEach { line ->
+            val parts = line.split('|')
+            val obs = parts[0].split(',').map { it.toFloat() }.toFloatArray()
+            val expProbs = parts[1].split(',').map { it.toFloat() }.toFloatArray()
+            val expStick = parts[2].split(',').map { it.toFloat() }.toFloatArray()
+            val pred = net.predict(obs)
+            for (i in expProbs.indices) maxDiff = maxOf(maxDiff, kotlin.math.abs(pred.actionProbs[i] - expProbs[i]))
+            maxDiff = maxOf(maxDiff, kotlin.math.abs(pred.lx - expStick[0]))
+            maxDiff = maxOf(maxDiff, kotlin.math.abs(pred.ly - expStick[1]))
+            maxDiff = maxOf(maxDiff, kotlin.math.abs(pred.rx - expStick[2]))
+            count++
+        }
+        assertTrue("Expected parity rows", count >= 1)
+        assertTrue("Combat policy Python<->Kotlin maxDiff=$maxDiff exceeded 1e-4", maxDiff < 1e-4f)
+        println("COMBAT_PARITY arch=${net.arch} rows=$count maxAbsDiff=$maxDiff")
     }
 }

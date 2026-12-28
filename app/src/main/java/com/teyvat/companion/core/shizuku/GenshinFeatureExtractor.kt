@@ -50,7 +50,9 @@ internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
         }
     }
     if (green + red < if (stride == 1) 4 else 6) return 0f
-    val widthRatio = ((last - first + stride) / (w * .165f)).coerceIn(.03f, 1f)
+    // Calibrated on real 16:10 frames from 6% HP through 100% HP (27947/27947 spans ~234px = 0.292 * h at 1280x800)
+    val fullBarWidth = maxOf(h * .292f, w * .165f)
+    val widthRatio = ((last - first + stride) / fullBarWidth).coerceIn(.03f, 1f)
     return if (red > green * 2) widthRatio.coerceAtMost(.26f) else widthRatio
 }
 

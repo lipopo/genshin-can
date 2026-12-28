@@ -1,6 +1,21 @@
 # 当前限制与下一步
 
-> 最新进度见 [风起地至鹰翔海滩实机记录](WINDRISE_FIELD_REPORT.md) 和 [修复计划](REPAIR_PLAN.md)。地表地图反馈定位、神像回血、徒步和清营已分段验证。单次连续运行、独立子图配准、复苏食物框真机识别、战斗专项训练和悬崖开伞仍待验证。下方保留原始事故记录。
+> 最新进度见 [风起地至鹰翔海滩实机记录](WINDRISE_FIELD_REPORT.md) 和 [修复计划](REPAIR_PLAN.md)。
+>
+> **2026-12-29 凌晨核验更新（基于 `1cc2aed` 及实机闭环修复）**：
+> - **已解决并经真机实测 / 事故帧回放验证**：
+>   1. **P0-1a 残血误切已阵亡队友 & 双基线后台血条/十字键适配**：`PartyHudReader` 新增 `dy ∈ {0.000h, 0.015h}` 双基线自适应匹配，修复不同队伍/顶部 HUD 偏移下后台满血绿条与 D-pad 方向键漏检问题；原事故帧 `camp_final_t75s.png` / `final_t90s.png` / `run2_t30s.png` 与新实机满血帧 `t30s.png` 均通过 `DeviceFrameProbeTest` 回归。
+>   2. **P0-1b 真机深蓝灰「使用道具复苏角色（煎蛋）」弹窗识别与仅允许 `A` 取消**：`GenshinScreenStateClassifier.reviveFoodState()` 已补齐真机深蓝灰底（`#3D4555`）分支并校验底部 `(B)` 红 + `(A)` 绿双键，真实事故截图 `camp_final_t90s.png` 回放命中 `REVIVE_FOOD (confidence=0.86)`，`ActionGate` 严格拦截 `B`/摇杆仅放行 `BTN_A`。
+>   3. **出战血条满宽标定**：`readActiveHpRatio()` 改用屏幕高度比例 `0.292 * h` 标定，覆盖 `6%~100%` 实机帧（`27947/27947` 满血滑翔帧实读 `1.0`，`11026/34125 (32.3%)` 实读 `35.1% < 38%` 触发线）。
+>   4. **大地图全子界面分类 + 跨区自动切回蒙德 + 夜间传送抽屉校准**：补齐 `GenshinScreenStateClassifier` 对完整大地图（含雪山）、多候选列表弹窗、半透明米灰传送抽屉与选区列表的 `WORLD_MAP` 分类，同步校准 `ScriptedMapTeleporter.isTeleportDrawerVisible()` 与跨区 `Y → 左上 → B` 自动切回蒙德；已在 `farmer-pad:5555` 完成从至冬室内跨区传送至蒙德晨曦酒庄，并完成**单次无中断 75 秒全闭环**（晨曦酒庄 `(-172, 460)` → 风起地七天神像传送与全队满血校验 `hp=0.993, party=1.0/1.0/1.0` → 徒步至鹰翔海滩 `(776, 440)` `NCC=0.88~0.96` → 空营地如实返回 `PARTIAL_SUCCESS`）。
+>   5. **P0-2 虚假清营完成**：`CombatSession` 统一 `ENGAGE_COMBAT` 与 `SURVIVAL_EVADE` 会话，`CombatSafetyTest` 全部通过，`threat.csv` 4 张真机帧 4/4 命中。
+>   6. **P1-4 战斗水边防落水、破盾战技升级与独立训练/端侧推理管线**：`JevCombatSpecialist` 新增水边/崖边后撤侧闪与持续接敌破盾 E 升级；新增独立 20D `JevCombatReplayLogger`、纯 Kotlin `JevCombatPolicyNet`（支持 MLP/GRU）、PyTorch `ml/train_combat_policy.py` 及 `ml/colab_job.py --combat-data` 封装；Python↔Kotlin 数值对齐均 `< 6e-7`（MLP `4.99e-7`，GRU `5.36e-7`）。
+> - **剩余待完成实机与训练项**：
+>   1. 采集多会话真实战斗轨迹（需将应用侧写入路径改至 app 可写目录或经 Shizuku 落盘）并通过 `colab` OAuth2 在 Colab GPU 训练战斗策略候选权重（当前生产战斗仍保守使用规则专家）。
+>   2. 悬崖跌落意外坠落自动开滑翔伞实机实录验证。
+>   3. 独立子图/地下图层大地图配准与非四人队神像恢复适配仍待后续迭代。
+>
+> 下方保留原始事故记录。
 
 ## 已在本轮补齐的能力（离线与端侧基础设施）
 

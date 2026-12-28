@@ -7,11 +7,23 @@ internal object PartyHudReader {
     data class Slots(val hp: FloatArray = FloatArray(3), val keys: IntArray = IntArray(3))
 
     fun read(p: IntArray, w: Int, h: Int): Slots {
+        if (h < 320 || w < h) return Slots()
+        // Genshin shifts the right-side 3-slot party block vertically by ~0.015h across HUD layouts
+        // (e.g. active slot / top-right bar offsets). Evaluate both baselines and keep the consistent one.
+        val candidates = floatArrayOf(0f, 0.015f).map { dy -> readAtOffset(p, w, h, dy) }
+        return candidates.maxBy { s ->
+            val validKeys = s.keys.count { it != 0 }
+            val aliveBars = s.hp.count { it > 0.04f }
+            val totalHp = s.hp.sum()
+            validKeys * 100f + aliveBars * 10f + totalHp
+        }
+    }
+
+    private fun readAtOffset(p: IntArray, w: Int, h: Int, dy: Float): Slots {
         val slots = Slots()
-        if (h < 320 || w < h) return slots
         fun x(offset: Float) = w - (h * offset).roundToInt()
         for (i in 0..2) {
-            val cy = ((.282f + .095f * i) * h).roundToInt()
+            val cy = ((.282f + dy + .095f * i) * h).roundToInt()
             val cx = x(.074f)
             val radius = (.019f * h).roundToInt()
             var color = 0
@@ -34,7 +46,7 @@ internal object PartyHudReader {
                 return g >= 110 && g - b > 55 && g - r > 18 && r >= 55
             }
             // A thin contiguous bar starts on the left. Reject broad green scenery and red text.
-            val bar = ((.299f + .095f * i) * h).roundToInt()
+            val bar = ((.299f + dy + .095f * i) * h).roundToInt()
             val margin = (.008f * h).roundToInt()
             for (y in bar - margin..bar + margin) {
                 var u = start
