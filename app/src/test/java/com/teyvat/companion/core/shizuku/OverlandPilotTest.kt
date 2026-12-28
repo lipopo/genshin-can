@@ -337,4 +337,87 @@ class OverlandPilotTest {
         assertTrue("Expected left lateral stick, got lx=${action.lx}", action.lx < -0.3f)
         assertTrue("Expected gentle left camera follow, got rx=${action.rx}", action.rx in -0.4f..-0.1f)
     }
+
+    @Test fun sunsetSpreadGroundCorridorTracksWhenNoPointLowButRejectsWhenNoPointElevated() {
+        val planner = VisualWaypointPlanner()
+        // Spread probability across 8 wide-open road cells (peak=0.10, corridorMass=0.28, groundMass=0.76, no_point=0.08)
+        val spreadRoad = FloatArray(85).apply {
+            for (c in 2..9) this[3 * 12 + c] = 0.095f
+            this[3 * 12 + 6] = 0.105f
+            this[3 * 12 + 5] = 0.095f
+            this[84] = 0.08f
+            val used = sum()
+            val rem = 1f - used
+            this[4 * 12 + 6] += rem
+        }
+        val tracked = planner.select(1, 1000, 0.0, 0.0, open, 0f, spreadRoad, onRoad = true, gridAheadWater = 0f)
+        assertEquals(WaypointState.TRACK, tracked.state)
+        assertEquals("heatmap", tracked.reason)
+
+        // Elevated no_point=0.24 with diffuse peaks must STILL reject strictly!
+        val unsafeSpread = FloatArray(85).apply {
+            for (c in 2..9) this[3 * 12 + c] = 0.08f
+            this[84] = 0.24f
+            this[4 * 12 + 6] = 1f - sum()
+        }
+        val rejected = planner.select(2, 1800, 0.0, 0.0, open, 0f, unsafeSpread, onRoad = true, gridAheadWater = 0f)
+        assertEquals(WaypointState.REJECT, rejected.state)
+    }
+
+    @Test fun heatmapRouteAlignmentBreaksStaleWrongSideLockOnBridgeFork() {
+        val planner = VisualWaypointPlanner()
+        // Lock onto right cell (+30.8 deg) while route is right (+30 deg)
+        val rightHeat = FloatArray(85).apply { this[3 * 12 + 8] = 0.45f; this[3 * 12 + 5] = 0.25f; this[4 * 12 + 8] = 0.30f }
+        val g1 = planner.select(1, 1000, 0.0, Math.toRadians(30.0), open, 0f, rightHeat)
+        assertEquals(WaypointState.TRACK, g1.state)
+        assertTrue(g1.controlRad > 0)
+
+        // Now macro route swings -32 deg LEFT (bridge entrance), while stale right cell (+30.8 deg)
+        // still has slightly higher raw prob (0.25) than left-center cell (-6.8 deg, 0.20).
+        // Route alignment must break the stale right lock and select the route-aligned left cell!
+        val forkHeat = FloatArray(85).apply {
+            this[3 * 12 + 8] = 0.25f
+            this[3 * 12 + 5] = 0.20f
+            this[4 * 12 + 5] = 0.55f - 0.20f
+            this[84] = 0.05f
+            val rem = 1f - sum()
+            this[4 * 12 + 4] += rem
+        }
+        val g2 = planner.select(2, 1700, 0.0, Math.toRadians(-32.0), open, 0f, forkHeat)
+        assertEquals(WaypointState.TRACK, g2.state)
+        assertTrue("Expected bridge-fork candidate to turn toward left route, got ${g2.candidates.first().angleDeg}",
+            g2.candidates.first().angleDeg < 0)
+    }
+
+    @Test fun boundedRejectScanRecoversWithoutMovingForwardAndStopsWhenBudgetExhausted() {
+        val pilot = OverlandPilot(null)
+        val target = NavPoint(100f, -60f)
+        val track = VisualWaypoint(WaypointState.TRACK, "heatmap", Math.toRadians(-35.0), 0.0)
+        // Establish 3 active tracking steps first
+        for (i in 0 until 3) {
+            val act = requireNotNull(pilot.decide(decision(0f), NavPoint(i * 6f, 0f), target, null, 0.0, screen, track))
+            assertTrue(act.ly < -0.5f)
+        }
+        // Now hit water ahead with route pointing left (-35 deg): up to 4 in-place camera scans (ly==0, lx==0, rx<0)
+        val waterRej = VisualWaypoint(WaypointState.REJECT, "water", Math.toRadians(-35.0), Math.toRadians(-35.0))
+        val pWater = NavPoint(18f, 0f)
+        repeat(4) { tick ->
+            val scan = requireNotNull(pilot.decide(decision(-35f), pWater, target, null, 0.0, screen, waterRej))
+            assertEquals("Scan tick $tick must have zero forward motion", 0f, scan.ly, 0f)
+            assertEquals("Scan tick $tick must have zero lateral motion", 0f, scan.lx, 0f)
+            assertEquals("Scan tick $tick must not press buttons", 0, scan.buttonsMask)
+            assertTrue("Scan tick $tick should pivot left toward macro route, got rx=${scan.rx}", scan.rx < -0.5f)
+        }
+        // 5th consecutive water rejection exhausts scan budget and stops cleanly
+        assertNull(pilot.decide(decision(-35f), pWater, target, null, 0.0, screen, waterRej))
+        assertTrue(pilot.stopReason.contains("water"))
+
+        // Edge (dropoff) rejection NEVER enters scan recovery, even after active tracking
+        val pilotEdge = OverlandPilot(null)
+        for (i in 0 until 3) {
+            requireNotNull(pilotEdge.decide(decision(0f), NavPoint(i * 6f, 0f), target, null, 0.0, screen, track))
+        }
+        val edgeRej = VisualWaypoint(WaypointState.REJECT, "edge", 0.0, 0.0)
+        assertNull(pilotEdge.decide(decision(0f), NavPoint(18f, 0f), target, null, 0.0, screen, edgeRej))
+    }
 }

@@ -111,7 +111,29 @@ internal class VisualWaypointPlanner {
                 // Approximate camera model using V4's +/-55 degree span. Verify on each device.
                 val angle = Math.toDegrees(atan((2 * u - 1) * tan(Math.toRadians(55.0))))
                 if (abs(angle - error) > 80) continue
-                candidates += WaypointCandidate(angle, heatmap[i] + stability(angle), u, v)
+                // Gentle route-alignment term prevents a stale wrong-side cell (50+ deg off route)
+                // from outranking a valid bridge/road corridor while preserving strong visual detours.
+                val score = heatmap[i] - abs(angle - error) / 260.0 + stability(angle)
+                candidates += WaypointCandidate(angle, score, u, v)
+            }
+            // Wide-open lighting-shift fallback (e.g. orange sunset cobblestone): when V5 is highly
+            // confident the road is safe (no_point < 0.18 and visible ground mass >= 0.65) yet mass
+            // spreads across 5+ open road columns, pick the strongest 3-cell horizontal corridor peak.
+            if (candidates.isEmpty() && noPointProb < .18f) {
+                var groundMass = 0f
+                for (r in 3..5) for (c in 2..9) groundMass += heatmap[r * 12 + c]
+                if (groundMass >= .65f) {
+                    for (r in 3..5) for (c in 2..9) {
+                        val idx = r * 12 + c
+                        val corridorMass = heatmap[idx] + heatmap[idx - 1] + heatmap[idx + 1]
+                        if (corridorMass < .22f || heatmap[idx] <= noPointProb * 0.6f) continue
+                        val u = (c + .5f) / 12f
+                        val v = (r + .5f) / 7f
+                        val angle = Math.toDegrees(atan((2 * u - 1) * tan(Math.toRadians(55.0))))
+                        if (abs(angle - error) > 80) continue
+                        candidates += WaypointCandidate(angle, corridorMass - abs(angle - error) / 260.0 + stability(angle), u, v)
+                    }
+                }
             }
         }
         val best = candidates.maxByOrNull { it.score } ?: return reject("uncertain")

@@ -270,6 +270,75 @@ def apply_temperature_to_waypoint_heads(net: WaypointNet, temperature: float) ->
             net.waypoint_spatial.bias.div_(temperature)
 
 
+def _android_mask_bool(h: int, w: int, device: torch.device) -> torch.Tensor:
+    """Exact boolean mask matching Android WaypointSession.maskedFrame() (True = masked black)."""
+    ys = torch.arange(h, device=device).float() * (28.0 / h)
+    xs = torch.arange(w, device=device).float() * (48.0 / w)
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    return (yy < 4) | (yy >= 23) | (xx >= 40) | (xx < 5) | ((xx < 15) & (yy < 12))
+
+
+def augment_waypoint_batch(
+    frames: torch.Tensor,
+    direction: torch.Tensor,
+    dist: torch.Tensor,
+    do_augment: bool = True,
+    spatial_smooth: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Physically faithful training-only augmentation:
+    1. Mask-preserving horizontal mirror flip (flips sin(delta) and mirrors col -> 11 - col).
+    2. Genshin time-of-day color temperature / white-balance & brightness jitter (day/sunset/night).
+    3. Optional horizontal spatial smoothing across adjacent valid road cells (never smears no_point).
+    """
+    b, c_all, h, w = frames.shape
+    device = frames.device
+    frames = frames.clone()
+    direction = direction.clone()
+    dist = dist.clone()
+
+    if do_augment:
+        mask = _android_mask_bool(h, w, device)  # [H, W]
+
+        # 1. Horizontal mirror flip (p=0.5 per sample)
+        flip_flags = torch.rand(b, device=device) < 0.5
+        if flip_flags.any():
+            idx = torch.nonzero(flip_flags, as_tuple=False).squeeze(-1)
+            frames[idx] = torch.flip(frames[idx], dims=[-1])
+            direction[idx, 0] = -direction[idx, 0]  # sin(-delta) = -sin(delta)
+            grid = dist[idx, :NUM_CELLS].reshape(-1, GRID_H, GRID_W)
+            dist[idx, :NUM_CELLS] = torch.flip(grid, dims=[-1]).reshape(-1, NUM_CELLS)
+
+        # 2. Time-of-day RGB color temperature + brightness jitter (uniform across stacked frames of each sample)
+        k_frames = c_all // 3
+        f01 = (frames + 1.0) * 0.5
+        rgb_gain = torch.empty((b, 3, 1, 1), device=device).uniform_(0.78, 1.24)
+        temp_shift = torch.empty((b, 1, 1, 1), device=device).uniform_(-0.14, 0.14)
+        rgb_gain[:, 0:1] = (rgb_gain[:, 0:1] + temp_shift).clamp(0.68, 1.35)
+        rgb_gain[:, 2:3] = (rgb_gain[:, 2:3] - temp_shift).clamp(0.68, 1.35)
+        bright = torch.empty((b, 1, 1, 1), device=device).uniform_(-0.12, 0.12)
+        gain_rep = rgb_gain.repeat(1, k_frames, 1, 1)
+        f01 = (f01 * gain_rep + bright).clamp(0.0, 1.0)
+        frames = f01 * 2.0 - 1.0
+        frames[:, :, mask] = -1.0
+
+    # 3. Optional horizontal spatial smoothing for reachable labels (col 1..10, row 3..5)
+    if spatial_smooth > 0.0:
+        eps = min(0.30, max(0.0, float(spatial_smooth)))
+        reachable = dist[:, NO_POINT_CLASS] < 0.5
+        if reachable.any():
+            r_idx = torch.nonzero(reachable, as_tuple=False).squeeze(-1)
+            g = dist[r_idx, :NUM_CELLS].reshape(-1, GRID_H, GRID_W)
+            smooth = g * (1.0 - eps)
+            # Spread eps/2 to col-1 (valid col >= 1) and col+1 (valid col <= 10)
+            smooth[:, 3:6, 1:10] += (eps * 0.5) * g[:, 3:6, 2:11]
+            smooth[:, 3:6, 2:11] += (eps * 0.5) * g[:, 3:6, 1:10]
+            # Renormalize strictly to sum to 1.0
+            smooth = smooth / smooth.sum(dim=(1, 2), keepdim=True).clamp(min=1e-6)
+            dist[r_idx, :NUM_CELLS] = smooth.reshape(-1, NUM_CELLS)
+
+    return frames, direction, dist
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train route-conditioned V5 visual waypoint model")
     parser.add_argument("--labels", type=Path, required=True)
@@ -284,6 +353,10 @@ def main():
     parser.add_argument("--ablation", choices=("full", "no_direction", "no_spatial", "calibrated"), default="full")
     parser.add_argument("--in-w", type=int, default=48)
     parser.add_argument("--in-h", type=int, default=28)
+    parser.add_argument("--augment", action="store_true",
+                        help="Enable training-only horizontal mirror flip & Genshin day/sunset/night color jitter")
+    parser.add_argument("--spatial-smooth", type=float, default=0.0,
+                        help="Horizontal adjacent-cell label smoothing for reachable targets (e.g. 0.15)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, help="Resume from latest.pt checkpoint")
     args = parser.parse_args()
@@ -339,8 +412,13 @@ def main():
         train_loss_sum = 0.0
         train_n = 0
         for frames, direction, _, dist in loaders["train"]:
-            logits = net(frames.to(device), direction.to(device))
-            loss = _soft_cross_entropy(logits, dist.to(device), no_point_weight=args.no_point_weight)
+            frames_b, dir_b, dist_b = frames.to(device), direction.to(device), dist.to(device)
+            if args.augment or args.spatial_smooth > 0.0:
+                frames_b, dir_b, dist_b = augment_waypoint_batch(
+                    frames_b, dir_b, dist_b, do_augment=args.augment, spatial_smooth=args.spatial_smooth
+                )
+            logits = net(frames_b, dir_b)
+            loss = _soft_cross_entropy(logits, dist_b, no_point_weight=args.no_point_weight)
             optim.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0, error_if_nonfinite=True)

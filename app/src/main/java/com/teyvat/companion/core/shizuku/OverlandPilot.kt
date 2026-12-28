@@ -78,6 +78,11 @@ internal class OverlandPilot(private val model: StallModel?) {
     private var lastCliffPosture = 0 // 0=other, 1=climb, 2=glide
     private var climbGlideFlickers = 0
     private var climbStagnantTicks = 0
+    private var trackedWaypointSteps = 0
+    private var rejectScanTicks = 0
+    private var rejectScanEpisodes = 0
+    private var rejectScanAnchor: NavPoint? = null
+    private var rejectScanSide = -1f
     var stopReason = "自主徒步已停止"
         private set
 
@@ -176,8 +181,35 @@ internal class OverlandPilot(private val model: StallModel?) {
         if (waypoint != null) {
             previousOrigin = null
             escapeSteps = 0
-            if (waypoint.state == WaypointState.REJECT)
+            if (rejectScanAnchor?.distanceTo(pos)?.let { it >= 15f } == true) {
+                rejectScanAnchor = null
+                rejectScanEpisodes = 0
+            }
+            if (waypoint.state == WaypointState.REJECT) {
+                val recoverableHazard = waypoint.reason in setOf("water", "blocked", "no_point", "uncertain")
+                if (recoverableHazard && trackedWaypointSteps >= 3 && state != ProgressWatch.State.ESCAPE) {
+                    if (rejectScanTicks == 0) {
+                        if (rejectScanEpisodes >= 2) {
+                            return stop("无可靠视觉航点，停止徒步 (${waypoint.reason})")
+                        }
+                        rejectScanEpisodes++
+                        rejectScanAnchor = pos
+                        val routeErr = delta(waypoint.routeRad - heading)
+                        rejectScanSide = when {
+                            abs(routeErr) >= 5.0 -> sign(routeErr).toFloat()
+                            else -> if (rejectScanEpisodes % 2 == 1) -1f else 1f
+                        }
+                    }
+                    if (rejectScanTicks < 4) {
+                        rejectScanTicks++
+                        // Strictly in-place camera scan: zero forward/lateral motion into hazard.
+                        return move("安全转向寻路(${waypoint.reason})", ly = 0f, lx = 0f, rx = .84f * rejectScanSide, ms = 340)
+                    }
+                }
                 return stop("无可靠视觉航点，停止徒步 (${waypoint.reason})")
+            }
+            rejectScanTicks = 0
+            if (waypoint.state == WaypointState.TRACK) trackedWaypointSteps++
             if (state == ProgressWatch.State.ESCAPE)
                 return stop("视觉航点未产生足够位移，停止徒步")
             val error = core.bearingDeg.toDouble()

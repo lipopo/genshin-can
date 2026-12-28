@@ -230,6 +230,10 @@ def command(args):
             "--batch-size", str(args.batch_size or 32),
             "--seed", str(args.seed),
         ]
+        if getattr(args, "augment", False):
+            params += ["--augment"]
+        if getattr(args, "spatial_smooth", 0.0) > 0.0:
+            params += ["--spatial-smooth", str(args.spatial_smooth)]
         if args.backbone:
             params += ["--backbone", "backbone.pt"]
         if args.resume:
@@ -304,6 +308,8 @@ def main():
     parser.add_argument("--no-point-weight", type=float, default=1.0)
     parser.add_argument("--in-w", type=int, default=48)
     parser.add_argument("--in-h", type=int, default=28)
+    parser.add_argument("--augment", action="store_true", help="Enable training-only V5 waypoint mirror flip & lighting jitter")
+    parser.add_argument("--spatial-smooth", type=float, default=0.0, help="Optional horizontal label smoothing for V5 waypoint")
     parser.add_argument("--visual-goal-branch", action="store_true", help="Enable V9 10D visual-goal residual branch")
     parser.add_argument("--freeze-backbone", action="store_true", help="Freeze V9 backbone when training visual branch")
     parser.add_argument("--backbone", type=Path, help="Optional pretrained vision.pt or policy.pt")

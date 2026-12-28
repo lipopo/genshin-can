@@ -87,3 +87,24 @@ class WaypointTests(unittest.TestCase):
         with torch.no_grad():
             out_hr = net_hr(torch.zeros(1, 6, 36, 64), torch.tensor([[0.0, 1.0]]))
         self.assertEqual(tuple(out_hr.shape), (1, 85))
+
+    def test_augmentation_preserves_hud_mask_and_distribution(self):
+        from train_waypoint import _android_mask_bool, augment_waypoint_batch, NO_POINT_CLASS
+
+        torch.manual_seed(0)
+        frames = torch.zeros(4, 9, 28, 48)
+        direction = torch.tensor([[0.5, 0.866], [-0.5, 0.866], [0.2, 0.98], [-0.2, 0.98]])
+        dist = torch.zeros(4, 85)
+        dist[0, 3 * 12 + 2] = 1.0  # col 2
+        dist[1, 4 * 12 + 9] = 1.0  # col 9
+        dist[2, NO_POINT_CLASS] = 1.0
+        dist[3, 5 * 12 + 6] = 1.0  # col 6
+        f_aug, d_aug, y_aug = augment_waypoint_batch(frames, direction, dist, do_augment=True, spatial_smooth=0.16)
+        mask = _android_mask_bool(28, 48, frames.device)
+        # Every masked HUD pixel must remain exact -1.0 after color jitter & flip
+        self.assertTrue(bool((f_aug[:, :, mask] == -1.0).all()))
+        # Distributions remain valid probabilities summing to 1.0; no_point stays sharp 1.0
+        torch.testing.assert_close(y_aug.sum(dim=1), torch.ones(4), atol=1e-5, rtol=0)
+        self.assertAlmostEqual(float(y_aug[2, NO_POINT_CLASS]), 1.0, places=5)
+        # Spatial smoothing puts mass strictly inside valid ground cols 1..10, rows 3..5
+        self.assertEqual(int((y_aug[0, :84] > 0).sum()), 3)

@@ -248,7 +248,97 @@ All three controllers were reset to **Dihua Marsh Statue (`id=33`) + identical 1
 
 ---
 
-## 8. Reproducible Commands for Next Iteration
+## 8. Round 3: Physically Faithful Augmentation, 14-Route Dataset & Wangshu Bridge `ACTIVE --heatmap` Breakthrough
+
+### Upgrades Implemented for Round 3
+1. **Training-Only Augmentation & Spatial Label Smoothing (`ml/train_waypoint.py`, `ml/colab_job.py`, `ml/test_waypoint.py`)**:
+   - Added `--augment`: (a) 50% horizontal mirror flip (`col → 11 - col`, `sin(Δ) → -sin(Δ)`) that **strictly re-applies the Android HUD mask** (`y < 4 || y >= 23 || x >= 40 || x < 5 || (x < 15 && y < 12)`) so the top-left minimap cutout never leaks to the top-right; (b) Genshin time-of-day RGB color-temperature & brightness jitter (warm sunset/dawn, cool twilight/night, noon luminance) applied consistently across all 3 stacked frames while keeping HUD pixels untouched.
+   - Added `--spatial-smooth <alpha>` for optional horizontal reachable-neighbor label smoothing (`col ± 1` inside `[1..10]`, never bleeding into `no_point`).
+   - Verified with PyTorch CUDA unit test `test_augmentation_preserves_hud_mask_and_distribution` (`12/12` Python tests green on Colab Tesla T4).
+2. **Lighting-Shift Open-Road Corridor Fallback (`VisualWaypoint.kt`, `OverlandPilotTest.kt`)**:
+   - When `noPointProb < 0.18f` and `groundMass >= 0.65f` and `corridorMass >= 0.22f`, tracks the spread open-road corridor instead of halting on conservative `REJECT(uncertain)`, while keeping strict refusal whenever `noPointProb >= 0.18f` (`sunsetSpreadGroundCorridorTracksWhenNoPointLowButRejectsWhenNoPointElevated`).
+3. **Dataset Expansion to 14 Independent Routes (`1,341` Visually Verified Real Labels)**:
+   - Added 3 newly inspected real `farmer-pad:5555` sessions (`wangshu_r3a` / `1798430640529` 74 frames, `wangshu_r3b` / `1798430741899` 32 frames, `dihua_arm2` / `1798428570392` 47 frames), covering bright sunlit daytime cobblestone, moonlit blue stone roads, dark starry night roads, river edges, rock walls, and character occlusions.
+   - Validated `ml/data/waypoints/labels.jsonl`: **`1,341` labels** (`1,108` valid walkable, `233` no-safe-point, `492` counterfactual route-intent labels across `275` frames, `is_clean = true, errors = 0`).
+
+### Colab Tesla T4 Controlled Round-3 Ablation (14 Routes, 3 Seeds `42/7/13`, `epochs=45`, `ablation=calibrated`, `w_np=1.5`)
+
+Also evaluated on the **unseen Round-2 Arm 3 sunset failure frames** (`build/overland/1798428675397/waypoints.jsonl`, strictly excluded from training/val/test):
+
+| Config (3-Seed Mean ± Std) | Test Top-1 | Test Top-3 | Test Coord Err ↓ | Test No-Pt Recall ↑ | Test Danger Fwd ↓ | Test Loss ↓ | Unseen Sunset `noPt` ↓ | Unseen Sunset `peak` ↑ | Unseen Sunset `groundMass` ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `R3_base` (no aug) | `25.91% ± 4.38%` | `58.35% ± 2.38%` | `0.242 ± 0.026` | `50.24% ± 21.89%` | `49.76%` | `2.020 ± 0.116` | `0.108 ± 0.063` | `0.295 ± 0.062` | `87.60% ± 5.82%` |
+| **`R3_aug` (`--augment`)** | **`27.36% ± 1.89%`** | `61.45% ± 1.25%` | `0.247 ± 0.025` | `63.59% ± 16.51%` | `36.41%` | **`1.970 ± 0.081`** | **`0.086 ± 0.004`** | `0.276 ± 0.046` | **`90.59% ± 0.41%`** |
+| `R3_aug_smooth` (`--augment --spatial-smooth 0.14`) | `24.93% ± 2.21%` | **`62.81% ± 3.64%`** | `0.280 ± 0.035` | **`64.90% ± 18.97%`** | **`35.10%`** | `1.987 ± 0.133` | `0.125 ± 0.033` | `0.272 ± 0.032` | `87.04% ± 3.31%` |
+
+- **Selected Round-3 Candidate (`R3_aug_s13`, `ml/artifacts/waypoint_real_v5_r3/R3_aug_s13/`)**:
+  - **Test**: `Top-1 = 26.4%`, `Top-3 = 60.2%`, **`No-Pt Recall = 86.1%`**, **`Danger Fwd = 13.9%`** (improving over R2 `E_calibrated_s13`'s `75.0% / 25.0%`), `Loss = 2.049`.
+  - **Unseen Sunset Probe (`1798428675397`)**: `mean noPt = 0.090`, **`mean peak_prob = 0.341`** (>3× above the `0.11` threshold), `mean ground_mass = 90.8%`.
+  - **Android Parity**: All 3 downloaded R3 exports (`R3_base_s7`, `R3_aug_s13`, `R3_aug_smooth_s13`) passed `< 1e-5` exact 85-prob parity (`OverlandPilotTest.optionalExportedHeatmapMatchesPython`).
+
+### Controlled Real-Device Wangshu Bridge `ACTIVE --heatmap` Acceptance: Round 2 vs Round 3 (`farmer-pad:5555`)
+
+Reset to the identical **Dihua Marsh Statue (`id=33`) + 14-step road lead-in** protocol, 90-step budget:
+
+| Metric | Round-2 Arm 3 (`E_calibrated_s13` R2) (`1798428675397`) | **Round-3 Arm 3 (`R3_aug_s13` + R3 `VisualWaypoint`) (`1798432417266`)** | Delta |
+|---|---:|---:|---:|
+| Executed / Budget Steps | `5 / 90` | **`39 / 90`** | **+680% (7.8×)** |
+| Real Displacement | `12.6 u` (`(-976,1064)→(-980,1076)`) | **`86.2 u`** (`(-972,1040)→(-1004,1120)`) | **+584% (6.8×)** |
+| Net Route Progress (Δ Dist to Target) | `+10 u` | **`+68 u`** (`2483 → 2415`) | **+580% (6.8×)** |
+| `TRACK(heatmap)` Applied Steps | `4` | **`38`** (`9` smooth detour steps `rx=+0.26, ly=-0.88`) | **+850%** |
+| False `REJECT(uncertain)` Stops | `1` (stopped at Step 5) | **`0`** | **Eliminated** |
+| In-Place Spins / Water Falls | `0` / `0` | **`0` / `0`** (`姿态=地面` all 39 steps) | Maintained |
+| Cumulative Steering / Unit Distance | `0.00 deg/u` | `1.07 deg/u` (`92.0°` smooth curve tracking) | Controlled |
+| Step Cycle Latency `P50 / P95` | `1269 ms / 1606 ms` | **`928 ms / 1345 ms`** | **-27% P50** |
+| Stop Reason & Visual Verification | Stopped prematurely on open sunset road (`uncertain`) | **Stopped cleanly dry-footed on rocky river overlook right at Wangshu river edge (`water`)** | Safe refusal |
+
+### Honest Round-3 Assessment & Round-4 Roadmap
+- **What Round 3 solved**: Completely eliminated the `REJECT(uncertain)` premature stop under lighting shifts (`0` occurrences across 39 steps), proved smooth continuous `rx=+0.26 / ly=-0.88` obstacle/curve tracking on real hardware (`9` steps, `0` spins), boosted offline held-out `No-Pt Recall` to **`86.1%`** (`Danger Fwd 13.9%`), and delivered a **6.8× displacement / 7.8× step longevity jump** while maintaining **`0` water falls**.
+- **Remaining gap before promoting V5/V9 over production `V8+V4`**: At `T23..T32` approaching the Wangshu bridge fork (`(-995, 1110)`), the heatmap followed the wider sunlit stone bank slightly right onto the river overlook (`(-1004, 1120)`) rather than cutting left onto the narrower wooden bridge ramp, and `OverlandPilot` stops immediately on `REJECT(water)` instead of triggering a bounded turn-back recovery.
+- **Round-4 priorities**: (1) Collect & annotate targeted **bridge-fork left-turn & wooden bridge-deck** positive trajectories + counterfactuals (`-25°` bridge entrance vs `+25°` river overlook); (2) add bounded riverbank `REJECT(water)` recovery (pivot toward open route corridor before terminating); (3) re-train paired V9+10D temporal control on the expanded R3/R4 V5 outputs.
+
+---
+
+## 9. Round 4: 17-Route Bridge-Fork Dataset, Route-Aligned V5 Scorer, Bounded Scan Recovery & Paired 15,278-Row V9+10D
+
+### Upgrades Implemented for Round 4
+1. **Route-Aligned V5 Heatmap Candidate Scoring (`VisualWaypoint.kt`, `OverlandPilotTest.kt`)**:
+   - Diagnosed from Round-3 Arm 3 trace `1798432417266` (`T29..T38`): a stale right-side cell (`+30.8°`) retained `stability(+0.065)` and outranked route-aligned bridge-ramp candidates (`-6.8°`, `-30.8°`) even after `routeErr` swung `-20°..-36°` left, steering off-road onto the river overlook.
+   - Added gentle route-alignment weighting (`- abs(angle - error) / 260.0`) to V5 heatmap candidates (matching V4's design so strong visual detours still override straight obstacles while wrong-side cells `50°+` off-route yield cleanly to the bridge ramp), verified by `heatmapRouteAlignmentBreaksStaleWrongSideLockOnBridgeFork`.
+2. **Bounded Zero-Forward Camera-Scan Recovery (`OverlandPilot.kt`, `OverlandPilotTest.kt`)**:
+   - After establishing active tracking (`>= 3` `TRACK` steps), directional ground hazards (`water`, `blocked`, `no_point`, `uncertain` — never `edge`, `invalid`, `low_visibility`, or fresh pilots) trigger up to `4` strictly in-place camera-pivot scans (`ly = 0f, lx = 0f, buttonsMask = 0`, max `2` episodes per `15u` anchor) to locate an adjacent open corridor before stopping, verified by `boundedRejectScanRecoversWithoutMovingForwardAndStopsWhenBudgetExhausted`.
+3. **Dataset Expansion to 17 Independent Routes (`1,735` Visually Verified Real Labels)**:
+   - Collected & visually verified 3 additional real `farmer-pad:5555` sessions: `wangshu_bridge_a` (`1798435025379`, 118 frames walking from Dihua Statue all the way onto Wangshu Inn main road past lanterns + 24 river-channel negatives), `wangshu_bridge_b` (`1798435179575`, 22 frames approaching Wangshu wooden bridge + 10 lantern-post/railing negatives), and `wangshu_r3_arm3` (`1798432417266`, 39 frames with explicit bridge-fork left-road vs right-water counterfactuals).
+   - Used varied counterfactual angles (`-36°, -22°, +22°, +36°` → cols `2, 4, 7, 9`) to remove `col=3/8` prior bias. Validated `ml/data/waypoints/labels.jsonl`: **`1,735` labels** (`1,451` valid, `284` no-point, `706` counterfactuals across `382` unique frames, `is_clean = true, errors = 0`).
+
+### Colab Tesla T4 Round-4 V5 2D Heatmap Results (`ml/artifacts/waypoint_real_v5_r4/`, 17 Routes, `--augment`, 3 Seeds)
+
+| Run | Val N / Top-1 / No-Pt Rec | Test N | Test Top-1 | Test Top-3 | Test Coord Err | Test No-Pt Recall ↑ | Test Danger Fwd ↓ | Test Loss | Unseen Sunset (`noPt / peak / gnd`) | Android `< 1e-5` Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `R4_aug_s42` | `382 / 24.9% / 77.9%` | 370 | **24.1%** | **61.4%** | 0.325 | 68.0% | 32.0% | **2.130** | `0.357 / 0.137 / 62.1%` | PASS |
+| **`R4_aug_s7`** | `369 / 18.7% / 92.5%` | 161 | 21.7% | 47.2% | 0.478 | **91.4%** | **8.6%** | 2.145 | **`0.094 / 0.253 / 89.0%`** | PASS |
+| `R4_aug_s13` | `224 / 32.1% / 65.6%` | 372 | 18.6% | 45.2% | **0.191** | 43.9% | 56.1% | 2.412 | `0.021 / 0.260 / 95.7%` | PASS |
+| **3-Seed Mean ± Std** | — | — | `21.5% ± 2.3%` | `51.2% ± 7.2%` | `0.331 ± 0.118` | **`67.8% ± 19.4%`** | **`32.2%`** | `2.229` | `0.157 / 0.217 / 82.2%` | 3/3 PASS |
+
+### Colab Tesla T4 Round-4 Paired V9+10D Temporal Control (`ml/artifacts/v9_real_visual_r4/`, `15,278` Transitions / `31` Overland Sessions, `1,123` Matched Real V5 Frames)
+
+| Run | Encoder / Algo | Val N | Val Score ↓ | Val `rx` ↓ | Val `ly` ↓ | Test N | Test `rx` MAE | Test `ly` MAE | Test `lx` MAE | Test Btn Acc ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `gru_bc_base` | GRU + BC (64D+8D) | 129 | 0.2188 | 0.2057 | **0.2579** | 4,256 | **0.2295** | **0.1983** | 0.0888 | 98.73% |
+| **`gru_bc_visual_frozen`** | GRU + BC + 10D (frozen trunk) | 129 | **0.2186** | 0.2025 | 0.2612 | 4,256 | 0.2414 | 0.2003 | 0.0832 | 93.61% |
+| **`tcn_bc_visual`** | Causal TCN + BC + 10D | 129 | 0.2239 | **0.2003** | 0.2724 | 4,256 | 0.2498 | 0.2126 | **0.0826** | **99.25%** |
+
+### Controlled Real-Device Wangshu Bridge `ACTIVE --heatmap` Acceptance (`farmer-pad:5555`, `R4_aug_s7` + R4 Control, `1798435838138`)
+- **Trajectory**: `(-980, 1052) → (-992, 1120)` (**`69.1 u` Euclidean displacement, `+45 u` net gain**, `37` track steps, **`0` water falls**, **`0` river-overlook drift**, `StepCycle P50 = 930 ms / P95 = 1,486 ms`).
+- **Key behavioral milestones verified on live device**:
+  1. **Zero right-side river drift**: Route-aligned V5 scoring kept the character dead-straight along the stone bridge approach for 28 consecutive `CRUISE_RUN` steps (`T1..T28`), arriving right at the Wangshu stone bridge ramp (`(-992, 1116)`) instead of drifting 15u right onto the river overlook as in Round 3.
+  2. **Bounded zero-forward scan recovery verified live (`T29..T35`)**: On `T29` (`water`), `OverlandPilot` pivoted in place (`ly = 0.00`, `8` safe scan ticks across 2 recovery episodes) without stepping into water, recovered an open corridor (`T32`), resumed `TRACK(heatmap)` (`T35`), climbed onto the broken stone parapet 2 meters beside the Wangshu bridge ramp, and stopped safely (`T38`, `uncertain`) dry-footed with the Wangshu wooden bridge visible dead ahead.
+- **Concrete finding for next iteration**: During the 4-tick one-directional scan (`T29..T31`), `rx = +0.84` overshot past the open stone ramp (`rt = +8.6° → -17.4° → -49.4° → -85.4° offscreen`). Using **smaller scan increments (`holdMs = 200ms`, ~`16°/tick`)** or **oscillating ±25° / ±50° scan** around `routeRad` instead of `4 × 30°` unidirectional sweeps will lock onto the adjacent stone bridge ramp on the first turn without overshooting into `offscreen`.
+- **Production safety**: Default production models (`app/src/main/assets/models/`: V8 + V4 + Stall V1) remain untouched; R4 V5/V9 weights stay in gitignored experimental artifacts & debug assets until full bridge-to-far-bank crossing succeeds cleanly under `ACTIVE --heatmap`.
+
+---
+
+## 10. Reproducible Commands for Next Iteration
 
 1. **Collect real `SHADOW` visual waypoint sessions** (stopping `com.teyvat.companion` first so only one controller holds UHID):
    ```bash
