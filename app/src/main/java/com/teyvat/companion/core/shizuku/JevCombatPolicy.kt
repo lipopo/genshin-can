@@ -90,7 +90,8 @@ data class CombatObservation(
             val hps = snap.partySlotHpRatios
             val keys = snap.partySlotKeys
             fun hpAt(i: Int) = if (i < hps.size) hps[i] else 0f
-            fun swapAt(i: Int) = if (i < hps.size && hps[i] > 0.04f && i < keys.size && keys[i] != 0) 1f else 0f
+            fun swapAt(i: Int) = if (!snap.partyDimmed && !snap.breakFreePrompt &&
+                i < hps.size && hps[i] > 0.04f && i < keys.size && keys[i] != 0) 1f else 0f
             return CombatObservation(
                 activeHp = snap.activeHpRatio,
                 hpDelta = if (prevHp >= 0f) (snap.activeHpRatio - prevHp) else 0f,

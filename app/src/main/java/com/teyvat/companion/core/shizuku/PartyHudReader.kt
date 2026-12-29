@@ -4,7 +4,8 @@ import kotlin.math.roundToInt
 
 /** Xbox HUD elements are anchored to the right edge and scale with screen height. */
 internal object PartyHudReader {
-    data class Slots(val hp: FloatArray = FloatArray(3), val keys: IntArray = IntArray(3))
+    data class Slots(val hp: FloatArray = FloatArray(3), val keys: IntArray = IntArray(3),
+                     var dimmed: Boolean = false)
 
     fun read(p: IntArray, w: Int, h: Int): Slots {
         if (h < 320 || w < h) return Slots()
@@ -21,6 +22,7 @@ internal object PartyHudReader {
 
     private fun readAtOffset(p: IntArray, w: Int, h: Int, dy: Float): Slots {
         val slots = Slots()
+        val muted = FloatArray(3)
         fun x(offset: Float) = w - (h * offset).roundToInt()
         for (i in 0..2) {
             val cy = ((.282f + dy + .095f * i) * h).roundToInt()
@@ -37,7 +39,7 @@ internal object PartyHudReader {
                 val b = c and 255
                 if (maxOf(r,g,b) - minOf(r,g,b) >= 28) color++
             }
-            if (color < (2 * radius + 1) * (2 * radius + 1) * .12f) continue
+            val portrait = color >= (2 * radius + 1) * (2 * radius + 1) * .12f
 
             val start = x(.194f)
             val end = x(.121f)
@@ -51,14 +53,39 @@ internal object PartyHudReader {
             // A thin contiguous bar starts on the left. Reject broad green scenery and red text.
             val bar = ((.299f + dy + .095f * i) * h).roundToInt()
             val margin = (.008f * h).roundToInt()
+            var brightStrip = false
             for (y in bar - margin..bar + margin) {
+                // Under hit stun the whole strip can be dimmed, including the portrait.
+                // Recover HP for telemetry only when multiple keyed strips agree.
+                if (slots.keys[i] != 0 && !brightStrip) {
+                    var last = start
+                    var hits = 0
+                    for (x in start until end) {
+                        val c = p[y*w+x]
+                        val r = c shr 16 and 255
+                        val g = c shr 8 and 255
+                        val b = c and 255
+                        if (g in 103..160 && r >= 48 && g-r >= 16 && g-b >= 30 &&
+                            g - (p[(y-margin)*w+x] shr 8 and 255) >= 14 &&
+                            g - (p[(y+margin)*w+x] shr 8 and 255) >= 14) {
+                            hits++
+                            last = x+1
+                        }
+                        if (x-last >= 3) break
+                    }
+                    if (hits > (last-start)*.72f)
+                        muted[i] = maxOf(muted[i], (last-start).toFloat() / (end-start))
+                }
+                if (!portrait) continue
                 var u = start
                 while (u < start + (end - start) / 10 && !green(u, y)) u++
                 val first = u
                 var thin = 0
+                var bright = 0
                 while (u < end && green(u, y)) {
                     val c = p[y*w+u]
                     val g = c shr 8 and 255
+                    if (g > 167) bright++
                     val above = p[(y-margin)*w+u] shr 8 and 255
                     val below = p[(y+margin)*w+u] shr 8 and 255
                     // A bright narrow HP strip remains visible even over a green field.
@@ -68,13 +95,20 @@ internal object PartyHudReader {
                     u++
                 }
                 if (thin > (u - first) * .7f) {
+                    // The anti-aliased edges of an otherwise bright bar are muted too.
+                    if (bright > (end - start) / 6) brightStrip = true
                     slots.hp[i] = maxOf(slots.hp[i], (u - first).toFloat() / (end - start))
                 }
             }
+            if (brightStrip) muted[i] = 0f
         }
         // The same direction cannot select two different characters.
         val repeated = slots.keys.firstOrNull { key -> key != 0 && slots.keys.count { it == key } > 1 }
         if (repeated != null) for (i in slots.keys.indices) if (slots.keys[i] == repeated) slots.keys[i] = 0
+        if (muted.indices.count { muted[it] > .25f && slots.keys[it] != 0 } >= 2) {
+            slots.dimmed = true
+            for (i in muted.indices) slots.hp[i] = maxOf(slots.hp[i], muted[i])
+        }
         return slots
     }
 

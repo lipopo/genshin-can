@@ -33,7 +33,13 @@ object DebugAnchorPositioner {
         override suspend fun gamepadSetState(
             lx: Float, ly: Float, rx: Float, ry: Float,
             lt: Float, rt: Float, dpad: Int, buttonsMask: Int
-        ): Boolean = service.gamepadSetState(lx, ly, rx, ry, lt, rt, dpad, buttonsMask)
+        ): Boolean {
+            val focus = execShell("dumpsys activity activities | grep topResumedActivity | head -1", 1500L)
+            check(focus.isSuccess && focus.stdout.contains(" com.miHoYo.Yuanshen/")) {
+                "Game lost foreground, stopping positioner"
+            }
+            return service.gamepadSetState(lx, ly, rx, ry, lt, rt, dpad, buttonsMask)
+        }
         override suspend fun captureScreenBase64Jpeg(maxWidth: Int, quality: Int) =
             service.captureScreenBase64Jpeg(maxWidth, quality)
         fun close() = service.gamepadDisconnect()
@@ -59,6 +65,7 @@ object DebugAnchorPositioner {
                 val target = if (anchorId == 0) null else (planner.anchors.firstOrNull { it.id == anchorId }
                     ?: error("Anchor id=$anchorId not found in teyvat_world_meta.json"))
                 require(io.gamepadConnect()) { "Failed to connect virtual UHID gamepad" }
+                kotlinx.coroutines.delay(750L)
                 val extractor = GenshinFrameFeatureExtractor()
                 suspend fun snapBmp(): android.graphics.Bitmap {
                     val b64 = io.captureScreenBase64Jpeg(960, 82)
@@ -66,23 +73,29 @@ object DebugAnchorPositioner {
                     val raw = Base64.decode(b64, Base64.DEFAULT)
                     return requireNotNull(BitmapFactory.decodeByteArray(raw, 0, raw.size))
                 }
-                // Dismiss any leftover map/drawer/menu cleanly before localizing
+                // Never confirm a focused menu item to start a field run.
+                val classifier = GenshinScreenStateClassifier()
+                var ready = false
                 for (cleanTry in 1..5) {
                     val b = snapBmp()
-                    val ow = try { extractor.extract(b).isOpenWorld } finally { b.recycle() }
-                    if (ow) break
-                    io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_B)
-                    kotlinx.coroutines.delay(130L)
-                    io.gamepadReset()
-                    kotlinx.coroutines.delay(550L)
-                    val bCheck = snapBmp()
-                    val ow2 = try { extractor.extract(bCheck).isOpenWorld } finally { bCheck.recycle() }
-                    if (ow2) break
-                    io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_A)
+                    val state = try { classifier.classify(b).state } finally { b.recycle() }
+                    if (state == GenshinScreenState.OPEN_WORLD_GAMEPAD) {
+                        ready = true
+                        break
+                    }
+                    if (state == GenshinScreenState.LOADING_SCREEN || state == GenshinScreenState.UNKNOWN) {
+                        kotlinx.coroutines.delay(400L)
+                        continue
+                    }
+                    check(state == GenshinScreenState.PAIMON_MENU || state == GenshinScreenState.WORLD_MAP) {
+                        "Unexpected game state: $state"
+                    }
+                    check(io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_A))
                     kotlinx.coroutines.delay(130L)
                     io.gamepadReset()
                     kotlinx.coroutines.delay(550L)
                 }
+                check(ready) { "Could not verify gamepad world" }
                 val hintX = args.getOrNull(1)?.toFloatOrNull()
                 val hintY = args.getOrNull(2)?.toFloatOrNull()
                 val bmp = snapBmp()
@@ -104,8 +117,8 @@ object DebugAnchorPositioner {
                 if (!res.success) {
                     for (cleanTry in 1..4) {
                         val b = snapBmp()
-                        val ow = try { extractor.extract(b).isOpenWorld } finally { b.recycle() }
-                        if (ow) break
+                        val state = try { classifier.classify(b).state } finally { b.recycle() }
+                        if (state != GenshinScreenState.PAIMON_MENU && state != GenshinScreenState.WORLD_MAP) break
                         io.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_A)
                         kotlinx.coroutines.delay(130L)
                         io.gamepadReset()

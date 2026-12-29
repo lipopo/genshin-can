@@ -63,6 +63,15 @@ internal class CombatRuntime(
     }
 
     fun record(now: Long, s: ScreenStateSnapshot, d: CombatDecision) {
+        // A during a freeze is a UI response outside the 11-action policy.
+        if (d.action == CombatActionType.BREAK_FREE) {
+            if (lastMs >= 0) {
+                logger.discardPending()
+                segment++
+                lastMs = -1L
+            }
+            return
+        }
         logger.recordStep(session, camp, now, specialist.observation, d, features = specialist.features,
             encounter = segment, prediction = specialist.prediction, source = specialist.source, key = s.activeKey())
         lastMs = now

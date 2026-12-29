@@ -12,6 +12,17 @@ internal class CombatSession {
         private set
     private var calm = 0
     private var lastTick = -1
+    private var localEncounter = false
+
+    fun applied(s: ScreenStateSnapshot, action: CombatActionType) {
+        if (!active || !localEncounter || !s.isGamepadReady || !s.combatEngaged || s.breakFreePrompt ||
+            s.targetBarX == null || s.activeHpRatio <= 0f) return
+        when (action) {
+            CombatActionType.CAST_SKILL_E, CombatActionType.CAST_BURST_Q,
+            CombatActionType.HOLD_SKILL_E, CombatActionType.ATTACK_COMBO -> foughtNearCamp = true
+            else -> Unit
+        }
+    }
 
     fun observe(tick: Int, snap: ScreenStateSnapshot, route: RouteAction, nearCamp: Boolean): Boolean {
         if (tick != lastTick + 1) calm = 0
@@ -19,12 +30,17 @@ internal class CombatSession {
         if (snap.state == GenshinScreenState.DEATH_REVIVE || snap.state == GenshinScreenState.REVIVE_FOOD ||
             (snap.isPlayable && snap.activeHpRatio <= 0f)) {
             foughtNearCamp = false
+            localEncounter = false
         }
         val fighting = route == RouteAction.ENGAGE_COMBAT || route == RouteAction.SURVIVAL_EVADE
         if (fighting) {
             calm = 0
+            if (!active) {
+                localEncounter = false
+                foughtNearCamp = false
+            }
             if (nearCamp && snap.isGamepadReady && snap.combatEngaged && snap.activeHpRatio > 0f) {
-                foughtNearCamp = true
+                localEncounter = true
             }
             if (active) return false
             active = true

@@ -547,7 +547,10 @@ class AgentWorkflowBrain(
                     lastForegroundCheckTick = tick
                 }
                 val tCls0 = System.nanoTime()
-                val snap = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
+                val observed = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
+                val snap = if (mission == AgentMissionType.CLEAR_CAMP && observed.enemyLevelX != null &&
+                    observed.isGamepadReady && hasGps && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 60f)
+                    observed.copy(combatEngaged = true) else observed
                 stageProfiler.recordNs("Classify", System.nanoTime() - tCls0)
                 liveSession.snapshot = snap
                 liveSession.navigation = snap.isPlayable
@@ -567,6 +570,19 @@ class AgentWorkflowBrain(
                 )
 
                 if (mission == AgentMissionType.CLEAR_CAMP) logCampFrame(tick, snap, route)
+                if (mission == AgentMissionType.CLEAR_CAMP && snap.isGamepadReady && snap.combatEngaged &&
+                    localizer != null && (tick == 1 || tick - lastTrustedFixTick >= 8)) {
+                    val view = featureExtractor.extract(bmp)
+                    val heading = kotlin.math.atan2(view.headingSin.toDouble(), view.headingCos.toDouble())
+                    val fix = localizer.localize(bmp, if (hasGps) NavPoint(liveX, liveY) else NavPoint(targetX, targetY),
+                        heading, searchRadiusUnits = 100f)
+                    if (fix != null && fix.ncc >= .72f) {
+                        liveX = fix.pos.x
+                        liveY = fix.pos.y
+                        hasGps = true
+                        lastTrustedFixTick = tick
+                    }
+                }
                 val nearCamp = mission == AgentMissionType.CLEAR_CAMP && hasGps &&
                     tick - lastTrustedFixTick <= 3 && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 45f
                 val enteredCombat = combat.observe(tick, snap, route, nearCamp)
@@ -620,7 +636,7 @@ class AgentWorkflowBrain(
                             isSurvival = route == WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
                             hasGps = hasGps, terrainGrid = terrainGrid, visual3d = visual3d,
                             liveX = liveX, liveY = liveY,
-                            battle = battle, monoMs = liveSession.observedMs)
+                            battle = battle, combat = combat, monoMs = liveSession.observedMs)
                     }
 
 
@@ -1369,6 +1385,7 @@ class AgentWorkflowBrain(
         liveX: Float,
         liveY: Float,
         battle: CombatRuntime,
+        combat: CombatSession,
         monoMs: Long
     ) {
         val raw = featureExtractor.extract(bmp)
@@ -1422,6 +1439,7 @@ class AgentWorkflowBrain(
                 "water=${String.format(Locale.US, "%.2f", terrainCtx.waterAheadRisk)} detail=${decision.detail}"
         )
         battle.specialist.executeDecision(executor, decision)
+        combat.applied(snap, decision.action)
         battle.record(monoMs, snap, decision)
     }
 
@@ -1509,6 +1527,11 @@ class AgentWorkflowBrain(
         var cancelledFood = false
         while (scope.isActive && activeJob?.isActive == true && entryAttempts < 24) {
             entryAttempts++
+            if (mission == AgentMissionType.CLEAR_CAMP && !isPackageForeground(pkg)) {
+                executor.gamepadReset()
+                finishWorkflow("原神不在前台，停止清营", MissionOutcome.BLOCKED)
+                return null
+            }
             val snap = captureAndClassify()
             if (snap == null) {
                 delay(700L)
@@ -2076,7 +2099,7 @@ class AgentWorkflowBrain(
 
     private suspend fun isPackageForeground(pkg: String): Boolean {
         val res = executor.execShell("dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'", timeoutMs = 4000L)
-        return res.stdout.contains(pkg)
+        return res.isSuccess && res.stdout.split(' ', '\n', '\t').any { it.startsWith("$pkg/") }
     }
 
     private suspend fun detectScreenSize() {

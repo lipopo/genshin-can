@@ -9,7 +9,7 @@ import org.junit.Test
 
 class CombatSafetyTest {
     private val world = ScreenStateSnapshot(GenshinScreenState.OPEN_WORLD_GAMEPAD, .94f, GenshinControlMode.XBOX_GAMEPAD)
-    private val danger = world.copy(combatEngaged = true, activeHpRatio = .22f)
+    private val danger = world.copy(combatEngaged = true, activeHpRatio = .22f, targetBarX = .1f)
     private fun CombatSession.frame(tick: Int, s: ScreenStateSnapshot, local: Boolean = true) =
         observe(tick, s, WorkflowBrainRouter.decideRoute(s, AgentMissionType.CLEAR_CAMP, false, false), local)
 
@@ -19,6 +19,7 @@ class CombatSafetyTest {
         assertTrue(session.active)
         assertFalse(session.frame(2, danger.copy(activeHpRatio = .8f)))
         assertEquals(1, session.encounters)
+        session.applied(danger, CombatActionType.ATTACK_COMBO)
         for (i in 3..7) session.frame(i, world)
         assertFalse(session.canFinishCamp(10f, true))
         session.frame(8, world)
@@ -36,6 +37,7 @@ class CombatSafetyTest {
             world.copy(confidence = .25f), danger)) {
             val session = CombatSession()
             session.frame(1, danger)
+            session.applied(danger, CombatActionType.CAST_SKILL_E)
             for (i in 2..6) session.frame(i, world)
             if (interruption != null) session.frame(7, interruption)
             for (i in 8..12) session.frame(i, world)
@@ -45,17 +47,29 @@ class CombatSafetyTest {
         }
     }
 
+    @Test fun facingAndFreezeOnlyCannotClearEvenAfterSixQuietFrames() {
+        val session = CombatSession()
+        session.frame(1, danger)
+        session.applied(danger, CombatActionType.FACE_TARGET)
+        session.applied(danger, CombatActionType.BREAK_FREE)
+        session.applied(danger.copy(targetBarX = null), CombatActionType.ATTACK_COMBO)
+        for (i in 2..10) session.frame(i, world)
+        assertFalse(session.canFinishCamp(8f, true))
+    }
+
     @Test fun emptyCampRemoteCombatDeathOrReviveCannotGrantSuccess() {
         for (invalid in listOf(null, world.copy(activeHpRatio = 0f),
             world.copy(state = GenshinScreenState.REVIVE_FOOD), world.copy(state = GenshinScreenState.DEATH_REVIVE))) {
             val session = CombatSession()
             if (invalid != null) {
                 session.frame(1, danger)
+                session.applied(danger, CombatActionType.ATTACK_COMBO)
                 session.frame(2, invalid)
             }
             for (i in 3..10) session.frame(i, world)
             assertFalse(session.canFinishCamp(5f, true))
             session.frame(11, danger, local = false)
+            session.applied(danger, CombatActionType.ATTACK_COMBO)
             for (i in 12..18) session.frame(i, world)
             assertFalse(session.canFinishCamp(5f, true))
         }
@@ -64,6 +78,50 @@ class CombatSafetyTest {
     private val pixels = IntArray(1280 * 800) { 0x373737 }
     private fun rect(x: Int, y: Int, w: Int, h: Int, color: Int) {
         for (row in y until y + h) pixels.fill(color, row * 1280 + x, row * 1280 + x + w)
+    }
+
+    @Test fun thinCompressedOddRowCountsButThickParticleDoesNot() {
+        val c = GenshinScreenStateClassifier()
+        // Real JPEG bar centres often fall between the former even scanlines.
+        val p = IntArray(960 * 600)
+        fun row(y: Int) = p.fill(0xe2666c, y*960+435, y*960+469)
+        row(225)
+        assertNotNull(c.detectCombatSignals(p,960,600,1f).x)
+        for (y in 220..231) row(y)
+        assertNull(c.detectCombatSignals(p,960,600,1f).x)
+    }
+
+    @Test fun breakFreeRequiresChainRingAndLetterTogether() {
+        val p = IntArray(960 * 600)
+        val c = GenshinScreenStateClassifier()
+        for (y in -33..33) for (x in -33..33) {
+            p[(304+y)*960+690+x] = when (x*x+y*y) {
+                in 0..144 -> 0xf16b54
+                in 800..940 -> 0xf0f0f0
+                else -> 0
+            }
+        }
+        assertFalse(c.hasBreakFreePrompt(p,960,600))
+        for (y in 331..336) for (x in 688..692) p[y*960+x] = 0x9acc42
+        assertTrue(c.hasBreakFreePrompt(p,960,600))
+        for (y in 290..318) for (x in 676..704) p[y*960+x] = 0
+        assertFalse(c.hasBreakFreePrompt(p,960,600))
+    }
+
+    @Test fun dimBarsNeedTwoKeyedStripsAndMustNotOverrideBrightCores() {
+        rect(1244, 223, 7, 7, 0xffffff)
+        rect(1252, 291, 7, 7, 0xffffff)
+        rect(1125, 239, 58, 4, 0x63864e)
+        assertFalse(PartyHudReader.read(pixels, 1280, 800).dimmed)
+        rect(1125, 315, 58, 4, 0x63864e)
+        val muted = PartyHudReader.read(pixels, 1280, 800)
+        assertTrue(muted.dimmed)
+        assertTrue(muted.hp[0] > .9f && muted.hp[1] > .9f)
+        for (i in 0..1) {
+            rect(1206, 211 + i*76, 31, 31, 0xb5805a)
+            rect(1125, 240 + i*76, 58, 2, 0x87d739)
+        }
+        assertFalse(PartyHudReader.read(pixels, 1280, 800).dimmed)
     }
 
     @Test fun avatarAndGreenStripAndKeyMustAgreeBeforeSwapping() {

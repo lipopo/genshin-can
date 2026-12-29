@@ -63,7 +63,10 @@ data class ScreenStateSnapshot(
     val targetBarY: Float? = null,
     val threatChevron: Boolean = false,
     val skillIcon: Long? = null,
-    val bossBarVisible: Boolean = false
+    val bossBarVisible: Boolean = false,
+    val breakFreePrompt: Boolean = false,
+    val partyDimmed: Boolean = false,
+    val enemyLevelX: Float? = null
 ) {
     fun swapKey(slot: Int): Int = partySlotKeys.getOrNull(slot) ?: UhidVirtualGamepad.DPAD_CENTER
     val isPlayable: Boolean get() = state.isOpenWorldPlayable
@@ -262,6 +265,9 @@ class GenshinScreenStateClassifier {
             val partyAliveCount = (if (activeHp > 0.02f) 1 else 0) + aliveOffField
 
             val signals = detectCombatSignals(pixels, w, h, activeHp)
+            val breakFree = isXbox && hasBreakFreePrompt(pixels, w, h)
+            val level = if (isXbox && !boss && signals.x == null)
+                EnemyLevelReader.closest(pixels, w, h) else null
             val lootPrompt = detectLootInteractPrompt(pixels, w, h, isXbox)
             val hud = if (isXbox) CombatHudLayout.GAMEPAD else CombatHudLayout.TOUCH
             val skillEReady = hud.ready(pixels, w, h, burst = false)
@@ -281,7 +287,8 @@ class GenshinScreenStateClassifier {
                 state = state,
                 confidence = if (isXbox) (0.72f + 0.25f * xboxScore).coerceAtMost(0.99f) else 0.86f,
                 controlMode = controlMode,
-                combatEngaged = signals.engaged || boss,
+                combatEngaged = signals.engaged || boss || breakFree,
+                breakFreePrompt = breakFree,
                 combatScore = if (boss) maxOf(.6f, signals.score) else signals.score,
                 bossBarVisible = boss,
                 enemyDirectionHint = signals.direction,
@@ -293,7 +300,9 @@ class GenshinScreenStateClassifier {
                 activeHpRatio = activeHp,
                 partySlotHpRatios = partyHps,
                 partySlotKeys = party.keys,
-                enemyIndicatorVisible = signals.indicator || boss,
+                partyDimmed = party.dimmed,
+                enemyLevelX = level,
+                enemyIndicatorVisible = signals.indicator || boss || level != null,
                 partyAliveCount = partyAliveCount.coerceIn(0, 4),
                 skillEReady = skillEReady,
                 skillIcon = if (isXbox && skillEReady) readSkillIcon(pixels, w, h) else null,
@@ -717,7 +726,34 @@ class GenshinScreenStateClassifier {
         return false
     }
 
-    private data class CombatSignals(val engaged: Boolean, val score: Float, val direction: Float, val indicator: Boolean,
+    // 16:10 Xbox: red broken chain, bright circular border and dark green-letter A prompt below.
+    internal fun hasBreakFreePrompt(p: IntArray, w: Int, h: Int): Boolean {
+        if (w * 5 != h * 8 || h < 600) return false
+        var chain = 0
+        var rim = 0
+        var letter = 0
+        var dark = 0
+        for (dy in -33..36) for (dx in -33..33) {
+            val d = dx * dx + dy * dy
+            val badge = dy in 25..35 && dx in -5..5
+            if (!badge && d !in 0..484 && d !in 729..1089) continue
+            val x = ((690 + dx) * h + 300) / 600
+            val y = ((304 + dy) * h + 300) / 600
+            val c = p[y * w + x]
+            val r = c shr 16 and 255
+            val g = c shr 8 and 255
+            val b = c and 255
+            if (badge) {
+                if (maxOf(r,g,b) < 95) dark++
+                if (g > 95 && g-b > 32 && r-b > 10 && g > r-30) letter++
+            } else if (d <= 484) {
+                if (r > 180 && r-g > 37 && r-b > 40) chain++
+            } else if (minOf(r,g,b) > 165) rim++
+        }
+        return chain >= 50 && rim >= 90 && dark >= 26 && letter >= 10
+    }
+
+    internal data class CombatSignals(val engaged: Boolean, val score: Float, val direction: Float, val indicator: Boolean,
                                      val x: Float?, val y: Float?, val span: Float, val chevron: Boolean)
 
     /**
@@ -726,7 +762,7 @@ class GenshinScreenStateClassifier {
      * 2) Floating crimson enemy HP bars in upper-mid screen (also returns left/right direction!)
      * 3) Sudden active player HP drop
      */
-    private fun detectCombatSignals(
+    internal fun detectCombatSignals(
         pixels: IntArray,
         w: Int,
         h: Int,
@@ -748,7 +784,19 @@ class GenshinScreenStateClassifier {
             val r = (c shr 16) and 255
             val g = (c shr 8) and 255
             val b = c and 255
-            return r > 205 && g in 44..98 && b in 44..98 && abs(g - b) < 20 && r - g > 112
+            return r >= 174 && g in 42..122 && b in 44..136 && abs(g - b) < 31 &&
+                r - g >= 80 && r - b >= 70
+        }
+        fun thinStrip(cx: Int, cy: Int): Boolean {
+            if (crimson(pixels[(cy - pad) * w + cx]) || crimson(pixels[(cy + pad) * w + cx])) return false
+            var rows = 0
+            val half = maxOf(2, w / 160)
+            for (v in cy-pad..cy+pad) {
+                var support = 0
+                for (u in cx-half..cx+half) if (crimson(pixels[v*w+u])) support++
+                if (support > half && ++rows > pad) return false
+            }
+            return true
         }
         var chevLeft = 0
         var chevRight = 0
@@ -774,12 +822,11 @@ class GenshinScreenStateClassifier {
                 if (!isBar || x + 2 >= x1) {
                     // Pick one thin horizontal run. Two flanking enemies must never average to a centre lock.
                     val span = run.toFloat() / w
-                    if (span in .013f.. .18f && run >= 8 && y >= pad && y + pad < h) {
+                    if (span in .018f.. .18f && run >= 8 && y >= pad && y + pad < h) {
                         val cx = x + (if (isBar) 2 else 0) - run / 2
                         val offset = (cx - midX) * 2f / w
                         val quality = span.coerceAtMost(.06f) - .15f * abs(offset)
-                        if (quality > best && !crimson(pixels[(y - pad) * w + cx]) &&
-                            !crimson(pixels[(y + pad) * w + cx])) {
+                        if (quality > best && thinStrip(cx, y)) {
                             barX = offset
                             barY = y.toFloat() / h
                             barSpan = span
@@ -788,14 +835,17 @@ class GenshinScreenStateClassifier {
                     }
                     run = 0
                 }
-                if (!isBar && y >= (h * 0.16f).toInt() && r >= 175 && g in 42..116 && b in 70..150 && b-g in 9..55 && r-g >= 85 && r-b >= 56) {
+                if ((y - y0) % 2 == 0 && y >= (h * 0.16f).toInt() && r >= 175 && g in 42..116 &&
+                    b in 70..150 && b-g in 9..55 && r-g >= 85 && r-b >= 56 &&
+                    !(y < yBarMax && r > 205 && g <= 98 && b <= 98 && b-g < 20 && r-g > 112)) {
                     // JPEG chroma subsampling softens the narrow coral chevrons on dark terrain.
                     chevTotal++
                     if (x < midX) chevLeft++ else chevRight++
                 }
                 x += 2
             }
-            y += 2
+            // JPEG often leaves just one strong row. Keep the original chevron sampling density.
+            y++
         }
         val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.35f else 0f
         val mmScore = (mmRed / 0.040f).coerceIn(0f, 1f)

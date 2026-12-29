@@ -253,6 +253,61 @@ class CombatRotationTest {
         assertEquals(FACE_TARGET, p2.decide(flicker, nowMs = 800).action)
     }
 
+    @Test fun freezeOverridesActionsAndDoesNotAdvanceSwap() {
+        val p = JevCombatSpecialist(team.copy(rotation = listOf(ComboStep(3, ComboMove.HOLD_E))))
+        fun step(ms: Long, s: ScreenStateSnapshot = target) =
+            p.decide(s, nowMs = ms).also { p.applied(it, ms) }
+        step(0)
+        assertEquals(3, step(300).dpad)
+        val frozen = target.copy(breakFreePrompt = true, activeHpRatio = .1f)
+        for (ms in listOf(500L, 750L, 1000L)) {
+            val d = step(ms, frozen)
+            assertEquals(BREAK_FREE, d.action)
+            assertEquals(UhidVirtualGamepad.BTN_A, d.buttonsMask)
+            assertEquals(0, d.dpad)
+        }
+        assertEquals(WAIT_OBSERVE, step(1350).action)
+        assertEquals(WAIT_OBSERVE, step(1650, target.copy(partyDimmed = true)).action)
+        assertEquals(0f, p.observation.slot0Swappable, 0f)
+        assertEquals(.93f, p.observation.slot0Hp, .001f)
+        assertEquals(3, step(1950).dpad)
+        assertEquals(WAIT_OBSERVE, step(2150, frozen.copy(state = GenshinScreenState.UNKNOWN)).action)
+    }
+
+    @Test fun failedPlannedSwitchRetriesOnceBeforeLeavingItsGroup() {
+        val p = JevCombatSpecialist(team.copy(rotation = listOf(
+            ComboStep(3, ComboMove.HOLD_E), ComboStep(3, ComboMove.Q), ComboStep(5, ComboMove.E))))
+        fun step(ms: Long) = p.decide(target, nowMs = ms).also { p.applied(it, ms) }
+        step(0)
+        assertEquals(3, step(300).dpad)
+        assertEquals(0, step(2600).dpad)
+        assertEquals(WAIT_OBSERVE, step(2850).action) // re-confirm the old character before retrying
+        assertEquals(3, step(3200).dpad)
+        assertEquals(0, step(5500).dpad)
+        assertEquals(0, step(5750).dpad)
+        assertEquals(5, step(6100).dpad)
+    }
+
+    @Test fun weakChevronDoesNotReverseCameraWhileDirectBarsStillWork() {
+        val p = JevCombatSpecialist(team)
+        val hint = target.copy(targetBarX = null, threatChevron = true, enemyDirectionHint = .7f)
+        val turn = p.decide(hint, nowMs = 100)
+        p.applied(turn, 210)
+        assertEquals(FACE_TARGET, turn.action)
+        assertEquals(0f, p.decide(hint.copy(enemyDirectionHint = -.6f), nowMs = 410).rx, .001f)
+        assertTrue(p.decide(target.copy(targetBarX = -.6f), nowMs = 590).rx < 0)
+    }
+
+    @Test fun levelCueApproachesOnlyOnVerifiedGroundAndNeverSpendsSkill() {
+        val p = JevCombatSpecialist(team)
+        val s = target.copy(targetBarX = null, enemyLevelX = .06f)
+        val ground = CombatTerrainContext(verifiedGround = true)
+        assertEquals(WAIT_OBSERVE, p.decide(s, ground, 100).action)
+        assertEquals(APPROACH_TARGET, p.decide(s, ground, 500).action)
+        assertEquals(WAIT_OBSERVE, p.decide(s, ground.copy(dropoffRisk = .7f), 800).action)
+        assertEquals(ATTACK_COMBO, p.decide(s, ground.copy(verifiedGround = false), 1200).action)
+    }
+
     private fun fixedModel(action: CombatActionType): String {
         val names = JevCombatPolicyNet.ACTION_ORDER
         val bias = names.map { if (it == action) 12 else 0 }

@@ -20,6 +20,7 @@ enum class CombatActionType(val labelZh: String) {
     HOLD_SKILL_E("长按战技"),
     WAIT_OBSERVE("收手观察"),
     APPROACH_TARGET("短步接近"),
+    BREAK_FREE("解除冻结"),
     POST_COMBAT_LOOT("脱战清场拾取")
 }
 
@@ -70,6 +71,9 @@ class JevCombatSpecialist(
     private var probeAttackUntil = 0L
     private var noBarFrames = 0
     private var pendingKey = 0
+    private var retryKey = 0
+    private var lastTurn = 0f
+    private var lastTurnMs = -1L
     private var protectionKey = 0
     private var protectionDeadline = 0L
     private val failedSwapUntil = LongArray(8)
@@ -118,6 +122,8 @@ class JevCombatSpecialist(
 
     fun cancelPendingSwap() {
         pendingKey = 0
+        retryKey = 0
+        lastTurn = 0f
         protectionKey = 0
         activeFrames = 0
         pendingCast = null
@@ -141,6 +147,7 @@ class JevCombatSpecialist(
     }
 
     private fun advance() {
+        retryKey = 0
         phase = (phase + 1) % (team?.rotation?.size ?: 1)
         if (phase == 0) cycleStarted = false
         waitingSince = -1
@@ -164,6 +171,23 @@ class JevCombatSpecialist(
         if (key != 0 && key != recastKey) recastKey = 0
         if (lastMs >= 0 && nowMs - lastMs !in 0..2800 && !isInBurstCinematic(nowMs)) cancelPendingSwap()
         lastMs = nowMs
+        if (s.isGamepadReady && s.breakFreePrompt && s.activeHpRatio > 0f &&
+            s.confidence >= .45f && !terrain.isSwimming) {
+            // Input was blocked, so do not count an unconfirmed switch as a completed step.
+            pendingKey = 0
+            activeFrames = 0
+            stable = 0
+            waitingSince = -1L
+            lastAlignedMs = -1L
+            previousHp = -1f
+            previousKey = 0
+            lastTurn = 0f
+            model?.reset()
+            prediction = -1
+            source = "rules"
+            return CombatDecision(CombatActionType.BREAK_FREE, buttonsMask = UhidVirtualGamepad.BTN_A,
+                holdMs = 75, detail = "已核验断链和 A 提示，按一次后复核")
+        }
         val burstCinematic = !s.isGamepadReady && s.state == GenshinScreenState.UNKNOWN && isInBurstCinematic(nowMs)
         if (burstCinematic) {
             observation = CombatObservation.fromSnapshot(s, terrain, -1f, ++tick)
@@ -200,9 +224,20 @@ class JevCombatSpecialist(
         if (pendingKey != 0) {
             if (key == pendingKey && activeFrames >= 2) {
                 pendingKey = 0
+                retryKey = 0
             } else if (nowMs >= swapDeadline) {
-                failedSwapUntil[pendingKey] = nowMs + 5000
-                if (team?.rotation?.get(phase)?.key == pendingKey) advance()
+                val planned = team?.rotation?.get(phase)?.key == pendingKey
+                if (planned && retryKey != pendingKey) {
+                    retryKey = pendingKey
+                    swapUntil = maxOf(swapUntil, nowMs + 450)
+                } else {
+                    failedSwapUntil[pendingKey] = nowMs + 5000
+                    if (planned) {
+                        val start = phase
+                        do { advance() } while (phase != start && phase != 0 &&
+                            team?.rotation?.get(phase)?.key == pendingKey)
+                    }
+                }
                 pendingKey = 0
                 protectionKey = 0
                 activeFrames = 0
@@ -286,7 +321,7 @@ class JevCombatSpecialist(
         if (pendingKey != 0) return waitFor("等待切人确认")
         if (now < nextInputAt) return waitFor("等待当前动作结束")
         fun alive(k: Int) = k == key || s.partySlotKeys.indexOf(k).let { (s.partySlotHpRatios.getOrNull(it) ?: 0f) > .25f }
-        if (s.activeHpRatio < .38f && now >= swapUntil) {
+        if (s.activeHpRatio < .38f && now >= swapUntil && !s.partyDimmed) {
             val best = s.partySlotHpRatios.indices.filter {
                 s.swapKey(it) in combatKeys && now >= failedSwapUntil[s.swapKey(it)] && s.partySlotKeys.count { k -> k == s.swapKey(it) } == 1 &&
                     s.partySlotHpRatios[it] > maxOf(.32f, s.activeHpRatio + .08f)
@@ -300,7 +335,7 @@ class JevCombatSpecialist(
         val protect = activeFrames >= 2 && shield != null && urgent && now >= failedSwapUntil[shield.key] &&
             now >= shieldUntil && now >= eUntil[shield.key] && alive(shield.key)
         if (protect) {
-            if (shield.key != key && now >= swapUntil) return swap(shield.key, false)
+            if (shield.key != key && now >= swapUntil && !s.partyDimmed) return swap(shield.key, false)
             if (shield.key == key && s.skillEReady) return shieldCast(shield)
         }
         if ((hurt || s.activeHpRatio < .3f) && !edge && t.staminaRatio > .2f && now >= dodgeUntil && now >= shieldUntil) {
@@ -315,14 +350,30 @@ class JevCombatSpecialist(
                 barFlickerGraceUsed = true
                 return waitFor("前帧已对准，短暂防闪烁保持朝向")
             }
-            val dx = s.targetBarX ?: if (s.threatChevron) s.enemyDirectionHint else 0f
+            val dx = s.targetBarX ?: s.enemyLevelX ?: if (s.threatChevron) s.enemyDirectionHint else 0f
             if (turns >= 6) {
                 if (++scanCooldownTicks >= 3) {
                     turns = 0
                     scanCooldownTicks = 0
                 }
             }
-            if (abs(dx) >= .05f && turns < 6) {
+            val bearingOnly = s.targetBarX == null && s.enemyLevelX == null
+            val levelCentered = s.targetBarX == null && s.enemyLevelX != null && abs(dx) < .20f
+            if (levelCentered && !edge && key != 0 && !s.bossBarVisible) {
+                if (++noBarFrames < 2) return waitFor("复核满血敌人等级标记")
+                if (approaches < 3 && t.verifiedGround && t.blockedAhead < .35f && t.staminaRatio > .25f) {
+                    return CombatDecision(CombatActionType.APPROACH_TARGET, ly = -.65f, holdMs = 245,
+                        detail = "对准敌人等级标记，安全地面短步接近")
+                }
+                if (now >= probeAttackUntil) {
+                    probeAttackUntil = now + 1100L
+                    return attack()
+                }
+                return waitFor("等待敌人显血条")
+            }
+            if (s.enemyLevelX != null) noBarFrames = 0
+            val reversing = bearingOnly && lastTurn * dx < 0f && now - lastTurnMs in 0L..550L
+            if (abs(dx) >= (if (bearingOnly) .24f else .05f) && turns < 6 && !reversing) {
                 return CombatDecision(CombatActionType.FACE_TARGET, rx = (dx * .55f + .08f * kotlin.math.sign(dx))
                     .coerceIn(-.52f, .52f), holdMs = 110, detail = "校正朝向 x=$dx")
             }
@@ -371,6 +422,7 @@ class JevCombatSpecialist(
         val burst = step.move == ComboMove.Q
         val normal = step.move == ComboMove.ATTACK
         val shieldStep = !burst && !normal && member.shieldMs > 0
+        if (key != step.key && s.partyDimmed) return waitFor("切人栏暂时变暗，保持当前步骤")
         if (!alive(step.key) || now < failedSwapUntil[step.key] || (!normal && now < (if (burst) qUntil else eUntil)[step.key]) ||
             (shieldStep && now < shieldUntil)) {
             advance()
@@ -407,7 +459,11 @@ class JevCombatSpecialist(
         val step = team?.rotation?.get(phase)
         val key = previousKey
         when (d.action) {
-            CombatActionType.FACE_TARGET -> turns++
+            CombatActionType.FACE_TARGET -> {
+                turns++
+                lastTurn = d.rx
+                lastTurnMs = now
+            }
             CombatActionType.DODGE_IFRAME -> dodgeUntil = now + 1300
             CombatActionType.ROTATE_TEAMMATE, CombatActionType.EMERGENCY_SWAP -> {
                 pendingKey = d.dpad
