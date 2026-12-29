@@ -359,7 +359,8 @@ class JevCombatSpecialist(
             }
             val bearingOnly = s.targetBarX == null && s.enemyLevelX == null
             val levelCentered = s.targetBarX == null && s.enemyLevelX != null && abs(dx) < .20f
-            if (levelCentered && !edge && key != 0 && !s.bossBarVisible) {
+            if (levelCentered && key != 0 && !s.bossBarVisible) {
+                if (edge) return waitFor("水边/崖边禁止接近满血目标")
                 if (++noBarFrames < 2) return waitFor("复核满血敌人等级标记")
                 if (approaches < 3 && t.verifiedGround && t.blockedAhead < .35f && t.staminaRatio > .25f) {
                     return CombatDecision(CombatActionType.APPROACH_TARGET, ly = -.65f, holdMs = 245,
