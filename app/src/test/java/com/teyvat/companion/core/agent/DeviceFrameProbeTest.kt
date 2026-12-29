@@ -51,6 +51,34 @@ class DeviceFrameProbeTest {
     }
 
     @Test
+    fun replayReviewedTouchSkillCrops() {
+        val path = System.getProperty("touchHudDir")
+        assumeNotNull(path)
+        val dir = File(requireNotNull(path))
+        val pixels = IntArray(1280 * 800)
+        val errors = mutableListOf<String>()
+        var checked = 0
+        File(dir, "timeline.jsonl").forEachLine { line ->
+            val label = org.json.JSONObject(line)
+            if (label.getString("status") != "touch" || label.isNull("e")) return@forEachLine
+            val clip = label.getString("clip")
+            val t = label.getInt("time_ms").toString().padStart(5, '0')
+            val file = File(dir, "icons/$clip/$t-E.png")
+            val image = load(file, 96)
+            try {
+                image.getPixels(pixels, 652 * 1280 + 888, 1280, 0, 0, 96, 96)
+            } finally {
+                image.recycle()
+            }
+            val ready = CombatHudLayout.TOUCH.ready(pixels, 1280, 800, burst = false)
+            if (ready != (label.getString("e") in setOf("base", "follow"))) errors.add("$clip/$t")
+            checked++
+        }
+        println("TOUCH_E checked=$checked errors=$errors")
+        assertTrue(checked > 0 && errors.isEmpty())
+    }
+
+    @Test
     fun replayFramesWithoutSendingInput() {
         val directory = System.getProperty("deviceFrames")
         assumeNotNull(directory)
@@ -80,6 +108,42 @@ class DeviceFrameProbeTest {
                 } finally {
                     bitmap.recycle()
                 }
+            }
+        }
+        val hudCases = mapOf(
+            "boss/false-a40.png" to true, "boss/false-a58.png" to false,
+            "boss/true-b83.png" to false, "boss/true-c82.png" to true,
+            "cleared.jpg" to false, "threat.jpg" to true,
+            "frame-windrise-full.jpg" to true, "frame-windrise-low.jpg" to true
+        )
+        for ((path, ready) in hudCases) {
+            val file = File(directory, path)
+            if (!file.exists()) continue
+            val bitmap = load(file, Int.MAX_VALUE)
+            try {
+                val snap = GenshinScreenStateClassifier().classify(bitmap)
+                val touch = path.startsWith("boss/")
+                assertEquals(path, if (touch) GenshinControlMode.TOUCH_SCREEN else GenshinControlMode.XBOX_GAMEPAD,
+                    snap.controlMode)
+                assertEquals(path, ready, snap.skillEReady)
+                if (touch) assertTrue(path, snap.skillIcon == null)
+                println("HUD $path E=$ready Q=${snap.burstQReady}")
+            } finally {
+                bitmap.recycle()
+            }
+        }
+        File(directory, "boss").listFiles()?.filter { it.extension == "png" }?.forEach { file ->
+            val bitmap = load(file, 1280)
+            try {
+                val snap = GenshinScreenStateClassifier().classify(bitmap)
+                println("BOSS ${file.name} visible=${snap.bossBarVisible} state=${snap.state}")
+                assertEquals(file.name, file.name.substringBefore('-').toBooleanStrict(), snap.bossBarVisible)
+                if (snap.bossBarVisible) {
+                    assertTrue(file.name, snap.combatEngaged && snap.enemyIndicatorVisible)
+                    assertEquals(file.name, GenshinScreenState.OPEN_WORLD_TOUCH, snap.state)
+                }
+            } finally {
+                bitmap.recycle()
             }
         }
         File(directory, "threat.csv").takeIf { it.isFile }?.forEachLine { row ->
@@ -132,7 +196,7 @@ class DeviceFrameProbeTest {
                         UhidVirtualGamepad.DPAD_CENTER -> "NONE"
                         else -> error("Invalid swap key $direction")
                     }
-                    assertEquals(file.name, key, name)
+                    assertEquals("${file.name} party=${snap.partySlotHpRatios.toList()} keys=${snap.partySlotKeys.toList()}", key, name)
                 }
                 val prior = controls[file.name]
                 val f = extractor.extract(bitmap, prevLy = prior?.first ?: 0f, prevRx = prior?.second ?: 0f)

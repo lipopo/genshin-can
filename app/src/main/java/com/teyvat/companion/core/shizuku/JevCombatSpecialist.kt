@@ -1,6 +1,9 @@
 package com.teyvat.companion.core.shizuku
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /**
  * Tactical action decided by [JevCombatSpecialist] for one combat tick (~260ms).
@@ -13,6 +16,10 @@ enum class CombatActionType(val labelZh: String) {
     EMERGENCY_SWAP("残血紧急切人"),
     DODGE_IFRAME("闪避无敌帧"),
     ATTACK_COMBO("普攻连段追击"),
+    FACE_TARGET("朝向目标"),
+    HOLD_SKILL_E("长按战技"),
+    WAIT_OBSERVE("收手观察"),
+    APPROACH_TARGET("短步接近"),
     POST_COMBAT_LOOT("脱战清场拾取")
 }
 
@@ -39,239 +46,410 @@ data class CombatDecision(
  * - `BTN_RB`: Sprint / I-frame Dodge
  * - `DPAD_UP / DPAD_RIGHT / DPAD_DOWN / DPAD_LEFT`: Party member swap (Slots 1..4)
  */
-class JevCombatSpecialist {
-
-    private var combatTick: Int = 0
-    private var lastSwapTick: Int = -10
-    private var lastSkillTick: Int = -10
-    private var lastBurstTick: Int = -10
-    private var nextSwapIdx: Int = 0
-    private var castShieldAfterSwap: Boolean = false
+class JevCombatSpecialist(
+    private val team: CombatTeam? = null,
+    private val model: JevCombatPolicyNet? = null
+) {
+    private data class Cast(
+        val key: Int, val burst: Boolean, val shield: Boolean, val advance: Boolean,
+        val at: Long, val icon: Long?, val recast: Boolean
+    )
+    private var currentIcon: Long? = null
+    private var swapDeadline = 0L
+    private var nextInputAt = 0L
+    private var nextCycleAt = 0L
+    private var cycleStarted = false
+    private var recastKey = 0
+    private var recastUntil = 0L
+    private var recastsLeft = 0
+    private val eUntil = LongArray(8)
+    private val qUntil = LongArray(8)
+    private var shieldUntil = 0L
+    private var swapUntil = 0L
+    private var dodgeUntil = 0L
+    private var pendingKey = 0
+    private var protectionKey = 0
+    private var protectionDeadline = 0L
+    private val failedSwapUntil = LongArray(8)
+    private var activeFrames = 0
+    private var pendingCast: Cast? = null
+    private var phase = 0
+    private var waitingSince = -1L
+    private var lastX: Float? = null
+    private var lastY: Float? = null
+    private var approachY: Float? = null
+    private var approaches = 0
+    private var advanceAttack = false
+    private var stable = 0
+    private var previousKey = 0
+    private var previousHp = -1f
+    private var lastMs = -1L
+    private var tick = 0
+    private var turns = 0
+    private var modelDeferrals = 0
+    internal lateinit var observation: CombatObservation
+        private set
+    internal lateinit var features: FloatArray
+        private set
+    internal var prediction = -1
+        private set
+    internal var source = "rules"
+        private set
 
     fun reset() {
-        combatTick = 0
-        lastSwapTick = -10
-        lastSkillTick = -10
-        lastBurstTick = -10
-        nextSwapIdx = 0
-        castShieldAfterSwap = false
+        // Live cooldowns survive short breaks between encounters.
+        cancelPendingSwap()
+        tick = 0
+        phase = 0
+        nextCycleAt = 0L
+        cycleStarted = false
+        lastMs = -1
     }
 
-    /**
-     * Pure deterministic tactical policy (100% JVM unit-testable) for a single combat tick.
-     * Incorporates interpretable shoreline/cliff hazard restraint and prolonged-shield escalation.
-     */
+    fun cancelPendingSwap() {
+        pendingKey = 0
+        protectionKey = 0
+        activeFrames = 0
+        pendingCast = null
+        recastKey = 0
+        recastsLeft = 0
+        lastX = null
+        lastY = null
+        approachY = null
+        approaches = 0
+        previousKey = 0
+        previousHp = -1f
+        stable = 0
+        turns = 0
+        waitingSince = -1
+        modelDeferrals = 0
+        model?.reset()
+    }
+
+    private fun advance() {
+        phase = (phase + 1) % (team?.rotation?.size ?: 1)
+        if (phase == 0) cycleStarted = false
+        waitingSince = -1
+    }
+
+    private fun waitFor(reason: String) = CombatDecision(CombatActionType.WAIT_OBSERVE, holdMs = 130, detail = reason)
+    private fun attack() = CombatDecision(CombatActionType.ATTACK_COMBO,
+        buttonsMask = UhidVirtualGamepad.BTN_B, holdMs = 95, detail = "单次普攻，下一帧复核")
+    private fun swap(key: Int, emergency: Boolean) = CombatDecision(
+        if (emergency) CombatActionType.EMERGENCY_SWAP else CombatActionType.ROTATE_TEAMMATE,
+        dpad = key, holdMs = 100, detail = "切换到 ${team?.member(key)?.name ?: key}，等待 HUD 确认")
+
     fun decide(
         snapshot: ScreenStateSnapshot,
-        terrain: CombatTerrainContext = CombatTerrainContext()
+        terrain: CombatTerrainContext = CombatTerrainContext(),
+        nowMs: Long = System.nanoTime() / 1_000_000L
     ): CombatDecision {
-        combatTick++
-        val edgeHazard = terrain.waterAheadRisk >= 0.45f || terrain.dropoffRisk >= 0.30f
-        val safeStrafeX = if ((combatTick / 2) % 2 == 0) 0.72f else -0.72f
-        val safeApproachY = if (edgeHazard) 0.22f else -0.72f
-        val safeCastY = if (edgeHazard) 0.15f else -0.40f
-        val enemyRx = if (kotlin.math.abs(snapshot.enemyDirectionHint) >= 0.08f) {
-            (snapshot.enemyDirectionHint * 0.72f).coerceIn(-0.75f, 0.75f)
-        } else if (combatTick % 3 == 0) {
-            // Enemy offscreen / behind camera -> sweep smoothly to lock onto slimes/hilichurls
-            if ((combatTick / 3) % 2 == 0) 0.52f else -0.52f
-        } else {
-            0f
-        }
-        val hp = snapshot.activeHpRatio
-
-        // 0. Right after an emergency swap-in, immediately cast E (pops Noelle shield / support heal!)
-        if (castShieldAfterSwap) {
-            castShieldAfterSwap = false
-            lastSkillTick = combatTick
-            return CombatDecision(
-                action = CombatActionType.SHIELD_OR_HEAL_SKILL,
-                lx = if (edgeHazard) safeStrafeX * 0.5f else 0f,
-                ly = if (edgeHazard) 0.20f else -0.25f,
-                rx = enemyRx,
-                rt = 1f,
-                holdMs = 200L,
-                detail = "换人进场立即开盾/放战技 [RT]"
-            )
-        }
-
-        // 1. Critical HP (< 38%): swap to the healthiest alive off-field teammate BEFORE getting one-shot!
-        if (hp < 0.38f && (combatTick - lastSwapTick) >= 3) {
-            val bestSlot = pickHealthiestOffFieldSlot(snapshot)
-            if (bestSlot >= 0) {
-                lastSwapTick = combatTick
-                castShieldAfterSwap = true
-                return CombatDecision(
-                    action = CombatActionType.EMERGENCY_SWAP,
-                    dpad = snapshot.swapKey(bestSlot),
-                    rx = enemyRx,
-                    holdMs = 150L,
-                    detail = "当前血量 ${(hp * 100).toInt()}% 偏低，切至高血量队友 #${bestSlot + 1} 护盾反打"
-                )
+        val s = snapshot
+        val key = s.activeKey()
+        currentIcon = s.skillIcon
+        if (key != 0 && key != recastKey) recastKey = 0
+        if (lastMs >= 0 && nowMs - lastMs !in 0..2500) cancelPendingSwap()
+        lastMs = nowMs
+        val same = key != 0 && key == previousKey
+        activeFrames = if (same) activeFrames + 1 else if (key != 0) 1 else 0
+        observation = CombatObservation.fromSnapshot(s, terrain, if (same) previousHp else -1f, ++tick)
+        val hurt = same && previousHp - s.activeHpRatio > .045f
+        previousKey = key
+        previousHp = s.activeHpRatio
+        advanceAttack = false
+        val x = s.targetBarX
+        val aligned = x != null && abs(x) <= (team?.alignX ?: .16f)
+        stable = if (aligned) {
+            if (lastX != null && abs(x!! - lastX!!) <= .12f &&
+                abs((s.targetBarY ?: 0f) - (lastY ?: 0f)) <= .08f) stable + 1 else 1
+        } else 0
+        lastX = x
+        lastY = s.targetBarY
+        if (aligned) turns = 0
+        val live = s.isGamepadReady && s.confidence >= .45f && s.combatEngaged &&
+            s.activeHpRatio > 0 && !terrain.isSwimming
+        if (!live) cancelPendingSwap()
+        if (pendingKey != 0) {
+            if (key == pendingKey && activeFrames >= 2) {
+                pendingKey = 0
+            } else if (nowMs >= swapDeadline) {
+                failedSwapUntil[pendingKey] = nowMs + 5000
+                if (team?.rotation?.get(phase)?.key == pendingKey) advance()
+                pendingKey = 0
+                protectionKey = 0
+                activeFrames = 0
             }
         }
-
-        // 2. Low HP (< 62%): prioritize E shield/heal if off cooldown (or opening tick), else i-frame dodge!
-        if (hp < 0.62f) {
-            if ((snapshot.skillEReady || combatTick == 1) && (combatTick - lastSkillTick) >= 4) {
-                lastSkillTick = combatTick
-                return CombatDecision(
-                    action = CombatActionType.SHIELD_OR_HEAL_SKILL,
-                    ly = -0.25f,
-                    rx = enemyRx,
-                    rt = 1f,
-                    holdMs = 200L,
-                    detail = "血量 ${(hp * 100).toInt()}% 优先开盾/治疗 [RT]"
-                )
-            }
-            if (combatTick % 3 == 0) {
-                return CombatDecision(
-                    action = CombatActionType.DODGE_IFRAME,
-                    lx = if (combatTick % 6 == 0) 0.85f else -0.85f,
-                    ly = -0.35f,
-                    rx = enemyRx,
-                    buttonsMask = UhidVirtualGamepad.BTN_RB,
-                    holdMs = 200L,
-                    detail = "低血量侧向闪避拉扯 [RB]"
-                )
+        pendingCast?.let { c ->
+            val member = team?.member(c.key)
+            val elapsed = nowMs - c.at
+            // Some skills replace E with a lit follow-up instead of darkening it.
+            val changed = !c.burst && member != null && member.maxRecasts > 0 &&
+                c.icon != null && s.skillIcon != null && (c.icon xor s.skillIcon).countOneBits() >= 14
+            if (elapsed > 1550 || (key != 0 && key != c.key)) {
+                pendingCast = null
+                if (c.advance) advance()
+            } else if (key == c.key && elapsed >= 0 &&
+                (if (c.burst) !s.burstQReady else !s.skillEReady || changed)) {
+                if (c.shield) shieldUntil = c.at + (member?.shieldMs ?: 0)
+                if (member != null && !c.burst && !c.recast && member.maxRecasts > 0) {
+                    recastKey = key
+                    recastsLeft = member.maxRecasts
+                    recastUntil = c.at + member.recastWindowMs
+                } else if (c.burst && member?.refreshOnBurst == true && recastKey == key) {
+                    recastUntil = c.at + member.recastWindowMs
+                }
+                if (c.advance) advance()
+                pendingCast = null
             }
         }
-
-        // 3. Elemental Burst Q ready (or periodic opportunistic check every 9 ticks) -> unleash immediately!
-        if ((snapshot.burstQReady || combatTick % 9 == 2) && (combatTick - lastBurstTick) >= 6) {
-            lastBurstTick = combatTick
-            return CombatDecision(
-                action = CombatActionType.CAST_BURST_Q,
-                lx = if (edgeHazard) safeStrafeX * 0.5f else 0f,
-                ly = safeCastY,
-                rx = enemyRx,
-                buttonsMask = UhidVirtualGamepad.BTN_Y,
-                holdMs = 180L,
-                detail = "释放元素爆发 Q 清场 [Y]"
-            )
+        val step = team?.rotation?.get(phase)
+        features = encode(s, terrain, key, step, nowMs, aligned)
+        prediction = -1
+        source = "rules"
+        if (!live) return waitFor("战斗信号消失或画面不可用")
+        val pred = if (team != null && team.mode != CombatMode.RULES && model?.inputDim == FEATURE_DIM) {
+            model.predict(features).takeIf { it.actionProbs.all(Float::isFinite) && it.rx.isFinite() }
+        } else null
+        prediction = pred?.actionIndex ?: -1
+        val rule = propose(s, terrain, key, step, nowMs, hurt, aligned)
+        if (team?.mode != CombatMode.ACTIVE || pred == null) return rule
+        // The net may refine a turn or briefly defer a legal offensive cast, never invent a key or duration.
+        if (pred.actionProbs[pred.actionIndex] < .55f) return rule
+        if (rule.action == CombatActionType.APPROACH_TARGET && pred.action == rule.action && pred.ly < -.2f) {
+            source = "model"
+            return rule.copy(ly = pred.ly.coerceIn(-.55f, -.3f))
         }
-
-        // 4. Proactive opening Elemental Skill E on tick 1, ready, OR prolonged-engagement shield break!
-        val shieldBreakDue = combatTick >= 5 && (combatTick % 6 == 0) && snapshot.enemyIndicatorVisible
-        if ((combatTick == 1 || snapshot.skillEReady || shieldBreakDue || combatTick % 7 == 1) && (combatTick - lastSkillTick) >= 4) {
-            lastSkillTick = combatTick
-            return CombatDecision(
-                action = CombatActionType.CAST_SKILL_E,
-                lx = if (edgeHazard) safeStrafeX * 0.5f else 0f,
-                ly = safeCastY,
-                rx = enemyRx,
-                rt = 1f,
-                holdMs = 200L,
-                detail = if (shieldBreakDue) "破盾/挂元素战技 E [RT]" else "释放元素战技 E 产球挂元素/开盾 [RT]"
-            )
+        if (rule.action == CombatActionType.FACE_TARGET && pred.action == rule.action && rule.rx * pred.rx > 0) {
+            source = "model"
+            return rule.copy(rx = (rule.rx * .6f + pred.rx * .4f).coerceIn(-.72f, .72f))
         }
-
-        // 5. Periodic 4-character quick-swap rotation every 11 ticks (~3.2s) across alive teammates
-        if ((combatTick - lastSwapTick) >= 11 && snapshot.partyAliveCount >= 2) {
-            val slot = pickNextAliveSlot(snapshot)
-            if (slot >= 0) {
-                lastSwapTick = combatTick
-                return CombatDecision(
-                    action = CombatActionType.ROTATE_TEAMMATE,
-                    dpad = snapshot.swapKey(slot),
-                    rx = enemyRx,
-                    holdMs = 150L,
-                    detail = "速切循环：切换队友 #${slot + 1} 放技能"
-                )
+        val offensive = rule.action in listOf(CombatActionType.CAST_SKILL_E, CombatActionType.HOLD_SKILL_E,
+            CombatActionType.CAST_BURST_Q, CombatActionType.ATTACK_COMBO)
+        if (offensive && activeFrames >= 2 && nowMs >= shieldUntil) {
+            val m = team.member(key)
+            if (pred.action == CombatActionType.SHIELD_OR_HEAL_SKILL && m != null && m.shieldMs > 0 &&
+                s.skillEReady && nowMs >= eUntil[key] && s.activeHpRatio < .85f) {
+                source = "model"
+                return shieldCast(m)
+            }
+            if (pred.action == CombatActionType.DODGE_IFRAME && nowMs >= dodgeUntil &&
+                terrain.waterAheadRisk < .45f && terrain.dropoffRisk < .3f && terrain.staminaRatio > .2f &&
+                pred.lx.isFinite() && abs(pred.lx) > .3f) {
+                source = "model"
+                return CombatDecision(CombatActionType.DODGE_IFRAME, lx = pred.lx.coerceIn(-.75f, .75f),
+                    buttonsMask = UhidVirtualGamepad.BTN_RB, holdMs = 130, detail = "策略预判侧闪")
             }
         }
-
-        // 6. Rhythmic i-frame dodge every 5th tick (or shoreline pullback if facing water/cliff edge!)
-        if (combatTick % 5 == 0 || (edgeHazard && combatTick % 2 == 0)) {
-            return CombatDecision(
-                action = CombatActionType.DODGE_IFRAME,
-                lx = if (edgeHazard) safeStrafeX else if ((combatTick / 5) % 2 == 0) 0.65f else -0.65f,
-                ly = if (edgeHazard) 0.55f else -0.65f,
-                rx = enemyRx,
-                buttonsMask = UhidVirtualGamepad.BTN_RB,
-                holdMs = 190L,
-                detail = if (edgeHazard) "水边/崖边后撤侧闪防落水 [RB]" else "节奏冲刺闪避走位 [RB]"
-            )
+        if (offensive && modelDeferrals < 2 && (pred.action == CombatActionType.WAIT_OBSERVE ||
+                pred.action == CombatActionType.ATTACK_COMBO && rule.action != pred.action)) {
+            modelDeferrals++
+            source = "model"
+            return if (pred.action == CombatActionType.WAIT_OBSERVE) waitFor("策略等待") else attack()
         }
-
-        // 7. Default: advance toward enemy & execute rapid Normal Attack [B] combo (pulling back at water/cliff edge!)
-        return CombatDecision(
-            action = CombatActionType.ATTACK_COMBO,
-            lx = if (edgeHazard) safeStrafeX else 0f,
-            ly = safeApproachY,
-            rx = enemyRx,
-            buttonsMask = UhidVirtualGamepad.BTN_B,
-            holdMs = 150L,
-            detail = if (edgeHazard) {
-                "水边稳态连击输出 [B] (水险=${String.format(java.util.Locale.US, "%.2f", terrain.waterAheadRisk)})"
-            } else {
-                "普攻连段输出 [B] (敌方位=${String.format(java.util.Locale.US, "%+.2f", snapshot.enemyDirectionHint)})"
-            }
-        )
+        modelDeferrals = 0
+        return rule
     }
 
-    /**
-     * Executes a single [CombatDecision] on the live UHID virtual Xbox controller.
-     */
+    private fun propose(s: ScreenStateSnapshot, t: CombatTerrainContext, key: Int, step: ComboStep?,
+                        now: Long, hurt: Boolean, aligned: Boolean): CombatDecision {
+        val edge = t.waterAheadRisk >= .45f || t.dropoffRisk >= .30f
+        if (pendingKey != 0) return waitFor("等待切人确认")
+        if (now < nextInputAt) return waitFor("等待当前动作结束")
+        fun alive(k: Int) = k == key || s.partySlotKeys.indexOf(k).let { (s.partySlotHpRatios.getOrNull(it) ?: 0f) > .25f }
+        if (s.activeHpRatio < .38f && now >= swapUntil) {
+            val best = s.partySlotHpRatios.indices.filter {
+                s.swapKey(it) in combatKeys && now >= failedSwapUntil[s.swapKey(it)] && s.partySlotKeys.count { k -> k == s.swapKey(it) } == 1 &&
+                    s.partySlotHpRatios[it] > maxOf(.32f, s.activeHpRatio + .08f)
+            }.maxByOrNull { s.partySlotHpRatios[it] }
+            if (best != null) return swap(s.swapKey(best), true)
+        }
+        if (pendingCast != null) return waitFor("等待技能图标变化")
+        val shield = team?.members?.find { it.shieldMs > 0 }
+        val urgent = hurt || s.activeHpRatio < (team?.shieldBelow ?: 0f) ||
+            (key == protectionKey && now < protectionDeadline)
+        val protect = activeFrames >= 2 && shield != null && urgent && now >= failedSwapUntil[shield.key] &&
+            now >= shieldUntil && now >= eUntil[shield.key] && alive(shield.key)
+        if (protect) {
+            if (shield.key != key && now >= swapUntil) return swap(shield.key, false)
+            if (shield.key == key && s.skillEReady) return shieldCast(shield)
+        }
+        if ((hurt || s.activeHpRatio < .3f) && !edge && t.staminaRatio > .2f && now >= dodgeUntil && now >= shieldUntil) {
+            return CombatDecision(CombatActionType.DODGE_IFRAME, lx = if (s.enemyDirectionHint >= 0) -.7f else .7f,
+                buttonsMask = UhidVirtualGamepad.BTN_RB, holdMs = 130, detail = "受击侧闪")
+        }
+        if (!aligned) {
+            val dx = s.targetBarX ?: if (s.threatChevron) s.enemyDirectionHint else 0f
+            if (abs(dx) < .05f || turns >= 6) return waitFor("目标不明确，停止扫视")
+            return CombatDecision(CombatActionType.FACE_TARGET, rx = (dx * .95f + .13f * kotlin.math.sign(dx))
+                .coerceIn(-.72f, .72f), holdMs = 145, detail = "校正朝向 x=$dx")
+        }
+        if (stable < 2) return waitFor("确认目标连续居中")
+        if (step != null && step.minBarY > 0 && (s.targetBarY ?: 0f) < step.minBarY) {
+            // Optional camera-specific gate. A filled red strip is not a metric range sensor.
+            val y = s.targetBarY ?: return waitFor("缺少目标纵坐标")
+            val stalled = approachY?.let { y - it < .008f } == true
+            if (edge || !t.verifiedGround || t.blockedAhead > .35f || t.staminaRatio < .25f ||
+                stalled || approaches >= 3 || key == 0) return waitFor("未进入技能窗口，停止接近")
+            return CombatDecision(CombatActionType.APPROACH_TARGET, ly = -.45f, holdMs = 180,
+                detail = "短步后复核目标 y=$y")
+        }
+        approaches = 0
+        approachY = null
+        if (team == null || key == 0 || step == null) return attack()
+        if (activeFrames < 2) return waitFor("复核当前角色")
+        if (!cycleStarted && now < nextCycleAt) return attack()
+        val member = team.member(step.key)!!
+        if (step.recast) {
+            if (key != step.key || key != recastKey || now >= recastUntil || recastsLeft <= 0) {
+                advance()
+                return waitFor("派生技能窗口已结束")
+            }
+            if (!s.skillEReady) {
+                if (waitingSince < 0) waitingSince = now
+                if (step.optional || now - waitingSince >= 1300) advance()
+                return attack()
+            }
+            return CombatDecision(CombatActionType.CAST_SKILL_E, rt = 1f, holdMs = 100,
+                detail = "${member.name} 派生战技，剩余次数上限 $recastsLeft")
+        }
+        val burst = step.move == ComboMove.Q
+        val normal = step.move == ComboMove.ATTACK
+        val shieldStep = !burst && !normal && member.shieldMs > 0
+        if (!alive(step.key) || now < failedSwapUntil[step.key] || (!normal && now < (if (burst) qUntil else eUntil)[step.key]) ||
+            (shieldStep && now < shieldUntil)) {
+            advance()
+            return attack()
+        }
+        if (key != step.key) {
+            if (now < swapUntil) return waitFor("切人间隔")
+            return swap(step.key, false)
+        }
+        if (normal) {
+            advanceAttack = true
+            return attack()
+        }
+        if (if (burst) !s.burstQReady else !s.skillEReady) {
+            if (waitingSince < 0) waitingSince = now
+            if (step.optional || now - waitingSince >= 1300) {
+                advance()
+                return waitFor("跳过未就绪的技能")
+            }
+            return attack()
+        }
+        if (shieldStep) return shieldCast(member)
+        return when (step.move) {
+            ComboMove.Q -> CombatDecision(CombatActionType.CAST_BURST_Q, buttonsMask = UhidVirtualGamepad.BTN_Y, holdMs = 100)
+            ComboMove.HOLD_E -> CombatDecision(CombatActionType.HOLD_SKILL_E, rt = 1f, holdMs = member.holdMs)
+            else -> CombatDecision(CombatActionType.CAST_SKILL_E, rt = 1f, holdMs = 100)
+        }.copy(detail = "${member.name} · ${step.move}")
+    }
+
+    private fun shieldCast(m: CombatMember) = CombatDecision(CombatActionType.SHIELD_OR_HEAL_SKILL,
+        rt = 1f, holdMs = m.holdMs.takeIf { it > 0 } ?: 100, detail = "${m.name} 防护 E")
+
+    internal fun applied(d: CombatDecision, now: Long) {
+        val step = team?.rotation?.get(phase)
+        val key = previousKey
+        when (d.action) {
+            CombatActionType.FACE_TARGET -> turns++
+            CombatActionType.DODGE_IFRAME -> dodgeUntil = now + 1300
+            CombatActionType.ROTATE_TEAMMATE, CombatActionType.EMERGENCY_SWAP -> {
+                pendingKey = d.dpad
+                if (team != null && (team.member(d.dpad)?.shieldMs ?: 0) > 0 && (previousHp < team.shieldBelow ||
+                        observation.hpDelta < -.045f)) {
+                    protectionKey = d.dpad
+                    protectionDeadline = now + 3000
+                }
+                // Swap cooldown and the timeout for a missing acknowledgement are separate.
+                swapUntil = now + (team?.swapIntervalMs ?: 1100L)
+                swapDeadline = now + 2200
+                recastKey = 0
+                pendingCast = null
+                waitingSince = -1
+            }
+            CombatActionType.APPROACH_TARGET -> {
+                approachY = lastY
+                approaches++
+            }
+            CombatActionType.ATTACK_COMBO -> if (advanceAttack && step != null) {
+                onStepInput(step, now)
+                advance()
+            }
+            CombatActionType.CAST_BURST_Q, CombatActionType.CAST_SKILL_E, CombatActionType.HOLD_SKILL_E,
+            CombatActionType.SHIELD_OR_HEAL_SKILL -> {
+                val member = team?.member(key) ?: return
+                val burst = d.action == CombatActionType.CAST_BURST_Q
+                val shield = d.action == CombatActionType.SHIELD_OR_HEAL_SKILL
+                if (shield) protectionKey = 0
+                val matched = step?.key == key && (!shield || step.move == ComboMove.E || step.move == ComboMove.HOLD_E)
+                val recast = matched && step?.recast == true
+                if (burst) qUntil[key] = now + member.qCooldownMs
+                else if (recast) recastsLeft--
+                else eUntil[key] = now + member.eCooldownMs
+                if (matched) onStepInput(step, now)
+                pendingCast = Cast(key, burst, shield, matched, now, currentIcon, recast)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun onStepInput(step: ComboStep, now: Long) {
+        if (!cycleStarted) {
+            nextCycleAt = now + (team?.cycleMs ?: 0)
+            cycleStarted = true
+        }
+        nextInputAt = now + step.recoveryMs
+    }
+
     suspend fun executeDecision(executor: ShizukuExecutor, decision: CombatDecision) {
-        if (decision.action == CombatActionType.ATTACK_COMBO) {
-            // Crisp 3-hit normal combo burst while steering smoothly toward enemy
-            repeat(3) { hit ->
-                executor.gamepadSetState(
-                    lx = decision.lx,
-                    ly = decision.ly,
-                    rx = decision.rx,
-                    buttonsMask = UhidVirtualGamepad.BTN_B
-                )
-                delay(75L)
-                executor.gamepadSetState(
-                    lx = decision.lx,
-                    ly = decision.ly,
-                    rx = if (hit == 2) 0f else decision.rx * 0.6f,
-                    buttonsMask = 0
-                )
-                if (hit < 2) delay(65L)
+        try {
+            if (decision.action == CombatActionType.WAIT_OBSERVE) {
+                check(executor.gamepadReset())
+            } else {
+                check(executor.gamepadSetState(lx = decision.lx, ly = decision.ly, rx = decision.rx,
+                    rt = decision.rt, dpad = decision.dpad, buttonsMask = decision.buttonsMask))
             }
-            executor.gamepadSetState(lx = 0f, ly = -0.25f, rx = 0f, buttonsMask = 0)
-        } else {
-            executor.gamepadSetState(
-                lx = decision.lx,
-                ly = decision.ly,
-                rx = decision.rx,
-                rt = decision.rt,
-                dpad = decision.dpad,
-                buttonsMask = decision.buttonsMask
-            )
             delay(decision.holdMs)
-            executor.gamepadSetState(lx = 0f, ly = 0f, rx = 0f, rt = 0f, buttonsMask = 0)
+        } finally {
+            withContext(NonCancellable) { check(executor.gamepadReset()) }
         }
+        applied(decision, System.nanoTime() / 1_000_000L)
     }
 
-    private fun pickHealthiestOffFieldSlot(snapshot: ScreenStateSnapshot): Int {
-        val hps = snapshot.partySlotHpRatios
-        var best = -1
-        var bestHp = 0.32f
-        for (i in hps.indices) {
-            if (hps[i] > bestHp && snapshot.swapKey(i) != 0) {
-                bestHp = hps[i]
-                best = i
+    private fun encode(s: ScreenStateSnapshot, t: CombatTerrainContext, key: Int, step: ComboStep?,
+                       now: Long, aligned: Boolean): FloatArray {
+        val f = observation.toFloatArray().copyOf(FEATURE_DIM)
+        fun flag(b: Boolean) = if (b) 1f else 0f
+        fun remaining(end: Long) = ((end - now) / 30000f).coerceIn(0f, 1f)
+        combatKeys.forEachIndexed { i, k ->
+            f[20 + i] = flag(key == k)
+            f[32 + i] = flag(step?.key == k)
+            team?.member(k)?.let { m ->
+                val j = 48 + i * 4
+                f[j] = m.shieldMs / 60000f
+                f[j + 1] = m.holdMs / 1500f
+                f[j + 2] = remaining(eUntil[k])
+                f[j + 3] = remaining(qUntil[k])
             }
         }
-        return best
+        repeat(3) { f[24 + it] = s.swapKey(it) / 7f }
+        f[27] = s.targetBarX ?: 0f
+        f[28] = s.targetBarSpan
+        f[29] = flag(s.targetBarX != null)
+        f[30] = flag(s.threatChevron)
+        f[31] = flag(aligned)
+        f[36] = remaining(shieldUntil)
+        f[37] = flag(pendingKey != 0 || pendingCast != null)
+        f[38] = phase / 32f
+        f[39] = s.targetBarY ?: 0f
+        f[40] = step?.minBarY ?: 0f
+        f[41] = t.blockedAhead
+        f[42] = flag(team != null && key != 0)
+        f[43] = stable.coerceAtMost(3) / 3f
+        if (step != null) f[44 + step.move.ordinal] = 1f
+        return f
     }
 
-    private fun pickNextAliveSlot(snapshot: ScreenStateSnapshot): Int {
-        val hps = snapshot.partySlotHpRatios
-        if (hps.isEmpty()) return -1
-        for (offset in hps.indices) {
-            val idx = (nextSwapIdx + offset) % hps.size
-            if (hps[idx] > 0.25f && snapshot.swapKey(idx) != 0) {
-                nextSwapIdx = (idx + 1) % hps.size
-                return idx
-            }
-        }
-        return -1
-    }
-
-    fun cancelPendingSwap() { castShieldAfterSwap = false }
+    companion object { const val FEATURE_DIM = 64 }
 }

@@ -1,0 +1,74 @@
+package com.teyvat.companion.core.shizuku
+
+import java.io.File
+import kotlinx.serialization.json.Json
+
+/** Per workflow. Never keep recurrent state, open files or unfinished labels across leases. */
+internal class CombatRuntime(
+    replayPath: String, private val session: String, private val camp: String,
+    log: (String) -> Unit
+) {
+    private val dir = File(replayPath).absoluteFile.parentFile!!
+    private val logger = JevCombatReplayLogger(File(dir, "jev_combat_replay.jsonl").path)
+    val specialist: JevCombatSpecialist
+    private var segment = 0
+    private var fighting = false
+    private var lastMs = -1L
+
+    init {
+        val profile = File(dir, "combat_team.json")
+        val team = if (profile.isFile) runCatching {
+            require(profile.length() <= 65536)
+            Json.decodeFromString<CombatTeam>(profile.readText())
+        }.onFailure { log("战斗队伍配置无效，禁用角色专属动作") }.getOrNull() else null
+        val net = if (team != null && team.mode != CombatMode.RULES) runCatching {
+            val file = File(dir, "jev_combat_policy.json")
+            require(file.length() in 1..6000000)
+            JevCombatPolicyNet.fromJson(file.readText()).also {
+                require(it.inputDim == JevCombatSpecialist.FEATURE_DIM)
+            }
+        }.onFailure { log("战斗权重缺失或不兼容，已回退规则") }.getOrNull() else null
+        specialist = JevCombatSpecialist(team, net)
+        log("战斗策略 ${if (net == null) CombatMode.RULES else team?.mode} · ${team?.rotation?.size ?: 0} 步连招")
+        logger.open()
+        if (!logger.isOpen) log("战斗回放无法写入 ${dir.path}")
+    }
+
+    fun observe(active: Boolean, s: ScreenStateSnapshot, now: Long) {
+        if (active && !fighting) {
+            specialist.reset()
+            segment++
+        }
+        if (fighting && !active) {
+            logger.finishEncounter(CombatObservation.fromSnapshot(s, CombatTerrainContext(), -1f, 0),
+                cleared = false, key = s.activeKey())
+            specialist.reset()
+        }
+        fighting = active
+        if (!active) return
+        if (!s.isGamepadReady || s.activeHpRatio <= 0f) {
+            if (s.state == GenshinScreenState.DEATH_REVIVE) {
+                logger.finishEncounter(CombatObservation.fromSnapshot(s.copy(activeHpRatio = 0f),
+                    CombatTerrainContext(), -1f, 0), cleared = false)
+            }
+            interrupt()
+        } else if (!s.combatEngaged) {
+            specialist.cancelPendingSwap()
+        } else if (lastMs >= 0 && now - lastMs > 2500) interrupt()
+    }
+
+    fun record(now: Long, s: ScreenStateSnapshot, d: CombatDecision) {
+        logger.recordStep(session, camp, now, specialist.observation, d, features = specialist.features,
+            encounter = segment, prediction = specialist.prediction, source = specialist.source, key = s.activeKey())
+        lastMs = now
+    }
+
+    fun interrupt() {
+        specialist.cancelPendingSwap()
+        logger.discardPending()
+        lastMs = -1
+        segment++
+    }
+
+    fun close() = logger.close()
+}

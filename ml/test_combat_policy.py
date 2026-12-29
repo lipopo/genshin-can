@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from train_combat_policy import INPUT_DIM, NUM_ACTIONS, load_combat_jsonl, split_by_session, train
+from combat_schema import ACTION_NAMES, V2_ACTION_NAMES
+from train_combat_policy import INPUT_DIM, NUM_ACTIONS, load_combat_jsonl, split_by_session, train, build_sequences
 
 
 def _make_synthetic_combat_jsonl(path: Path, n_sessions: int = 4, steps_per_session: int = 12) -> None:
@@ -31,7 +32,7 @@ def _make_synthetic_combat_jsonl(path: Path, n_sessions: int = 4, steps_per_sess
                 "mono_ms": 1000 + t * 400,
                 "obs": obs,
                 "action_idx": act,
-                "action": "ATTACK_COMBO",
+                "action": ACTION_NAMES[act],
                 "lx": 0.7 if water > 0.5 else 0.0,
                 "ly": 0.25 if water > 0.5 else -0.7,
                 "rx": 0.15,
@@ -49,6 +50,31 @@ def _make_synthetic_combat_jsonl(path: Path, n_sessions: int = 4, steps_per_sess
 
 
 class CombatPolicyTrainerTest(unittest.TestCase):
+    def test_v2_filtered_segments_and_export(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "combat.jsonl"
+            _make_synthetic_combat_jsonl(p)
+            rows = [json.loads(line) for line in p.read_text().splitlines()]
+            for i, row in enumerate(rows):
+                row.update(schema="combat_v2", encounter=i // 6, action_idx=i % len(V2_ACTION_NAMES),
+                           action=V2_ACTION_NAMES[i % len(V2_ACTION_NAMES)], obs=row["obs"] + [i / 100] * 44)
+            rows[1]["overridden"] = True
+            rows[3]["terminated"] = True
+            rows[9]["rx"] = float("nan")
+            rows[10]["obs"][17] = 1
+            rows[11]["action"] = "BAD"
+            p.write_text("\n".join(map(json.dumps, rows)))
+            clean = load_combat_jsonl([p])
+            self.assertEqual(len(clean), len(rows) - 4)
+            windows = build_sequences(clean, 4)[0]
+            for idx in (1, 3, 5):
+                self.assertTrue((windows[idx, :, -1] == windows[idx, -1, -1]).all())
+            args = argparse.Namespace(data=[str(p)], out_dir=td, arch="gru", hidden_dim=48,
+                                      seq_len=4, epochs=1, batch_size=16, lr=.001, val_ratio=.25, seed=42, cpu=True)
+            train(args)
+            net = json.loads((Path(td) / "jev_combat_policy.json").read_text())
+            self.assertEqual((net["input_dim"], net["action_names"]), (64, V2_ACTION_NAMES))
+
     def test_session_split_has_zero_overlap(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "combat.jsonl"

@@ -11,6 +11,7 @@ import uuid
 import zipfile
 
 from data_validator import validate_and_slice
+from combat_schema import load_combat_jsonl
 
 HERE = Path(__file__).resolve().parent
 SOURCES = (
@@ -22,6 +23,7 @@ SOURCES = (
     "train_tiny_cnn_v5.py",
     "train_waypoint.py",
     "train_combat_policy.py",
+    "combat_schema.py",
 )
 
 
@@ -181,6 +183,13 @@ def add_waypoint_labels(archive: zipfile.ZipFile, labels_path: Path) -> dict:
 
 def package(args, path: Path) -> None:
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        if getattr(args, "hud_data", None):
+            if args.backbone or args.resume or args.hud_data.suffix != ".npz":
+                raise ValueError("HUD probe expects just the extracted numerical hud.npz")
+            archive.write(HERE / "requirements.txt", "requirements.txt")
+            archive.write(HERE / "train_hud_probe.py", "train_hud_probe.py")
+            archive.write(args.hud_data, "hud.npz")
+            return
         for name in SOURCES:
             archive.write(HERE / name, name)
         if args.dataset:
@@ -209,17 +218,9 @@ def package(args, path: Path) -> None:
             print(json.dumps({"waypoint_bundle": summary}, ensure_ascii=False))
         if getattr(args, "combat_data", None):
             combat_path = args.combat_data
-            sessions = set()
-            valid = 0
-            with combat_path.open(encoding="utf-8-sig") as src:
-                for line in src:
-                    if not line.strip():
-                        continue
-                    row = json.loads(line)
-                    if row.get("schema") != "combat_v1" or len(row.get("obs", [])) != 20:
-                        raise ValueError("Invalid combat_v1 row in combat dataset")
-                    sessions.add(str(row.get("session", "")))
-                    valid += 1
+            rows = load_combat_jsonl([combat_path])
+            sessions = {row["session"] for row in rows}
+            valid = len(rows)
             if valid < 8 or len(sessions - {""}) < 2:
                 raise ValueError("Combat dataset needs >= 8 valid rows across >= 2 sessions")
             archive.write(combat_path, "combat.jsonl")
@@ -231,6 +232,10 @@ def package(args, path: Path) -> None:
 
 
 def command(args):
+    if getattr(args, "hud_data", None):
+        folder = f"touch_hud_{args.seed}"
+        return (["train_hud_probe.py", "--data", "hud.npz", "--out-dir", f"out/{folder}",
+                 "--epochs", str(args.epochs), "--seed", str(args.seed)], folder, ["latest.pt", "metrics.json"])
     is_combat = bool(getattr(args, "combat_data", None))
     is_waypoint = bool(args.waypoint_labels or args.demo == "waypoint")
     is_vision = bool(args.manifest or args.demo == "vision")
@@ -331,10 +336,11 @@ execute_job(['-c', 'import torch; print(torch.__version__, torch.cuda.get_device
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--hud-data", type=Path, help="Offline touch HUD features from extract_star_swirl.py")
     inputs.add_argument("--dataset", type=Path, help="64D V9 replay JSONL")
     inputs.add_argument("--manifest", type=Path, help="V5 12D visual traversability manifest JSONL")
     inputs.add_argument("--waypoint-labels", type=Path, help="V5 2D visual waypoint labels JSONL")
-    inputs.add_argument("--combat-data", type=Path, help="20D combat_v1 replay JSONL for JevCombatPolicy")
+    inputs.add_argument("--combat-data", type=Path, help="combat_v1 (20D) or combat_v2 (64D) replay JSONL for JevCombatPolicy")
     inputs.add_argument("--demo", choices=("policy", "vision", "waypoint"))
     parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
     parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")
@@ -423,7 +429,10 @@ def main():
                 report = json.loads((out / "metrics.json").read_text(encoding="utf8"))
                 if not all((out / name).stat().st_size > 0 for name in files):
                     raise IOError("Empty result file")
-                print("Best epoch", report["best_epoch"], "results", out)
+                if args.hud_data:
+                    print("HUD held-out scores", report["pooled"], "results", out)
+                else:
+                    print("Best epoch", report["best_epoch"], "results", out)
         finally:
             if not args.session:
                 run("stop", "-s", session)

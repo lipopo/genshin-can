@@ -865,11 +865,14 @@ class ShizukuAutomationTest {
         fillRect(xboxBuf, 0.956f, 0.990f, 0.602f, 0.645f, rgb(245, 245, 245)) // RB pill
         fillRect(xboxBuf, 0.956f, 0.990f, 0.690f, 0.733f, rgb(245, 245, 245)) // RT pill
         fillRect(xboxBuf, 0.885f, 0.925f, 0.805f, 0.875f, rgb(210, 60, 60))   // B button badge
-        fillRect(xboxBuf, 0.62f, 0.76f, 0.22f, 0.26f, rgb(235, 65, 65))       // Crimson enemy HP bar on right
+        fillRect(xboxBuf, 0.62f, 0.76f, 0.22f, 0.229f, rgb(235, 65, 65))       // Crimson enemy HP bar on right
         val xboxSnap = classifier.classifyPixels(xboxBuf, w, h)
         assertEquals(com.teyvat.companion.core.shizuku.GenshinScreenState.OPEN_WORLD_GAMEPAD, xboxSnap.state)
         assertTrue("Expected combat engaged from crimson enemy HP bar", xboxSnap.combatEngaged)
-        assertTrue("Expected positive right enemy direction hint, got ${xboxSnap.enemyDirectionHint}", xboxSnap.enemyDirectionHint > 0.5f)
+        assertTrue("Expected positive right enemy direction hint, got ${xboxSnap.enemyDirectionHint}", xboxSnap.enemyDirectionHint in .35f.. .41f)
+        fillRect(xboxBuf, 0.24f, 0.38f, 0.22f, 0.229f, rgb(235, 65, 65))
+        val flanked = classifier.classifyPixels(xboxBuf, w, h)
+        assertTrue(kotlin.math.abs(flanked.targetBarX!!) > .3f)
     }
 
     @Test
@@ -893,24 +896,20 @@ class ShizukuAutomationTest {
         assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.EMERGENCY_SWAP, d1.action)
         assertEquals(UhidVirtualGamepad.DPAD_RIGHT, d1.dpad)
 
-        // 2. Low HP (48%) + E ready -> Shield/Heal Skill (RT analog trigger = 1f)
+        // Ready icons without a known team or a target do not authorize E/Q.
         val lowHpSnap = critSnap.copy(activeHpRatio = 0.48f, skillEReady = true)
         val d2 = combat.decide(lowHpSnap)
-        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.SHIELD_OR_HEAL_SKILL, d2.action)
-        assertEquals(1f, d2.rt, 0.01f)
-
-        // 3. Healthy + Burst Q ready -> CAST_BURST_Q (BTN_Y)
-        val burstSnap = critSnap.copy(activeHpRatio = 0.88f, burstQReady = true, skillEReady = true)
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.WAIT_OBSERVE, d2.action)
+        assertEquals(0f, d2.rt, 0.01f)
+        val burstSnap = critSnap.copy(activeHpRatio = 0.88f, burstQReady = true, skillEReady = true,
+            targetBarX = .01f, enemyIndicatorVisible = true)
         val d3 = combat.decide(burstSnap)
-        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.CAST_BURST_Q, d3.action)
-        assertEquals(UhidVirtualGamepad.BTN_Y, d3.buttonsMask)
-
-        // 4. Healthy + normal combo -> ATTACK_COMBO (BTN_B + forward ly < 0)
-        val atkSnap = critSnap.copy(activeHpRatio = 0.88f, burstQReady = false, skillEReady = false)
+        assertEquals(0, d3.buttonsMask)
+        val atkSnap = burstSnap.copy(burstQReady = false, skillEReady = false)
         val d4 = combat.decide(atkSnap)
         assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.ATTACK_COMBO, d4.action)
         assertEquals(UhidVirtualGamepad.BTN_B, d4.buttonsMask)
-        assertTrue("Expected forward stick ly < 0, got ${d4.ly}", d4.ly < 0f)
+        assertEquals(0f, d4.ly, .001f)
 
         // 5. WorkflowBrainRouter priority order tests
         val router = com.teyvat.companion.core.shizuku.WorkflowBrainRouter
@@ -946,7 +945,7 @@ class ShizukuAutomationTest {
     }
 
     @Test
-    fun upgradedCombatSpecialistOpensWithSkillAndEmergencySwapsAt35PercentHp() {
+    fun combatSpecialistRespectsCooldownAndDoesNotAssumeShieldAfterEmergencySwap() {
         val combat = com.teyvat.companion.core.shizuku.JevCombatSpecialist()
         val healthySnap = com.teyvat.companion.core.shizuku.ScreenStateSnapshot(
             state = com.teyvat.companion.core.shizuku.GenshinScreenState.OPEN_WORLD_GAMEPAD,
@@ -963,8 +962,8 @@ class ShizukuAutomationTest {
             burstQReady = false
         )
         val open = combat.decide(healthySnap)
-        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.CAST_SKILL_E, open.action)
-        assertEquals(1f, open.rt, 0.01f)
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.WAIT_OBSERVE, open.action)
+        assertEquals(0f, open.rt, 0.01f)
 
         val lowSnap = healthySnap.copy(activeHpRatio = 0.35f)
         val swap = combat.decide(lowSnap)
@@ -972,8 +971,8 @@ class ShizukuAutomationTest {
         assertEquals(UhidVirtualGamepad.DPAD_UP, swap.dpad)
 
         val shieldAfterSwap = combat.decide(healthySnap.copy(activeHpRatio = 0.95f))
-        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.SHIELD_OR_HEAL_SKILL, shieldAfterSwap.action)
-        assertEquals(1f, shieldAfterSwap.rt, 0.01f)
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.WAIT_OBSERVE, shieldAfterSwap.action)
+        assertEquals(0f, shieldAfterSwap.rt, 0.01f)
 
         // CLEAR_CAMP routing: always survives at <30% HP, always engages combat when enemies present,
         // loots when calm, and traverses/patrols otherwise.

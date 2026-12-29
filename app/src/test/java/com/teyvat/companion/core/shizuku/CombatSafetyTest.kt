@@ -151,16 +151,16 @@ class CombatSafetyTest {
 
     @Test fun shorelineHazardPreventsForwardLungeAndLoggerEmitsValidCombatV1Schema() {
         val specialist = JevCombatSpecialist()
-        val engaged = world.copy(combatEngaged = true, enemyIndicatorVisible = true, activeHpRatio = .85f)
+        val engaged = world.copy(combatEngaged = true, enemyIndicatorVisible = true, targetBarX = 0f, activeHpRatio = .85f)
         val waterEdge = CombatTerrainContext(waterAheadRisk = 0.72f, dropoffRisk = 0.05f, staminaRatio = 0.8f)
-        // Consume opening E tick, then verify combat actions pull back (ly > 0) instead of lunging into ocean
+        // Confirm target, then stay stationary at the water edge.
         specialist.decide(engaged, waterEdge)
         var checkedPullback = 0
         repeat(6) {
             val d = specialist.decide(engaged, waterEdge)
             if (d.action == CombatActionType.ATTACK_COMBO || d.action == CombatActionType.DODGE_IFRAME) {
-                assertTrue("Expected backward/lateral restraint near water edge, got ly=${d.ly}", d.ly > 0f)
-                assertTrue("Expected nonzero lateral strafe near water edge, got lx=${d.lx}", kotlin.math.abs(d.lx) >= 0.5f)
+                assertEquals(0f, d.ly, .001f)
+                assertEquals(0f, d.lx, .001f)
                 checkedPullback++
             }
         }

@@ -1,0 +1,21 @@
+{
+  "mode": "RULES",
+  "alignX": 0.16,
+  "shieldBelow": 0.62,
+  "members": [
+    {"key": 1, "name": "示例主输出", "eCooldownMs": 7000, "qCooldownMs": 15000},
+    {"key": 3, "name": "示例长按盾辅", "eCooldownMs": 12000, "qCooldownMs": 18000, "holdMs": 650, "shieldMs": 9000},
+    {"key": 5, "name": "示例副输出", "eCooldownMs": 9000, "qCooldownMs": 15000},
+    {"key": 7, "name": "示例增益辅助", "eCooldownMs": 8000, "qCooldownMs": 16000}
+  ],
+  "rotation": [
+    {"key": 3, "move": "HOLD_E"},
+    {"key": 7, "move": "E"},
+    {"key": 7, "move": "Q"},
+    {"key": 5, "move": "E"},
+    {"key": 1, "move": "Q"},
+    {"key": 1, "move": "E"},
+    {"key": 1, "move": "ATTACK"},
+    {"key": 1, "move": "ATTACK"}
+  ]
+}

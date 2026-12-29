@@ -25,7 +25,8 @@ data class CombatTerrainContext(
     val dropoffRisk: Float = 0f,
     val isSwimming: Boolean = false,
     val blockedAhead: Float = 0f,
-    val staminaRatio: Float = 1f
+    val staminaRatio: Float = 1f,
+    val verifiedGround: Boolean = false
 )
 
 /**
@@ -118,8 +119,7 @@ data class CombatObservation(
 
 /**
  * Pure-Kotlin inference engine for trained Combat Policy candidates (`mlp` or `gru` JSON exported
- * by `ml/train_combat_policy.py`). Runs in < 0.2ms on Android CPU; strictly shadow/experimental
- * until promoted by held-out camp-clear benchmarks.
+ * by `ml/train_combat_policy.py`). Measure on the target device in SHADOW before enabling ACTIVE.
  */
 class JevCombatPolicyNet private constructor(
     val arch: String,
@@ -239,11 +239,15 @@ class JevCombatPolicyNet private constructor(
             CombatActionType.DODGE_IFRAME,
             CombatActionType.SHIELD_OR_HEAL_SKILL,
             CombatActionType.EMERGENCY_SWAP,
-            CombatActionType.ROTATE_TEAMMATE
+            CombatActionType.ROTATE_TEAMMATE,
+            CombatActionType.FACE_TARGET,
+            CombatActionType.HOLD_SKILL_E,
+            CombatActionType.WAIT_OBSERVE,
+            CombatActionType.APPROACH_TARGET
         )
 
         fun actionToIndex(action: CombatActionType): Int =
-            ACTION_ORDER.indexOf(action).takeIf { it >= 0 } ?: 0
+            ACTION_ORDER.indexOf(action).also { require(it >= 0) }
 
         fun fromJson(jsonText: String): JevCombatPolicyNet {
             val root = Json.parseToJsonElement(jsonText).jsonObject
@@ -254,6 +258,27 @@ class JevCombatPolicyNet private constructor(
             val mean = vec(root["mean"]!!.jsonArray)
             val std = vec(root["std"]!!.jsonArray)
             val weights = root["weights"]!!.jsonObject
+            require(arch == "gru" || arch == "mlp")
+            val v2 = inputDim == JevCombatSpecialist.FEATURE_DIM
+            require(root["schema"]?.jsonPrimitive?.content == if (v2) "jev_combat_policy_v2" else "jev_combat_policy_v1")
+            require(v2 || inputDim == CombatObservation.DIM)
+            require(numActions == if (v2) ACTION_ORDER.size else 7)
+            require(root["action_names"]!!.jsonArray.map { it.jsonPrimitive.content } == ACTION_ORDER.take(numActions).map { it.name })
+            require(hiddenDim in 1..256 && mean.size == inputDim && std.size == inputDim && std.all { it > 0f })
+            fun layer(w: String, b: String, rows: Int, cols: Int) {
+                val matrix = weights[w]!!.jsonArray
+                require(matrix.size == rows && matrix.all { it.jsonArray.size == cols } && weights[b]!!.jsonArray.size == rows)
+            }
+            if (arch == "gru") {
+                layer("in_w", "in_b", hiddenDim, inputDim)
+                layer("gru_w_ih", "gru_b_ih", 3 * hiddenDim, hiddenDim)
+                layer("gru_w_hh", "gru_b_hh", 3 * hiddenDim, hiddenDim)
+            } else {
+                layer("fc1_w", "fc1_b", hiddenDim, inputDim)
+                layer("fc2_w", "fc2_b", hiddenDim, hiddenDim)
+            }
+            layer("act_w", "act_b", numActions, hiddenDim)
+            layer("stick_w", "stick_b", 3, hiddenDim)
             return if (arch == "gru") {
                 JevCombatPolicyNet(
                     arch = arch, inputDim = inputDim, hiddenDim = hiddenDim, numActions = numActions,
@@ -278,13 +303,13 @@ class JevCombatPolicyNet private constructor(
             }
         }
 
-        private fun vec(arr: JsonArray): FloatArray = FloatArray(arr.size) { arr[it].jsonPrimitive.float }
+        private fun vec(arr: JsonArray): FloatArray = FloatArray(arr.size) { arr[it].jsonPrimitive.float.also { x -> require(x.isFinite()) } }
         private fun mat(arr: JsonArray): Array<FloatArray> = Array(arr.size) { vec(arr[it].jsonArray) }
     }
 }
 
 /**
- * Independent JSONL combat experience recorder (`/data/local/tmp/jev_combat_replay.jsonl`).
+ * Independent JSONL recorder. CombatRuntime writes beside the workflow replay.
  * Properly aligns `(s_t, a_t, r_t, s_{t+1})` across consecutive combat ticks without ever mixing
  * across sessions or leaking into the 64D navigation replay stream.
  */
@@ -307,11 +332,13 @@ class JevCombatReplayLogger(
         val executed: Boolean,
         val overridden: Boolean,
         val hp: Float,
-        val swimming: Boolean
+        val swimming: Boolean,
+        val encounter: Int, val holdMs: Long, val prediction: Int, val source: String, val key: Int
     )
 
     private var writer: BufferedWriter? = null
     private var pending: Pending? = null
+    val isOpen: Boolean get() = writer != null
     var loggedSteps: Int = 0
         private set
 
@@ -330,12 +357,15 @@ class JevCombatReplayLogger(
         obs: CombatObservation,
         decision: CombatDecision,
         executed: Boolean = true,
-        overridden: Boolean = false
+        overridden: Boolean = false,
+        features: FloatArray = obs.toFloatArray(),
+        encounter: Int = 0, prediction: Int = -1, source: String = "rules", key: Int = 0
     ) {
-        val vec = obs.toFloatArray()
+        val vec = features
+        require(vec.size == CombatObservation.DIM || vec.size == JevCombatSpecialist.FEATURE_DIM)
         pending?.let { prev ->
-            if (prev.sessionId == sessionId && (monoMs - prev.monoMs) in 1L..5_000L) {
-                emit(prev, obs, terminated = false)
+            if (prev.sessionId == sessionId && prev.encounter == encounter && (monoMs - prev.monoMs) in 1L..5_000L) {
+                emit(prev, obs, terminated = false, nextKey = key)
             }
         }
         pending = Pending(
@@ -354,14 +384,15 @@ class JevCombatReplayLogger(
             executed = executed,
             overridden = overridden,
             hp = obs.activeHp,
-            swimming = obs.isSwimming > 0.5f
+            swimming = obs.isSwimming > 0.5f, encounter = encounter, holdMs = decision.holdMs,
+            prediction = prediction, source = source, key = key
         )
     }
 
-    fun finishEncounter(obs: CombatObservation, cleared: Boolean) {
+    fun finishEncounter(obs: CombatObservation, cleared: Boolean, key: Int = 0) {
         val prev = pending ?: return
         pending = null
-        emit(prev, obs, terminated = true, clearedBonus = if (cleared) 2.0f else 0f)
+        emit(prev, obs, terminated = true, clearedBonus = if (cleared) 2.0f else 0f, nextKey = key)
     }
 
     fun discardPending() {
@@ -377,17 +408,21 @@ class JevCombatReplayLogger(
         writer = null
     }
 
-    private fun emit(prev: Pending, next: CombatObservation, terminated: Boolean, clearedBonus: Float = 0f) {
+    private fun emit(prev: Pending, next: CombatObservation, terminated: Boolean, clearedBonus: Float = 0f, nextKey: Int) {
         val w = writer ?: return
-        val hpDelta = next.activeHp - prev.hp
+        val hpDelta = if (prev.obs.size == CombatObservation.DIM || prev.key != 0 && prev.key == nextKey) next.activeHp - prev.hp else 0f
         var reward = clearedBonus + hpDelta * 2.5f
         if (!prev.swimming && next.isSwimming > 0.5f) reward -= 1.5f
         if (next.activeHp <= 0.02f) reward -= 3.0f
-        if (next.enemyIndicator < 0.5f && next.combatEngaged < 0.5f && next.activeHp > 0.10f) reward += 0.5f
         val sb = StringBuilder(512)
-        sb.append("{\"schema\":\"combat_v1\",\"session\":\"").append(escape(prev.sessionId))
+        val schema = if (prev.obs.size == CombatObservation.DIM) "combat_v1" else "combat_v2"
+        sb.append("{\"schema\":\"").append(schema).append("\",\"session\":\"").append(escape(prev.sessionId))
             .append("\",\"camp\":\"").append(escape(prev.camp))
             .append("\",\"mono_ms\":").append(prev.monoMs)
+            .append(",\"encounter\":").append(prev.encounter)
+            .append(",\"hold_ms\":").append(prev.holdMs)
+            .append(",\"prediction\":").append(prev.prediction)
+            .append(",\"source\":\"").append(escape(prev.source)).append("\"")
             .append(",\"obs\":[")
         for (i in prev.obs.indices) {
             if (i > 0) sb.append(',')

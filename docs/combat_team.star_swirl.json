@@ -1,0 +1,35 @@
+{
+  "mode": "RULES",
+  "alignX": 0.16,
+  "swapIntervalMs": 1100,
+  "cycleMs": 18000,
+  "members": [
+    { "key": 1, "name": "薇斯纳", "eCooldownMs": 18000, "qCooldownMs": 15000, "recastWindowMs": 15000, "maxRecasts": 5 },
+    { "key": 3, "name": "沃雅妮莎", "eCooldownMs": 16000, "qCooldownMs": 15000 },
+    { "key": 5, "name": "安娜丝塔夏", "eCooldownMs": 15000, "qCooldownMs": 18000 },
+    { "key": 7, "name": "奥黛塔", "eCooldownMs": 15000, "qCooldownMs": 15000, "recastWindowMs": 6000, "maxRecasts": 1, "refreshOnBurst": true }
+  ],
+  "rotation": [
+    { "key": 5, "move": "E", "recoveryMs": 350 },
+    { "key": 5, "move": "Q", "optional": true, "recoveryMs": 1600 },
+    { "key": 7, "move": "E", "recoveryMs": 320 },
+    { "key": 7, "move": "E", "recast": true, "recoveryMs": 1000 },
+    { "key": 7, "move": "Q", "optional": true, "recoveryMs": 1600 },
+    { "key": 3, "move": "E", "recoveryMs": 500 },
+    { "key": 1, "move": "E", "recoveryMs": 350 },
+    { "key": 1, "move": "E", "recast": true, "recoveryMs": 330 },
+    { "key": 1, "move": "E", "recast": true, "recoveryMs": 330 },
+    { "key": 1, "move": "Q", "optional": true, "recoveryMs": 1600 },
+    { "key": 1, "move": "E", "recast": true, "recoveryMs": 350 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "E", "recast": true, "recoveryMs": 350 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "ATTACK", "recoveryMs": 220 },
+    { "key": 1, "move": "E", "recast": true, "recoveryMs": 350 }
+  ]
+}

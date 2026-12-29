@@ -207,10 +207,6 @@ class AgentWorkflowBrain(
     private val executor = SessionGamepad(executor, leaseManager)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateClassifier = GenshinScreenStateClassifier()
-    private val combatSpecialist = JevCombatSpecialist()
-    private val combatLogger = JevCombatReplayLogger()
-    private var lastCombatHp: Float = -1f
-    private var combatStepCounter: Int = 0
 
     @Volatile
     private var currentLease: ControlLease? = null
@@ -280,12 +276,7 @@ class AgentWorkflowBrain(
         val lease = leaseManager.acquire("AgentWorkflowBrain", "${mission.name}@${System.currentTimeMillis()}")
         currentLease = lease
         stateClassifier.reset()
-        combatSpecialist.reset()
         featureExtractor.reset()
-        combatLogger.discardPending()
-        combatLogger.open()
-        lastCombatHp = -1f
-        combatStepCounter = 0
 
         val initialSteps = buildStepsForMission(mission)
         _snapshot.value = _snapshot.value.copy(
@@ -330,6 +321,90 @@ class AgentWorkflowBrain(
             } finally {
                 executor.finish(lease)
             }
+        }
+    }
+
+    /** Scope UI retries to one workflow and keep the navigation coroutine below JVM method limits. */
+    private inner class WorkflowUi(val mission: AgentMissionType, val gamepadOk: Boolean) {
+        var foodCancelSent = false
+        var touchModeStreak = 0
+        var consecutiveLootTicks = 0
+        var lootCooldownUntilTick = 0
+        var touchSwitchCooldownUntilTick = 0
+
+        suspend fun handle(route: WorkflowBrainRouter.RouteAction, snap: ScreenStateSnapshot, tick: Int): Boolean {
+            when (route) {
+                WorkflowBrainRouter.RouteAction.WAIT_RECONNECT_OR_LOAD -> {
+                    executor.gamepadReset()
+                    _snapshot.value = _snapshot.value.copy(
+                        specialist = ActiveSpecialist.UI_INTERACTION,
+                        statusLine = snap.detail
+                    )
+                    uiSpecialist.handleBlockingState(snap, gamepadOk)
+                }
+
+                WorkflowBrainRouter.RouteAction.HANDLE_BLOCKING_UI -> {
+                    executor.gamepadReset()
+                    _snapshot.value = _snapshot.value.copy(
+                        specialist = ActiveSpecialist.UI_INTERACTION,
+                        statusLine = "自愈：${snap.state.labelZh}"
+                    )
+                    if (mission == AgentMissionType.CLEAR_CAMP && snap.state == GenshinScreenState.DEATH_REVIVE) {
+                        finishWorkflow("队伍全灭，清营中止", MissionOutcome.BLOCKED)
+                        return false
+                    }
+                    if (snap.state == GenshinScreenState.REVIVE_FOOD) {
+                        if (foodCancelSent || !gamepadOk) {
+                            finishWorkflow("复苏食物框未确认关闭，停止输入", MissionOutcome.BLOCKED)
+                            return false
+                        }
+                        foodCancelSent = true
+                    }
+                    val desc = uiSpecialist.handleBlockingState(snap, gamepadOk)
+                    incrementUiRecovery(desc)
+                }
+
+                WorkflowBrainRouter.RouteAction.SWITCH_TOUCH_TO_GAMEPAD -> {
+                    // Strong hysteresis (10 consecutive Touch-mode frames) + 120-tick cooldown after
+                    // touch-ignored physical proof so dimmed climbing/water HUD never traps the Brain in UI loop!
+                    if (tick < touchSwitchCooldownUntilTick && executor.gamepadIsConnected()) {
+                        touchModeStreak = 0
+                        // Treat as active Xbox gamepad (touch already proved disabled) -> skip UI loop
+                        delay(80L)
+                    } else {
+                        touchModeStreak++
+                        if (touchModeStreak >= 10) {
+                            touchModeStreak = 0
+                            if (restoreGamepad()) touchSwitchCooldownUntilTick = tick + 120
+                        } else {
+                            delay(220L)
+                        }
+                    }
+                }
+
+                WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
+                    consecutiveLootTicks++
+                    executor.gamepadReset()
+                    val cnt = _snapshot.value.lootInteractions + 1
+                    _snapshot.value = _snapshot.value.copy(
+                        specialist = ActiveSpecialist.UI_INTERACTION,
+                        lootInteractions = cnt,
+                        statusLine = "自动拾取/交互 [X] (#$cnt)"
+                    )
+                    val desc = uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
+                    logLine("✦ $desc")
+                    // Anti-stuck cooldown: if a prompt persists across 2 consecutive attempts
+                    // (e.g. NPC, cooking stove, bulletin board), cool down auto-loot for 25 ticks so
+                    // traversal NEVER loops spamming [X] in place!
+                    if (consecutiveLootTicks >= 2) {
+                        consecutiveLootTicks = 0
+                        lootCooldownUntilTick = tick + 25
+                        logLine("⏭ 连续交互未消失，暂停自动拾取 25 步继续跑图")
+                    }
+                }
+                else -> error("Unexpected UI route $route")
+            }
+            return true
         }
     }
 
@@ -384,8 +459,7 @@ class AgentWorkflowBrain(
         var waypoints: List<NavPoint> = emptyList()
         var wpIdx = 0
         var lastGpsTick = -99
-        var foodCancelSent = false
-        var touchModeStreak = 0
+        val ui = WorkflowUi(mission, gamepadOk)
         var prevLy = 0f
         var prevRx = 0f
         var prevHeadingRad: Double? = null
@@ -398,6 +472,7 @@ class AgentWorkflowBrain(
             return
         }
         val replayLogger = JevRlReplayLogger(replayPath).also { it.open() }
+        val battle = CombatRuntime(replayPath, lease.leaseId, targetName) { logLine(it) }
 
         // Hardened overland navigation state: GPS stagnation + loop/revisit memory + 3D-CNN wall-follow + stamina gates
         val savedPrior = lastVerifiedPos
@@ -429,9 +504,6 @@ class AgentWorkflowBrain(
         var cachedForeground = true
         var lastForegroundCheckTick = 0
         var consecutiveGateRejects = 0
-        var consecutiveLootTicks = 0
-        var lootCooldownUntilTick = 0
-        var touchSwitchCooldownUntilTick = 0
         var tick = 0
         var finalOutcome = MissionOutcome.TIMEOUT
         val liveMapId = savedPrior?.mapId ?: 2
@@ -447,6 +519,7 @@ class AgentWorkflowBrain(
             stageProfiler.recordNs("Capture", System.nanoTime() - tCap0)
             if (frameBytes == null) {
                 replayLogger.discardPending()
+                battle.interrupt()
                 navigationCore.reset()
                 // P0-7 Fix: immediately neutralize gamepad on capture failure so stale sticks never keep pushing!
                 runCatching { executor.gamepadReset() }
@@ -462,6 +535,7 @@ class AgentWorkflowBrain(
             stageProfiler.recordNs("Decode", System.nanoTime() - tDec0)
             if (bmp == null) {
                 replayLogger.discardPending()
+                battle.interrupt()
                 navigationCore.reset()
                 runCatching { executor.gamepadReset() }
                 delay(350L)
@@ -489,19 +563,19 @@ class AgentWorkflowBrain(
                     snapshot = snap,
                     mission = mission,
                     autoCombatEnabled = _snapshot.value.autoCombatEnabled,
-                    autoLootEnabled = requiredStart == null && recovery == null && _snapshot.value.autoLootEnabled && tick >= lootCooldownUntilTick
+                    autoLootEnabled = !combat.active && requiredStart == null && recovery == null && _snapshot.value.autoLootEnabled && tick >= ui.lootCooldownUntilTick
                 )
 
                 if (mission == AgentMissionType.CLEAR_CAMP) logCampFrame(tick, snap, route)
                 val nearCamp = mission == AgentMissionType.CLEAR_CAMP && hasGps &&
                     tick - lastTrustedFixTick <= 3 && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 45f
                 val enteredCombat = combat.observe(tick, snap, route, nearCamp)
-                if (!snap.isPlayable) combatSpecialist.cancelPendingSwap()
+                battle.observe(combat.active, snap, liveSession.observedMs)
                 // A missed or ambiguous food overlay must never enter a generic B-confirm flow.
-                if (liveSession.awaitingSwapFrame || foodCancelSent) {
+                if (liveSession.awaitingSwapFrame || ui.foodCancelSent) {
                     if (snap.isGamepadReady && snap.activeHpRatio > 0f) {
                         liveSession.awaitingSwapFrame = false
-                        foodCancelSent = false
+                        ui.foodCancelSent = false
                     } else if (snap.state != GenshinScreenState.REVIVE_FOOD) {
                         executor.gamepadReset()
                         finishWorkflow("切人或取消后未确认大世界血条，停止输入", MissionOutcome.BLOCKED)
@@ -516,64 +590,28 @@ class AgentWorkflowBrain(
                     prevLy = 0f
                     prevRx = 0f
                 }
+                if (combat.active && !snap.combatEngaged && snap.isGamepadReady &&
+                    (route == WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP ||
+                        route == WorkflowBrainRouter.RouteAction.IDLE_MONITOR)) {
+                    executor.gamepadReset()
+                    delay(160L)
+                    continue
+                }
                 when (route) {
-                    WorkflowBrainRouter.RouteAction.WAIT_RECONNECT_OR_LOAD -> {
-                        executor.gamepadReset()
-                        _snapshot.value = _snapshot.value.copy(
-                            specialist = ActiveSpecialist.UI_INTERACTION,
-                            statusLine = snap.detail
-                        )
-                        uiSpecialist.handleBlockingState(snap, gamepadOk)
-                    }
-
-                    WorkflowBrainRouter.RouteAction.HANDLE_BLOCKING_UI -> {
-                        executor.gamepadReset()
-                        _snapshot.value = _snapshot.value.copy(
-                            specialist = ActiveSpecialist.UI_INTERACTION,
-                            statusLine = "自愈：${snap.state.labelZh}"
-                        )
-                        if (mission == AgentMissionType.CLEAR_CAMP && snap.state == GenshinScreenState.DEATH_REVIVE) {
-                            finishWorkflow("队伍全灭，清营中止", MissionOutcome.BLOCKED)
-                            return
-                        }
-                        if (snap.state == GenshinScreenState.REVIVE_FOOD) {
-                            if (foodCancelSent || !gamepadOk) {
-                                finishWorkflow("复苏食物框未确认关闭，停止输入", MissionOutcome.BLOCKED)
-                                return
-                            }
-                            foodCancelSent = true
-                        }
-                        val desc = uiSpecialist.handleBlockingState(snap, gamepadOk)
-                        incrementUiRecovery(desc)
-                        // After revive or menu exit, force GPS resync
-                        lastGpsTick = -99
-                        forceNextGlobalSnap = true
-                    }
-
-                    WorkflowBrainRouter.RouteAction.SWITCH_TOUCH_TO_GAMEPAD -> {
-                        // Strong hysteresis (10 consecutive Touch-mode frames) + 120-tick cooldown after
-                        // touch-ignored physical proof so dimmed climbing/water HUD never traps the Brain in UI loop!
-                        if (tick < touchSwitchCooldownUntilTick && executor.gamepadIsConnected()) {
-                            touchModeStreak = 0
-                            // Treat as active Xbox gamepad (touch already proved disabled) -> skip UI loop
-                            delay(80L)
-                        } else {
-                            touchModeStreak++
-                            if (touchModeStreak >= 10) {
-                                touchModeStreak = 0
-                                if (restoreGamepad()) touchSwitchCooldownUntilTick = tick + 120
-                            } else {
-                                delay(220L)
-                            }
+                    WorkflowBrainRouter.RouteAction.WAIT_RECONNECT_OR_LOAD,
+                    WorkflowBrainRouter.RouteAction.HANDLE_BLOCKING_UI,
+                    WorkflowBrainRouter.RouteAction.SWITCH_TOUCH_TO_GAMEPAD,
+                    WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
+                        if (!ui.handle(route, snap, tick)) return
+                        if (route == WorkflowBrainRouter.RouteAction.HANDLE_BLOCKING_UI) {
+                            lastGpsTick = -99
+                            forceNextGlobalSnap = true
                         }
                     }
 
                     WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
                     WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT -> {
                         if (enteredCombat) {
-                            combatSpecialist.reset()
-                            combatLogger.discardPending()
-                            combatStepCounter = 0
                             _snapshot.value = _snapshot.value.copy(combatEncounters = combat.encounters)
                             logLine("⚔ 遇怪切入「战斗专家」(#${combat.encounters}, score=${snap.combatScore})")
                         }
@@ -582,33 +620,14 @@ class AgentWorkflowBrain(
                             isSurvival = route == WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
                             hasGps = hasGps, terrainGrid = terrainGrid, visual3d = visual3d,
                             liveX = liveX, liveY = liveY,
-                            sessionId = lease.leaseId, campName = targetName, monoMs = liveSession.observedMs)
+                            battle = battle, monoMs = liveSession.observedMs)
                     }
 
-                    WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
-                        consecutiveLootTicks++
-                        executor.gamepadReset()
-                        val cnt = _snapshot.value.lootInteractions + 1
-                        _snapshot.value = _snapshot.value.copy(
-                            specialist = ActiveSpecialist.UI_INTERACTION,
-                            lootInteractions = cnt,
-                            statusLine = "自动拾取/交互 [X] (#$cnt)"
-                        )
-                        val desc = uiSpecialist.collectLootInteract(gamepadOk, burstCount = 2)
-                        logLine("✦ $desc")
-                        // Anti-stuck cooldown: if a prompt persists across 2 consecutive attempts
-                        // (e.g. NPC, cooking stove, bulletin board), cool down auto-loot for 25 ticks so
-                        // traversal NEVER loops spamming [X] in place!
-                        if (consecutiveLootTicks >= 2) {
-                            consecutiveLootTicks = 0
-                            lootCooldownUntilTick = tick + 25
-                            logLine("⏭ 连续交互未消失，暂停自动拾取 25 步继续跑图")
-                        }
-                    }
+
 
                     WorkflowBrainRouter.RouteAction.RUN_TRAVERSAL_STEP -> {
-                        touchModeStreak = 0
-                        consecutiveLootTicks = 0
+                        ui.touchModeStreak = 0
+                        ui.consecutiveLootTicks = 0
                         // Loot is only dispatched by COLLECT_LOOT on a fresh interaction prompt.
 
                         // Overland actions require a fresh fix. Other missions retain the six-tick cadence.
@@ -1176,6 +1195,7 @@ class AgentWorkflowBrain(
                 if (!leaseManager.isValid(lease)) return
                 visualSession?.reset()
                 consecutiveGateRejects++
+                battle.interrupt()
                 replayLogger.discardPending()
                 navigationCore.reset()
                 runCatching { executor.gamepadReset() }
@@ -1195,7 +1215,7 @@ class AgentWorkflowBrain(
         } finally {
             // No next observation on interruption. Never fabricate a terminal self-loop.
             replayLogger.close()
-            combatLogger.close()
+            battle.close()
             runCatching { executor.gamepadReset() }
         }
 
@@ -1267,7 +1287,8 @@ class AgentWorkflowBrain(
         rawFeat: GenshinFrameFeatures
     ): Boolean {
         if (confirming && !cleared) {
-            performCampPatrolStep(0, liveX, liveY, targetX, targetY, headingRad, rawFeat)
+            executor.gamepadReset()
+            delay(160L)
             return false
         }
         if (cleared) {
@@ -1347,8 +1368,7 @@ class AgentWorkflowBrain(
         visual3d: TinyVisualTraversabilityNet?,
         liveX: Float,
         liveY: Float,
-        sessionId: String,
-        campName: String,
+        battle: CombatRuntime,
         monoMs: Long
     ) {
         val raw = featureExtractor.extract(bmp)
@@ -1362,12 +1382,12 @@ class AgentWorkflowBrain(
             dropoffRisk = raw.lowerDropoffRisk,
             isSwimming = raw.isSwimming,
             blockedAhead = 1f - raw.clearCenter,
-            staminaRatio = raw.staminaRatio
+            staminaRatio = raw.staminaRatio,
+            verifiedGround = pred3d != null && pred3d.groundWalkable > .65f && raw.isOpenWorld &&
+                !raw.isClimbing && !raw.isDiving && !raw.isGliding && !raw.isAirborne
         )
-        combatStepCounter++
-        val obs = CombatObservation.fromSnapshot(snap, terrainCtx, lastCombatHp, combatStepCounter)
-        lastCombatHp = snap.activeHpRatio
         if (raw.isSwimming) {
+            battle.interrupt()
             val shoreRad = if (hasGps) terrainGrid?.bearingToNearestDryLand(liveX, liveY) else null
             val rel = if (shoreRad != null) shoreRad - headingRad else 0.0
             _snapshot.value = _snapshot.value.copy(
@@ -1382,13 +1402,10 @@ class AgentWorkflowBrain(
                 holdMs = 520L,
                 detail = "战斗落水游回岸边"
             )
-            executor.gamepadSetState(lx = swimDecision.lx, ly = swimDecision.ly, rx = swimDecision.rx)
-            combatLogger.recordStep(sessionId, campName, monoMs, obs, swimDecision, executed = true, overridden = true)
-            delay(520L)
-            executor.gamepadReset()
+            battle.specialist.executeDecision(executor, swimDecision)
             return
         }
-        val decision = combatSpecialist.decide(snap, terrainCtx)
+        val decision = battle.specialist.decide(snap, terrainCtx, monoMs)
         _snapshot.value = _snapshot.value.copy(
             specialist = ActiveSpecialist.COMBAT,
             statusLine = if (isSurvival) {
@@ -1399,8 +1416,8 @@ class AgentWorkflowBrain(
             jevTelemetry = decision.detail
         )
         android.util.Log.i("TeyvatBrain", "combat=${decision.action} dpad=${decision.dpad} water=${String.format(Locale.US, "%.2f", terrainCtx.waterAheadRisk)}")
-        combatSpecialist.executeDecision(executor, decision)
-        combatLogger.recordStep(sessionId, campName, monoMs, obs, decision, executed = true, overridden = false)
+        battle.specialist.executeDecision(executor, decision)
+        battle.record(monoMs, snap, decision)
     }
 
     private suspend fun performCampPatrolStep(

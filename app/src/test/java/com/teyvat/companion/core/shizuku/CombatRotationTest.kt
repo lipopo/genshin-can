@@ -1,0 +1,248 @@
+package com.teyvat.companion.core.shizuku
+
+import com.teyvat.companion.core.shizuku.CombatActionType.*
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+
+class CombatRotationTest {
+    private val members = combatKeys.map { k ->
+        CombatMember(k, "slot$k", 6000, 12000, if (k == 3) 680 else 0, if (k == 3) 4800 else 0)
+    }
+    private val team = CombatTeam(members, listOf(
+        ComboStep(1, ComboMove.E), ComboStep(1, ComboMove.Q),
+        ComboStep(3, ComboMove.HOLD_E), ComboStep(5, ComboMove.ATTACK)))
+    private val target = ScreenStateSnapshot(GenshinScreenState.OPEN_WORLD_GAMEPAD, .96f,
+        GenshinControlMode.XBOX_GAMEPAD, combatEngaged = true, enemyIndicatorVisible = true,
+        targetBarX = .02f, skillEReady = true, burstQReady = true, partySlotKeys = intArrayOf(3,5,7),
+        partySlotHpRatios = floatArrayOf(.93f,.7f,.6f))
+
+    @Test fun alignmentThenShortSkillThenBurstThenVerifiedSwapAndLongShield() {
+        val p = JevCombatSpecialist(team)
+        fun step(ms: Long, snap: ScreenStateSnapshot = target) =
+            p.decide(snap, nowMs = ms).also { p.applied(it, ms) }
+        assertEquals(FACE_TARGET, step(100, target.copy(targetBarX = .6f)).action)
+        assertEquals(WAIT_OBSERVE, step(300).action)
+        val tap = step(600)
+        assertEquals(CAST_SKILL_E, tap.action)
+        assertEquals(100L, tap.holdMs)
+        assertEquals(WAIT_OBSERVE, step(950).action)
+        assertEquals(CAST_BURST_Q, step(1200, target.copy(skillEReady = false)).action)
+        val swap = step(1500, target.copy(burstQReady = false))
+        assertEquals(ROTATE_TEAMMATE, swap.action)
+        assertEquals(3, swap.dpad)
+        assertEquals(WAIT_OBSERVE, step(1700).action)
+        val slot3 = target.copy(partySlotKeys = intArrayOf(1,5,7), activeHpRatio = .71f)
+        assertEquals(WAIT_OBSERVE, step(1900, slot3).action)
+        assertEquals(0f, p.observation.hpDelta, .001f)
+        val shield = step(2200, slot3)
+        assertEquals(SHIELD_OR_HEAL_SKILL, shield.action)
+        assertEquals(680L, shield.holdMs)
+        assertEquals(5, step(3100, slot3.copy(skillEReady = false)).dpad)
+        assertTrue(p.features[36] > 0f)
+        assertEquals(WAIT_OBSERVE, step(4000, slot3).action)
+    }
+
+    @Test fun defensiveSwapPreservesReasonEvenWhenNewCharacterHealthy() {
+        val p = JevCombatSpecialist(team)
+        val low = target.copy(activeHpRatio = .48f, targetBarX = .6f)
+        p.decide(low, nowMs = 0)
+        val swap = p.decide(low, nowMs = 300)
+        assertEquals(3, swap.dpad)
+        p.applied(swap, 300)
+        val next = target.copy(partySlotKeys = intArrayOf(1,5,7), targetBarX = .6f)
+        assertEquals(WAIT_OBSERVE, p.decide(next, nowMs = 600).action)
+        assertEquals(SHIELD_OR_HEAL_SKILL, p.decide(next, nowMs = 900).action)
+    }
+
+    @Test fun noBlindCastOnMissingSlotsLostTargetCooldownOrFailedSwap() {
+        val p = JevCombatSpecialist(team)
+        val ambiguous = target.copy(partySlotKeys = intArrayOf(3,3,7))
+        repeat(4) { assertEquals(0f, p.decide(ambiguous, nowMs = it * 200L).rt, .001f) }
+        p.decide(target, nowMs = 900)
+        assertEquals(ATTACK_COMBO, p.decide(target.copy(skillEReady = false), nowMs = 1200).action)
+        val low = target.copy(activeHpRatio = .21f)
+        val swap = p.decide(low, nowMs = 1500)
+        p.applied(swap, 1500)
+        assertEquals(WAIT_OBSERVE, p.decide(target, nowMs = 1900).action)
+        assertEquals(0f, p.decide(target, nowMs = 3800).rt, .001f)
+        val lost = target.copy(combatEngaged = false, enemyIndicatorVisible = false, targetBarX = null)
+        repeat(6) {
+            val d = p.decide(lost, nowMs = 4000L + it * 200)
+            assertEquals(WAIT_OBSERVE, d.action)
+            assertEquals(0f, d.rx, .001f)
+            assertEquals(0, d.buttonsMask)
+        }
+    }
+
+    @Test fun nonShieldHoldAndInterruptedLock() {
+        val p = JevCombatSpecialist(CombatTeam(members.map { it.copy(shieldMs = 0) },
+            listOf(ComboStep(3, ComboMove.HOLD_E))))
+        val s = target.copy(partySlotKeys = intArrayOf(1,5,7))
+        p.decide(s)
+        p.cancelPendingSwap()
+        assertEquals(WAIT_OBSERVE, p.decide(s).action)
+        val d = p.decide(s)
+        assertEquals(HOLD_SKILL_E, d.action)
+        assertEquals(680L, d.holdMs)
+        assertEquals(1f, d.rt, .001f)
+    }
+
+    @Test fun optionalApproachStopsOnHazardOrNoProgressAndRechecksBeforeCast() {
+        val p = JevCombatSpecialist(team.copy(rotation = listOf(ComboStep(1, ComboMove.E, minBarY = .40f))))
+        val safe = CombatTerrainContext(verifiedGround = true)
+        val far = target.copy(targetBarY = .34f)
+        p.decide(far, safe)
+        assertEquals(WAIT_OBSERVE, p.decide(far, safe.copy(waterAheadRisk = .75f)).action)
+        assertEquals(WAIT_OBSERVE, p.decide(far, safe.copy(verifiedGround = false)).action)
+        val move = p.decide(far, safe)
+        assertEquals(APPROACH_TARGET, move.action)
+        p.applied(move, System.nanoTime() / 1_000_000L)
+        assertEquals(WAIT_OBSERVE, p.decide(far, safe).action)
+        assertEquals(CAST_SKILL_E, p.decide(far.copy(targetBarY = .405f), safe).action)
+    }
+
+    private val followTeam = CombatTeam(
+        members.map { if (it.key == 1) it.copy(recastWindowMs = 6000, maxRecasts = 1) else it },
+        listOf(ComboStep(1, ComboMove.E, recoveryMs = 450), ComboStep(1, ComboMove.E, recast = true),
+            ComboStep(1, ComboMove.Q, optional = true), ComboStep(5, ComboMove.ATTACK)),
+        cycleMs = 18000
+    )
+
+    @Test fun confirmedGlyphChangeAllowsOneFollowUpInsideBaseCooldown() {
+        val p = JevCombatSpecialist(followTeam)
+        val base = target.copy(skillIcon = 65535L)
+        val transformed = base.copy(skillIcon = 65535L shl 24)
+        p.decide(base, nowMs = 10)
+        val e = p.decide(base, nowMs = 200)
+        p.applied(e, 200)
+        assertEquals(WAIT_OBSERVE, p.decide(transformed, nowMs = 400).action)
+        val follow = p.decide(transformed, nowMs = 700)
+        assertEquals(CAST_SKILL_E, follow.action)
+        assertTrue(follow.detail.contains("派生"))
+        p.applied(follow, 700)
+        val cold = transformed.copy(skillEReady = false, burstQReady = false)
+        assertEquals(WAIT_OBSERVE, p.decide(cold, nowMs = 950).action)
+        assertEquals(5, p.decide(cold, nowMs = 1200).dpad)
+    }
+
+    @Test fun noUnconfirmedOrExpiredFollowUpOrUnboundedLoop() {
+        val p = JevCombatSpecialist(followTeam)
+        p.decide(target, nowMs = 1)
+        p.applied(p.decide(target, nowMs = 100), 100)
+        assertEquals(WAIT_OBSERVE, p.decide(target, nowMs = 900).action)
+        assertEquals(0f, p.decide(target, nowMs = 1800).rt, .001f)
+        assertTrue(runCatching { followTeam.copy(rotation = listOf(ComboStep(1, ComboMove.E, recast = true))) }.isFailure)
+        val short = JevCombatSpecialist(followTeam.copy(members = followTeam.members.map {
+            if (it.key == 1) it.copy(recastWindowMs = 800) else it
+        }))
+        short.decide(target, nowMs = 1)
+        short.applied(short.decide(target, nowMs = 100), 100)
+        short.decide(target.copy(skillEReady = false), nowMs = 250)
+        assertEquals(0f, short.decide(target, nowMs = 950).rt, .001f)
+    }
+
+    @Test fun bossBarDoesNotGiveTargetDirection() {
+        val p = JevCombatSpecialist(team)
+        val boss = target.copy(bossBarVisible = true, targetBarX = null)
+        repeat(4) { assertEquals(WAIT_OBSERVE, p.decide(boss).action) }
+        val classifier = GenshinScreenStateClassifier()
+        val frame = IntArray(1280*800)
+        for (y in 70..76) for (x in 443..835) frame[y * 1280 + x] = 0xfffb5656.toInt()
+        assertTrue(classifier.hasBossBar(frame, 1280, 800))
+        frame.fill(0xfffb5656.toInt())
+        assertFalse(classifier.hasBossBar(frame, 1280, 800))
+    }
+
+    @Test fun starSwirlProfileExecutesInOrderWithoutResettingBaseCooldownOnRecast() {
+        val name = "docs/combat_team.star_swirl.json"
+        val file = listOf(File(name), File("..", name)).first { it.isFile }
+        val profile = Json.decodeFromString<CombatTeam>(file.readText())
+        val p = JevCombatSpecialist(profile)
+        val casts = mutableListOf<String>()
+        var active = 1
+        var now = 100L
+        var icon = 0xffffL
+        var qUsed = false
+        var attacks = 0
+        for (tick in 1..100) {
+            val snap = target.copy(partySlotKeys = combatKeys.filterNot { it == active }.toIntArray(),
+                skillIcon = icon, burstQReady = !qUsed)
+            val d = p.decide(snap, nowMs = now)
+            p.applied(d, now)
+            when (d.action) {
+                ROTATE_TEAMMATE -> { active = d.dpad; qUsed = false }
+                CAST_BURST_Q -> { casts.add("$active-Q"); qUsed = true }
+                CAST_SKILL_E -> {
+                    casts.add("$active-E")
+                    icon = icon xor 0xffffffffL
+                }
+                ATTACK_COMBO -> attacks++
+                WAIT_OBSERVE -> Unit
+                else -> fail("Unexpected $d")
+            }
+            if (casts.size == 13) break
+            now += 400
+        }
+        assertEquals(listOf("5-E", "5-Q", "7-E", "7-E", "7-Q", "3-E",
+            "1-E", "1-E", "1-E", "1-Q", "1-E", "1-E", "1-E"), casts)
+        assertEquals(8, attacks)
+    }
+
+    private fun fixedModel(action: CombatActionType): String {
+        val names = JevCombatPolicyNet.ACTION_ORDER
+        val bias = names.map { if (it == action) 12 else 0 }
+        val zeros = List(64) { 0 }
+        return """{"schema":"jev_combat_policy_v2","arch":"mlp","hidden_dim":1,"input_dim":64,
+            "num_actions":${names.size},"action_names":[${names.joinToString { "\"${it.name}\"" }}],
+            "mean":$zeros,"std":${List(64) { 1 }},"weights":{
+            "fc1_w":[$zeros],"fc1_b":[0],"fc2_w":[[0]],"fc2_b":[0],
+            "act_w":${List(names.size) { listOf(0) }},"act_b":$bias,
+            "stick_w":[[0],[0],[0]],"stick_b":[0,0,0]}}"""
+    }
+
+    @Test fun activeModelCanDeferButCannotBypassOrderAndShadowDoesNotAct() {
+        val json = fixedModel(WAIT_OBSERVE)
+        val active = JevCombatSpecialist(team.copy(mode = CombatMode.ACTIVE), JevCombatPolicyNet.fromJson(json))
+        active.decide(target)
+        repeat(2) {
+            assertEquals(WAIT_OBSERVE, active.decide(target).action)
+            assertEquals("model", active.source)
+        }
+        assertEquals(CAST_SKILL_E, active.decide(target).action)
+        val shadow = JevCombatSpecialist(team.copy(mode = CombatMode.SHADOW), JevCombatPolicyNet.fromJson(json))
+        shadow.decide(target)
+        assertEquals(CAST_SKILL_E, shadow.decide(target).action)
+        assertEquals(JevCombatPolicyNet.actionToIndex(WAIT_OBSERVE), shadow.prediction)
+        val unsafe = JevCombatSpecialist(team.copy(mode = CombatMode.ACTIVE),
+            JevCombatPolicyNet.fromJson(fixedModel(CAST_BURST_Q)))
+        unsafe.decide(target)
+        assertEquals(CAST_SKILL_E, unsafe.decide(target).action)
+        assertEquals(FACE_TARGET, unsafe.decide(target.copy(targetBarX = .5f)).action)
+        assertTrue(runCatching { JevCombatPolicyNet.fromJson(json.replace("FACE_TARGET", "UNKNOWN")) }.isFailure)
+    }
+
+    @Test fun encounterTerminalAndReplaySchema() {
+        val dir = java.nio.file.Files.createTempDirectory("combat").toFile()
+        try {
+            File(dir, "combat_team.json").writeText(Json.encodeToString(CombatTeam.serializer(), team))
+            val runtime = CombatRuntime(File(dir, "nav.jsonl").path, "s", "camp") {}
+            runtime.observe(true, target, 1)
+            for (ms in listOf(1L, 300L)) {
+                val d = runtime.specialist.decide(target, nowMs = ms)
+                runtime.record(ms, target, d)
+            }
+            runtime.observe(false, target.copy(combatEngaged = false), 1800)
+            runtime.close()
+            val rows = File(dir, "jev_combat_replay.jsonl").readLines().map { Json.parseToJsonElement(it).jsonObject }
+            assertEquals(2, rows.size)
+            assertEquals("combat_v2", rows.last()["schema"]!!.jsonPrimitive.content)
+            assertEquals(64, rows.last()["obs"]!!.jsonArray.size)
+            assertTrue(rows.last()["terminated"]!!.jsonPrimitive.boolean)
+            assertEquals("CAST_SKILL_E", rows.last()["action"]!!.jsonPrimitive.content)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}
