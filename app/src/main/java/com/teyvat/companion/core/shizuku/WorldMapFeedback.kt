@@ -132,13 +132,16 @@ internal class WorldMapController(private val goal: NavPoint, private val smallW
                 return null
             }
         }
-        val mag = when {
+        val baseMag = when {
             dist > 160f -> 1f
             dist > 52f -> .78f
             smallWaypoint && dist <= 14f -> .34f
             else -> .52f
         }
-        val ms = (dist * .84f / (mag*speed)).roundToLong().coerceIn(45L, 460L)
+        // If a low-magnitude micro-nudge fell inside the map joystick deadzone, escalate gently on retry.
+        val mag = if (stalled > 0) (baseMag + stalled * .08f).coerceAtMost(.56f) else baseMag
+        val baseMs = (dist * .84f / (mag*speed)).roundToLong().coerceIn(45L, 460L)
+        val ms = if (stalled > 0) maxOf(baseMs, 50L + stalled * 10L) else baseMs
         previous = fix
         return PanPulse(dx/dist*mag,dy/dist*mag,ms).also { pulse = it }
     }

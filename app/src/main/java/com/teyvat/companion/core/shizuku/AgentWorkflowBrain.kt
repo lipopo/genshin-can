@@ -128,7 +128,11 @@ object WorkflowBrainRouter {
         }
 
         // 4. Global Survival Priority (P0-4 Fix, independent of mission type):
-        //    Critically low HP (< 30%) while in active combat MUST NEVER stop to pick up loot!
+        //    Freeze break-free prompt MUST immediately enter combat specialist to mash [A],
+        //    and critically low HP (< 30%) while in active combat MUST NEVER stop to pick up loot!
+        if (snapshot.breakFreePrompt) {
+            return RouteAction.ENGAGE_COMBAT
+        }
         if (snapshot.combatEngaged && snapshot.activeHpRatio < 0.30f) {
             return if (mission == AgentMissionType.SMART_NAVIGATE && !snapshot.lootInteractPrompt) {
                 RouteAction.RUN_TRAVERSAL_STEP
@@ -150,7 +154,9 @@ object WorkflowBrainRouter {
             AgentMissionType.SMART_NAVIGATE -> autoCombatEnabled && snapshot.activeHpRatio >= 0.30f
             else -> false
         }
-        if (snapshot.combatEngaged && allowCombatNow) {
+        val activeTargetVisible = mission == AgentMissionType.CLEAR_CAMP &&
+            (snapshot.enemyLevelX != null || snapshot.targetBarX != null || snapshot.threatChevron)
+        if ((snapshot.combatEngaged || activeTargetVisible) && allowCombatNow) {
             return RouteAction.ENGAGE_COMBAT
         }
 
@@ -504,6 +510,7 @@ class AgentWorkflowBrain(
         var cachedForeground = true
         var lastForegroundCheckTick = 0
         var consecutiveGateRejects = 0
+        var swapDeathGrace = 0
         var tick = 0
         var finalOutcome = MissionOutcome.TIMEOUT
         val liveMapId = savedPrior?.mapId ?: 2
@@ -548,9 +555,14 @@ class AgentWorkflowBrain(
                 }
                 val tCls0 = System.nanoTime()
                 val observed = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
-                val snap = if (mission == AgentMissionType.CLEAR_CAMP && observed.enemyLevelX != null &&
-                    observed.isGamepadReady && hasGps && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 60f)
-                    observed.copy(combatEngaged = true) else observed
+                val hasDirectCombatCue = observed.breakFreePrompt ||
+                    (mission == AgentMissionType.CLEAR_CAMP && observed.isGamepadReady &&
+                        (observed.enemyLevelX != null || observed.targetBarX != null ||
+                            (combat.active && (observed.threatChevron ||
+                                observed.enemyIndicatorVisible || observed.combatScore >= 0.35f))))
+                val snap = if (hasDirectCombatCue && !observed.combatEngaged) {
+                    observed.copy(combatEngaged = true, combatScore = maxOf(observed.combatScore, 0.50f))
+                } else observed
                 stageProfiler.recordNs("Classify", System.nanoTime() - tCls0)
                 liveSession.snapshot = snap
                 liveSession.navigation = snap.isPlayable
@@ -582,16 +594,27 @@ class AgentWorkflowBrain(
                         hasGps = true
                         lastTrustedFixTick = tick
                     }
+                    // Cold atlas warmup on tick 1 can take >1s; grab a fresh frame instead of sending a stale observation to ActionGate.
+                    if (System.nanoTime() / 1_000_000L - liveSession.observedMs >= 800L) {
+                        continue
+                    }
                 }
                 val nearCamp = mission == AgentMissionType.CLEAR_CAMP && hasGps &&
                     tick - lastTrustedFixTick <= 3 && NavPoint(liveX, liveY).distanceTo(NavPoint(targetX, targetY)) <= 45f
                 val enteredCombat = combat.observe(tick, snap, route, nearCamp)
                 battle.observe(combat.active, snap, liveSession.observedMs)
                 // A missed or ambiguous food overlay must never enter a generic B-confirm flow.
+                // Allow a brief 2-frame grace when a character hits 0 HP mid-swap in open world while
+                // Genshin automatically brings in the next living teammate.
                 if (liveSession.awaitingSwapFrame || ui.foodCancelSent) {
                     if (snap.isGamepadReady && snap.activeHpRatio > 0f) {
                         liveSession.awaitingSwapFrame = false
                         ui.foodCancelSent = false
+                        swapDeathGrace = 0
+                    } else if (liveSession.awaitingSwapFrame && !ui.foodCancelSent &&
+                        snap.isGamepadReady && snap.activeHpRatio <= 0f && ++swapDeathGrace <= 2) {
+                        delay(260L)
+                        continue
                     } else if (snap.state != GenshinScreenState.REVIVE_FOOD) {
                         executor.gamepadReset()
                         finishWorkflow("切人或取消后未确认大世界血条，停止输入", MissionOutcome.BLOCKED)

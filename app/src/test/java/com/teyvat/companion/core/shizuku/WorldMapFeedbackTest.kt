@@ -23,6 +23,10 @@ class WorldMapFeedbackTest {
         val waypoint = WorldMapController(goal, smallWaypoint = true)
         val correction = requireNotNull(waypoint.next(missed))
         assertTrue(correction.lx in 0f.. .34f && correction.ly < 0f)
+        // If the first micro-nudge falls in the deadzone (no movement), the next pulse escalates.
+        val escalated = requireNotNull(waypoint.next(missed))
+        assertTrue(kotlin.math.hypot(escalated.lx, escalated.ly) > kotlin.math.hypot(correction.lx, correction.ly) + .05f)
+        assertTrue(escalated.ms > correction.ms)
         assertNull(waypoint.next(MapFix(NavPoint(780f, 356f), .4949f, .78f)))
         assertFalse(waypoint.blocked)
         assertNull(WorldMapController(goal).next(missed))

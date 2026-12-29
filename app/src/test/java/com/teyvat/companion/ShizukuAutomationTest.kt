@@ -904,7 +904,9 @@ class ShizukuAutomationTest {
         val burstSnap = critSnap.copy(activeHpRatio = 0.88f, burstQReady = true, skillEReady = true,
             targetBarX = .01f, enemyIndicatorVisible = true)
         val d3 = combat.decide(burstSnap)
-        assertEquals(0, d3.buttonsMask)
+        assertEquals(0, d3.buttonsMask and UhidVirtualGamepad.BTN_Y)
+        assertEquals(0f, d3.rt, 0.01f)
+        assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.ATTACK_COMBO, d3.action)
         val atkSnap = burstSnap.copy(burstQReady = false, skillEReady = false)
         val d4 = combat.decide(atkSnap)
         assertEquals(com.teyvat.companion.core.shizuku.CombatActionType.ATTACK_COMBO, d4.action)
