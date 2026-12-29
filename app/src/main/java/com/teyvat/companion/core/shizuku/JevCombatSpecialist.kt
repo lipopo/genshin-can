@@ -67,6 +67,8 @@ class JevCombatSpecialist(
     private var shieldUntil = 0L
     private var swapUntil = 0L
     private var dodgeUntil = 0L
+    private var probeAttackUntil = 0L
+    private var noBarFrames = 0
     private var pendingKey = 0
     private var protectionKey = 0
     private var protectionDeadline = 0L
@@ -77,6 +79,8 @@ class JevCombatSpecialist(
     private var waitingSince = -1L
     private var lastX: Float? = null
     private var lastY: Float? = null
+    private var lastAlignedMs = -1L
+    private var barFlickerGraceUsed = false
     private var approachY: Float? = null
     private var approaches = 0
     private var advanceAttack = false
@@ -86,6 +90,7 @@ class JevCombatSpecialist(
     private var lastMs = -1L
     private var tick = 0
     private var turns = 0
+    private var scanCooldownTicks = 0
     private var modelDeferrals = 0
     internal lateinit var observation: CombatObservation
         private set
@@ -106,6 +111,11 @@ class JevCombatSpecialist(
         lastMs = -1
     }
 
+    fun isInBurstCinematic(nowMs: Long): Boolean {
+        val c = pendingCast ?: return false
+        return c.burst && nowMs - c.at in 0L..2500L
+    }
+
     fun cancelPendingSwap() {
         pendingKey = 0
         protectionKey = 0
@@ -115,12 +125,16 @@ class JevCombatSpecialist(
         recastsLeft = 0
         lastX = null
         lastY = null
+        lastAlignedMs = -1L
+        barFlickerGraceUsed = false
         approachY = null
         approaches = 0
         previousKey = 0
         previousHp = -1f
         stable = 0
         turns = 0
+        scanCooldownTicks = 0
+        noBarFrames = 0
         waitingSince = -1
         modelDeferrals = 0
         model?.reset()
@@ -148,8 +162,16 @@ class JevCombatSpecialist(
         val key = s.activeKey()
         currentIcon = s.skillIcon
         if (key != 0 && key != recastKey) recastKey = 0
-        if (lastMs >= 0 && nowMs - lastMs !in 0..2500) cancelPendingSwap()
+        if (lastMs >= 0 && nowMs - lastMs !in 0..2800 && !isInBurstCinematic(nowMs)) cancelPendingSwap()
         lastMs = nowMs
+        val burstCinematic = !s.isGamepadReady && s.state == GenshinScreenState.UNKNOWN && isInBurstCinematic(nowMs)
+        if (burstCinematic) {
+            observation = CombatObservation.fromSnapshot(s, terrain, -1f, ++tick)
+            features = encode(s, terrain, previousKey, team?.rotation?.get(phase), nowMs, false)
+            prediction = -1
+            source = "rules"
+            return waitFor("等待元素爆发动画结束")
+        }
         val same = key != 0 && key == previousKey
         activeFrames = if (same) activeFrames + 1 else if (key != 0) 1 else 0
         observation = CombatObservation.fromSnapshot(s, terrain, if (same) previousHp else -1f, ++tick)
@@ -160,12 +182,18 @@ class JevCombatSpecialist(
         val x = s.targetBarX
         val aligned = x != null && abs(x) <= (team?.alignX ?: .16f)
         stable = if (aligned) {
-            if (lastX != null && abs(x!! - lastX!!) <= .12f &&
-                abs((s.targetBarY ?: 0f) - (lastY ?: 0f)) <= .08f) stable + 1 else 1
+            if (lastX != null && abs(x!! - lastX!!) <= .16f &&
+                abs((s.targetBarY ?: 0f) - (lastY ?: 0f)) <= .12f) stable + 1 else 1
         } else 0
         lastX = x
         lastY = s.targetBarY
-        if (aligned) turns = 0
+        if (aligned) {
+            turns = 0
+            scanCooldownTicks = 0
+            noBarFrames = 0
+            lastAlignedMs = nowMs
+            barFlickerGraceUsed = false
+        }
         val live = s.isGamepadReady && s.confidence >= .45f && s.combatEngaged &&
             s.activeHpRatio > 0 && !terrain.isSwimming
         if (!live) cancelPendingSwap()
@@ -183,10 +211,11 @@ class JevCombatSpecialist(
         pendingCast?.let { c ->
             val member = team?.member(c.key)
             val elapsed = nowMs - c.at
+            val timeoutMs = if (c.burst) 2600L else 1550L
             // Some skills replace E with a lit follow-up instead of darkening it.
             val changed = !c.burst && member != null && member.maxRecasts > 0 &&
                 c.icon != null && s.skillIcon != null && (c.icon xor s.skillIcon).countOneBits() >= 14
-            if (elapsed > 1550 || (key != 0 && key != c.key)) {
+            if (elapsed > timeoutMs || (key != 0 && key != c.key)) {
                 pendingCast = null
                 if (c.advance) advance()
             } else if (key == c.key && elapsed >= 0 &&
@@ -279,10 +308,36 @@ class JevCombatSpecialist(
                 buttonsMask = UhidVirtualGamepad.BTN_RB, holdMs = 130, detail = "受击侧闪")
         }
         if (!aligned) {
+            // 1-frame flicker grace: if a centered target's HP bar disappears for a single frame
+            // (particles/rain/hit-flash), hold camera steady for 1 tick instead of whipping away toward a rear chevron.
+            if (s.targetBarX == null && !s.bossBarVisible && !barFlickerGraceUsed &&
+                lastAlignedMs >= 0L && now - lastAlignedMs in 0L..750L) {
+                barFlickerGraceUsed = true
+                return waitFor("前帧已对准，短暂防闪烁保持朝向")
+            }
             val dx = s.targetBarX ?: if (s.threatChevron) s.enemyDirectionHint else 0f
-            if (abs(dx) < .05f || turns >= 6) return waitFor("目标不明确，停止扫视")
-            return CombatDecision(CombatActionType.FACE_TARGET, rx = (dx * .95f + .13f * kotlin.math.sign(dx))
-                .coerceIn(-.72f, .72f), holdMs = 145, detail = "校正朝向 x=$dx")
+            if (turns >= 6) {
+                if (++scanCooldownTicks >= 3) {
+                    turns = 0
+                    scanCooldownTicks = 0
+                }
+            }
+            if (abs(dx) >= .05f && turns < 6) {
+                return CombatDecision(CombatActionType.FACE_TARGET, rx = (dx * .55f + .08f * kotlin.math.sign(dx))
+                    .coerceIn(-.52f, .52f), holdMs = 110, detail = "校正朝向 x=$dx")
+            }
+            // Undamaged open-world enemies hide their floating red HP bar until first hit.
+            // Never fire blindly on a fixed top boss bar; otherwise allow a rate-limited probing hit.
+            if (team != null && key != 0 && !s.bossBarVisible && s.targetBarX == null && s.combatScore >= .45f && !edge && now >= probeAttackUntil) {
+                noBarFrames++
+                if (noBarFrames >= 2) {
+                    noBarFrames = 0
+                    probeAttackUntil = now + 1400L
+                    return CombatDecision(CombatActionType.ATTACK_COMBO, buttonsMask = UhidVirtualGamepad.BTN_B,
+                        holdMs = 95, detail = "满血未显条试探普攻以暴露目标血条")
+                }
+            }
+            return waitFor("目标不明确，停止扫视")
         }
         if (stable < 2) return waitFor("确认目标连续居中")
         if (step != null && step.minBarY > 0 && (s.targetBarY ?: 0f) < step.minBarY) {

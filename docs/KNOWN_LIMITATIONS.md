@@ -2,18 +2,21 @@
 
 > 最新进度见 [风起地至鹰翔海滩实机记录](WINDRISE_FIELD_REPORT.md) 和 [修复计划](REPAIR_PLAN.md)。
 >
-> **2026-12-29 凌晨核验更新（基于 `1cc2aed` 及实机闭环修复）**：
-> - **已解决并经真机实测 / 事故帧回放验证**：
->   1. **P0-1a 残血误切已阵亡队友 & 双基线后台血条/十字键适配**：`PartyHudReader` 新增 `dy ∈ {0.000h, 0.015h}` 双基线自适应匹配，修复不同队伍/顶部 HUD 偏移下后台满血绿条与 D-pad 方向键漏检问题；原事故帧 `camp_final_t75s.png` / `final_t90s.png` / `run2_t30s.png` 与新实机满血帧 `t30s.png` 均通过 `DeviceFrameProbeTest` 回归。
->   2. **P0-1b 真机深蓝灰「使用道具复苏角色（煎蛋）」弹窗识别与仅允许 `A` 取消**：`GenshinScreenStateClassifier.reviveFoodState()` 已补齐真机深蓝灰底（`#3D4555`）分支并校验底部 `(B)` 红 + `(A)` 绿双键，真实事故截图 `camp_final_t90s.png` 回放命中 `REVIVE_FOOD (confidence=0.86)`，`ActionGate` 严格拦截 `B`/摇杆仅放行 `BTN_A`。
->   3. **出战血条满宽标定**：`readActiveHpRatio()` 改用屏幕高度比例 `0.292 * h` 标定，覆盖 `6%~100%` 实机帧（`27947/27947` 满血滑翔帧实读 `1.0`，`11026/34125 (32.3%)` 实读 `35.1% < 38%` 触发线）。
->   4. **大地图全子界面分类 + 跨区自动切回蒙德 + 夜间传送抽屉校准**：补齐 `GenshinScreenStateClassifier` 对完整大地图（含雪山）、多候选列表弹窗、半透明米灰传送抽屉与选区列表的 `WORLD_MAP` 分类，同步校准 `ScriptedMapTeleporter.isTeleportDrawerVisible()` 与跨区 `Y → 左上 → B` 自动切回蒙德；已在 `farmer-pad:5555` 完成从至冬室内跨区传送至蒙德晨曦酒庄，并完成**单次无中断 75 秒全闭环**（晨曦酒庄 `(-172, 460)` → 风起地七天神像传送与全队满血校验 `hp=0.993, party=1.0/1.0/1.0` → 徒步至鹰翔海滩 `(776, 440)` `NCC=0.88~0.96` → 空营地如实返回 `PARTIAL_SUCCESS`）。
->   5. **P0-2 虚假清营完成**：`CombatSession` 统一 `ENGAGE_COMBAT` 与 `SURVIVAL_EVADE` 会话，`CombatSafetyTest` 全部通过，`threat.csv` 4 张真机帧 4/4 命中。
->   6. **P1-4 战斗水边防落水、破盾战技升级与独立训练/端侧推理管线**：`JevCombatSpecialist` 新增水边/崖边后撤侧闪与持续接敌破盾 E 升级；新增独立 20D `JevCombatReplayLogger`、纯 Kotlin `JevCombatPolicyNet`（支持 MLP/GRU）、PyTorch `ml/train_combat_policy.py` 及 `ml/colab_job.py --combat-data` 封装；Python↔Kotlin 数值对齐均 `< 6e-7`（MLP `4.99e-7`，GRU `5.36e-7`）。
-> - **剩余待完成实机与训练项**：
->   1. 采集多会话真实战斗轨迹（需将应用侧写入路径改至 app 可写目录或经 Shizuku 落盘）并通过 `colab` OAuth2 在 Colab GPU 训练战斗策略候选权重（当前生产战斗仍保守使用规则专家）。
+> **2026-12-29 下午战斗系统优化与实机/Colab 闭环更新（基于 `c4923b0` 及本轮修复）**：
+> - **本轮实机定位并解决的 6 项战斗系统瓶颈**：
+>   1. **星扩散队真机键位核验与配轴校准**：实机 Xbox 手柄截屏核实 `farmer-pad:5555` 绑定为 `1(上)=薇斯纳 / 3(右)=沃雅妮莎 / 5(下)=奥黛塔 / 7(左)=安娜丝塔夏`，修正 `docs/combat_team.star_swirl.json` 5/7 互反问题并将 `alignX` 由 `0.16` 调宽至 `0.28`；同步验证 `CombatHudLayout.GAMEPAD` 在夜间/晴天强光沙滩下 E/Q 判亮均准确。
+>   2. **减员后丢 `activeKey()` 导致整套技能循环失灵**：修复 `PartyHudReader.kt` 对灰显阵亡槽位跳过 `readKey` 的缺陷——始终读取三行十字键以供 `activeKey()` 准确反推当前存活出战角色，同时保持灰显槽位 `hp = 0f` 不削弱防误切安全门禁（实机 Session 4c 与 Shadow 运行全程零缺键）。
+>   3. **五星爆发 `Q` 动画期误中断与样本丢弃**：`JevCombatSpecialist.isInBurstCinematic()` + `CombatRuntime.observe()` 在 `<=2.5s` 短暂 `UNKNOWN` 动画帧期间保留 `pendingCast` 与回放缓冲（爆发确认超时延至 `2.6s`），新增 `CombatRotationTest` 回归覆盖。
+>   4. **镜头对准过冲、`turns>=6` 永久锁死、满血未显条死锁与 1 帧红条闪烁**：降低 `FACE_TARGET` 镜头增益（`0.55*dx + 0.08*sign(dx)`，`110ms`），为 `turns>=6` 增加 3 拍冷却解锁（实机 `停止扫视` 由 45 次降至 1 次），新增非 Boss 满血敌人限频试探普攻与 1 帧红条防闪烁保持。
+>   5. **真实 5 会话 758 条 64 维 `combat_v2` 采集 + Colab T4 训练对照 + `SHADOW` 实机验收**：
+>      - 5 个独立实机战斗会话共落盘 **758 条 100% 合规 `combat_v2` 样本**；
+>      - 首版 16:1 线性反频率权重 GRU 在真机 `SHADOW` 实测（86 帧）暴露类别失衡（75.6% 预测 `EMERGENCY_SWAP`，一致率 `5.8%`），`SHADOW` 门禁正确拦截未晋级 `ACTIVE`；
+>      - 将 `ml/train_combat_policy.py` 改为活跃类别平方根封顶权重 `[0.5, 2.5]` + `weight_decay=1e-3` 后，于 Colab T4 复训（672 训练 / 同一 86 条低血留出会话验证）：**48 隐层 GRU 达 `val_acc=75.58%`（`val_loss=1.0797`，Kotlin 对齐误差 `4.77e-7`）**，显著优于同宽 **MLP 的 `53.49%`（`val_loss=1.4211`，对齐 `5.07e-7`）**。
+>   6. **生产保守策略**：平板已恢复 `mode=RULES`，实验权重保留在本地 `build/combat-models/`，不入库、不覆盖生产权重。
+> - **剩余待推进项**：
+>   1. 满血起步（神像满池或补给后）采集高密度 `CAST_SKILL_E / CAST_BURST_Q / 派生 E` 人工校正或高技能占比样本，解决当前 758 条中 `E/Q` 样本稀少问题，再做校准版 GRU 的 `SHADOW → ACTIVE` 同场实测验收。
 >   2. 悬崖跌落意外坠落自动开滑翔伞实机实录验证。
->   3. 独立子图/地下图层大地图配准与非四人队神像恢复适配仍待后续迭代。
+>   3. 独立子图/地下图层大地图配准与非四人队神像恢复适配。
 >
 > 下方保留原始事故记录。
 

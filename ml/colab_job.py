@@ -432,7 +432,8 @@ def main():
                 if args.hud_data:
                     print("HUD held-out scores", report["pooled"], "results", out)
                 else:
-                    print("Best epoch", report["best_epoch"], "results", out)
+                    best_ep = report.get("best_epoch") or report.get("best", {}).get("epoch")
+                    print("Best epoch", best_ep, "results", out)
         finally:
             if not args.session:
                 run("stop", "-s", session)

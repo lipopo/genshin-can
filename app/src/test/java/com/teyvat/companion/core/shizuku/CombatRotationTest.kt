@@ -185,9 +185,72 @@ class CombatRotationTest {
             if (casts.size == 13) break
             now += 400
         }
-        assertEquals(listOf("5-E", "5-Q", "7-E", "7-E", "7-Q", "3-E",
+        assertEquals(listOf("7-E", "7-Q", "5-E", "5-E", "5-Q", "3-E",
             "1-E", "1-E", "1-E", "1-Q", "1-E", "1-E", "1-E"), casts)
         assertEquals(8, attacks)
+    }
+
+    @Test fun burstCinematicUnknownFramePreservesPendingCastAndReplay() {
+        val dir = java.nio.file.Files.createTempDirectory("combat-burst").toFile()
+        try {
+            File(dir, "combat_team.json").writeText(Json.encodeToString(CombatTeam.serializer(), team))
+            val runtime = CombatRuntime(File(dir, "nav.jsonl").path, "s-burst", "camp") {}
+            runtime.observe(true, target, 100)
+            val d1 = runtime.specialist.decide(target, nowMs = 100)
+            runtime.specialist.applied(d1, 100)
+            runtime.record(100, target, d1)
+            val d2 = runtime.specialist.decide(target, nowMs = 350)
+            assertEquals(CAST_SKILL_E, d2.action)
+            runtime.specialist.applied(d2, 350)
+            runtime.record(350, target, d2)
+            // E consumed -> now Q fires
+            val afterE = target.copy(skillEReady = false)
+            val d3 = runtime.specialist.decide(afterE, nowMs = 700)
+            assertEquals(CAST_BURST_Q, d3.action)
+            runtime.specialist.applied(d3, 700)
+            runtime.record(700, afterE, d3)
+            // 5-star Burst animation hides HUD -> UNKNOWN frame at +900ms must NOT interrupt or discard!
+            val cinematic = ScreenStateSnapshot(GenshinScreenState.UNKNOWN, 0.2f, GenshinControlMode.UNKNOWN)
+            assertTrue(runtime.specialist.isInBurstCinematic(1600))
+            runtime.observe(true, cinematic, 1600)
+            assertEquals(WAIT_OBSERVE, runtime.specialist.decide(cinematic, nowMs = 1600).action)
+            // Open world returns at +1800ms with burstQReady=false -> cleanly advances to slot 3 swap!
+            val afterQ = afterE.copy(burstQReady = false)
+            runtime.observe(true, afterQ, 2500)
+            val d4 = runtime.specialist.decide(afterQ, nowMs = 2500)
+            assertEquals(ROTATE_TEAMMATE, d4.action)
+            assertEquals(3, d4.dpad)
+            runtime.record(2500, afterQ, d4)
+            runtime.close()
+            val rows = File(dir, "jev_combat_replay.jsonl").readLines()
+            assertTrue("CAST_BURST_Q transition must be preserved across cinematic", rows.any { it.contains("CAST_BURST_Q") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun undamagedEnemyProbeBreaksNoBarDeadlockWithoutFiringOnBossOrEdge() {
+        val p = JevCombatSpecialist(team)
+        // Undamaged open-world enemy (combatEngaged, score>=0.45, targetBarX=null, !bossBarVisible) probes on 2nd frame
+        val noBar = target.copy(targetBarX = null, targetBarY = null, combatScore = 0.55f, bossBarVisible = false)
+        assertEquals(WAIT_OBSERVE, p.decide(noBar, nowMs = 500).action)
+        val probe = p.decide(noBar, nowMs = 800)
+        assertEquals(ATTACK_COMBO, probe.action)
+        assertTrue(probe.detail.contains("试探"))
+        // Rate-limited immediately after probing
+        assertEquals(WAIT_OBSERVE, p.decide(noBar, nowMs = 1200).action)
+        // Never probes at high water edge
+        assertEquals(WAIT_OBSERVE, p.decide(noBar, CombatTerrainContext(waterAheadRisk = 0.80f), nowMs = 3000).action)
+
+        // 1-frame bar flicker right after aligned target holds camera steady instead of whipping toward a rear chevron
+        val p2 = JevCombatSpecialist(team)
+        p2.decide(target, nowMs = 100)
+        val flicker = target.copy(targetBarX = null, targetBarY = null, threatChevron = true, enemyDirectionHint = 1f)
+        val held = p2.decide(flicker, nowMs = 450)
+        assertEquals(WAIT_OBSERVE, held.action)
+        assertTrue(held.detail.contains("防闪烁"))
+        // On the next consecutive missing-bar frame, resume turning toward the chevron
+        assertEquals(FACE_TARGET, p2.decide(flicker, nowMs = 800).action)
     }
 
     private fun fixedModel(action: CombatActionType): String {

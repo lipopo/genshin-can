@@ -247,13 +247,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     ).to(device)
 
     counts = Counter(y_tr.tolist())
+    active_classes = max(1, len(counts))
     cls_weights = torch.tensor(
-        [len(y_tr) / max(1, counts.get(c, 0) * len(names)) for c in range(len(names))],
+        [
+            (len(y_tr) / max(1, counts.get(c, 0) * active_classes)) ** 0.5
+            if counts.get(c, 0) > 0
+            else 1.0
+            for c in range(len(names))
+        ],
         dtype=torch.float32,
         device=device,
-    ).clamp(0.25, 4.0)
+    ).clamp(0.5, 2.5)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-3)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 

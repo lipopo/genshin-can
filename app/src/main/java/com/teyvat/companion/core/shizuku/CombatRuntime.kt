@@ -50,11 +50,16 @@ internal class CombatRuntime(
             if (s.state == GenshinScreenState.DEATH_REVIVE) {
                 logger.finishEncounter(CombatObservation.fromSnapshot(s.copy(activeHpRatio = 0f),
                     CombatTerrainContext(), -1f, 0), cleared = false)
+                interrupt()
+            } else if (s.state == GenshinScreenState.UNKNOWN && specialist.isInBurstCinematic(now)) {
+                // 5-star Burst animations hide the HUD briefly (~1.8s); keep pendingCast & transition intact.
+                return
+            } else {
+                interrupt()
             }
-            interrupt()
         } else if (!s.combatEngaged) {
             specialist.cancelPendingSwap()
-        } else if (lastMs >= 0 && now - lastMs > 2500) interrupt()
+        } else if (lastMs >= 0 && now - lastMs > 2800 && !specialist.isInBurstCinematic(now)) interrupt()
     }
 
     fun record(now: Long, s: ScreenStateSnapshot, d: CombatDecision) {

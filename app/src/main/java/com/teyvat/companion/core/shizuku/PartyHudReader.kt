@@ -24,6 +24,9 @@ internal object PartyHudReader {
         fun x(offset: Float) = w - (h * offset).roundToInt()
         for (i in 0..2) {
             val cy = ((.282f + dy + .095f * i) * h).roundToInt()
+            // Always read the off-field D-pad key even when a slot is greyed-out (downed), so activeKey()
+            // can still deduce the surviving active character while slots.hp[i] stays 0f (unswappable).
+            slots.keys[i] = readKey(p, w, h, cy)
             val cx = x(.074f)
             val radius = (.019f * h).roundToInt()
             var color = 0
@@ -68,7 +71,6 @@ internal object PartyHudReader {
                     slots.hp[i] = maxOf(slots.hp[i], (u - first).toFloat() / (end - start))
                 }
             }
-            slots.keys[i] = readKey(p, w, h, cy)
         }
         // The same direction cannot select two different characters.
         val repeated = slots.keys.firstOrNull { key -> key != 0 && slots.keys.count { it == key } > 1 }

@@ -1415,7 +1415,12 @@ class AgentWorkflowBrain(
             },
             jevTelemetry = decision.detail
         )
-        android.util.Log.i("TeyvatBrain", "combat=${decision.action} dpad=${decision.dpad} water=${String.format(Locale.US, "%.2f", terrainCtx.waterAheadRisk)}")
+        android.util.Log.i(
+            "TeyvatBrain",
+            "combat=${decision.action} dpad=${decision.dpad} src=${battle.specialist.source} pred=${battle.specialist.prediction} " +
+                "barX=${snap.targetBarX?.let { String.format(Locale.US, "%.2f", it) } ?: "null"} " +
+                "water=${String.format(Locale.US, "%.2f", terrainCtx.waterAheadRisk)} detail=${decision.detail}"
+        )
         battle.specialist.executeDecision(executor, decision)
         battle.record(monoMs, snap, decision)
     }
