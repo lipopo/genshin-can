@@ -17,6 +17,17 @@ class WorldMapFeedbackTest {
         assertFalse(controller.blocked)
     }
 
+    @Test fun ordinaryWaypointCorrectsObservedMissBeforeSelection() {
+        val goal = NavPoint(783f, 353.5f)
+        val missed = MapFix(NavPoint(764f, 364f), .4949f, .78f)
+        val waypoint = WorldMapController(goal, smallWaypoint = true)
+        val correction = requireNotNull(waypoint.next(missed))
+        assertTrue(correction.lx in 0f.. .34f && correction.ly < 0f)
+        assertNull(waypoint.next(MapFix(NavPoint(780f, 356f), .4949f, .78f)))
+        assertFalse(waypoint.blocked)
+        assertNull(WorldMapController(goal).next(missed))
+    }
+
     @Test fun immobileMapAndWrongWayMotionStopWithoutConfirmation() {
         val controller = WorldMapController(NavPoint(500f,0f))
         repeat(4) { assertNotNull(controller.next(fix(0f,0f))) }

@@ -49,7 +49,8 @@ internal class CombatSession {
         }
         val quiet = (route == RouteAction.RUN_TRAVERSAL_STEP || route == RouteAction.IDLE_MONITOR) &&
             snap.isGamepadReady && snap.confidence >= .45f && snap.activeHpRatio > .05f &&
-            !snap.combatEngaged && !snap.enemyIndicatorVisible
+            // A hit scores .35 even when the target has disappeared behind scenery.
+            !snap.combatEngaged && !snap.enemyIndicatorVisible && snap.combatScore < .35f
         calm = if (quiet) calm + 1 else 0
         if (calm >= if (route == RouteAction.IDLE_MONITOR) 4 else 6) active = false
         return false

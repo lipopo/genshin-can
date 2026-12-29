@@ -1,5 +1,7 @@
 package com.teyvat.companion.core.shizuku
 
+import com.teyvat.companion.BuildConfig
+
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.floatOrNull
@@ -372,9 +374,10 @@ class JevRlReplayLogger(
     }
 
     companion object {
-        const val DEFAULT_REPLAY_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay.jsonl"
-        const val DEFAULT_REPLAY_44D_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay_44d.jsonl"
-        const val DEFAULT_REPLAY_64D_PATH = "/sdcard/Android/data/com.teyvat.companion/files/jev_rl_replay_64d_v2.jsonl"
+        private const val REPLAY_DIR = "/sdcard/Android/data/${BuildConfig.APPLICATION_ID}/files"
+        const val DEFAULT_REPLAY_PATH = "$REPLAY_DIR/jev_rl_replay.jsonl"
+        const val DEFAULT_REPLAY_44D_PATH = "$REPLAY_DIR/jev_rl_replay_44d.jsonl"
+        const val DEFAULT_REPLAY_64D_PATH = "$REPLAY_DIR/jev_rl_replay_64d_v2.jsonl"
 
         private fun sanitize(v: Float): Float = if (v.isFinite()) v else 0f
 

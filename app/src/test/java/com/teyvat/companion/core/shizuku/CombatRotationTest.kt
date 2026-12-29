@@ -298,6 +298,19 @@ class CombatRotationTest {
         assertTrue(p.decide(target.copy(targetBarX = -.6f), nowMs = 590).rx < 0)
     }
 
+    @Test fun oppositeLevelAfterBarLossDoesNotWhipCameraOrProbeAttack() {
+        // Falcon Coast, ticks 75–76: the left enemy's bar blinked out.
+        val level = target.copy(targetBarX = null, enemyLevelX = .4208f, combatScore = .8f)
+        val p = JevCombatSpecialist(team)
+        val turn = p.decide(target.copy(targetBarX = -.4917f), nowMs = 100)
+        assertTrue(turn.rx < 0)
+        p.applied(turn, 210)
+        assertEquals(WAIT_OBSERVE, p.decide(level, nowMs = 430).action)
+        assertEquals(WAIT_OBSERVE, p.decide(level, nowMs = 680).action)
+        assertTrue(p.decide(target.copy(targetBarX = .42f), nowMs = 710).rx > 0)
+        assertTrue(p.decide(level, nowMs = 810).rx > 0)
+    }
+
     @Test fun levelCueApproachesOnlyOnVerifiedGroundAndNeverSpendsSkill() {
         val p = JevCombatSpecialist(team)
         val s = target.copy(targetBarX = null, enemyLevelX = .06f)

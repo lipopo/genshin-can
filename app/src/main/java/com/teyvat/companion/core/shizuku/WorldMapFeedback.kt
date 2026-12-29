@@ -103,7 +103,7 @@ internal class WorldMapRegistration(
 }
 
 /** Feedback controller. Travel per millisecond is learned from verified displacement only. */
-internal class WorldMapController(private val goal: NavPoint) {
+internal class WorldMapController(private val goal: NavPoint, private val smallWaypoint: Boolean = false) {
     private var previous: MapFix? = null
     private var pulse: PanPulse? = null
     private var speed = .68f
@@ -115,7 +115,8 @@ internal class WorldMapController(private val goal: NavPoint) {
         val dx = (goal.x-fix.center.x)*fix.pxPerUnit
         val dy = (goal.y-fix.center.y)*fix.pxPerUnit
         val dist = hypot(dx,dy)
-        if (blocked || dist <= 11f) return null
+        // The small waypoint diamond missed selection at 9–11 px on farmer-pad.
+        if (blocked || dist <= (if (smallWaypoint) 6f else 11f)) return null
         val prev = previous
         val last = pulse
         if (prev != null && last != null) {
@@ -134,6 +135,7 @@ internal class WorldMapController(private val goal: NavPoint) {
         val mag = when {
             dist > 160f -> 1f
             dist > 52f -> .78f
+            smallWaypoint && dist <= 14f -> .34f
             else -> .52f
         }
         val ms = (dist * .84f / (mag*speed)).roundToLong().coerceIn(45L, 460L)

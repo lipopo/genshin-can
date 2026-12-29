@@ -35,7 +35,7 @@ class ScriptedMapTeleporter(
             return MapTeleportResult(false, currentPos, "未能通过手柄打开提瓦特大地图")
         }
 
-        if (!moveCursor(currentPos, targetAnchor.point, onStatus)) {
+        if (!moveCursor(currentPos, targetAnchor.point, onStatus, smallWaypoint = targetAnchor.kind == "waypoint")) {
             tapButton(UhidVirtualGamepad.BTN_A, 120L)
             return MapTeleportResult(false, currentPos, "地图定位或准星对齐未通过")
         }
@@ -222,10 +222,11 @@ class ScriptedMapTeleporter(
         }
     }
 
-    private suspend fun moveCursor(start: NavPoint, goal: NavPoint, onStatus: (String) -> Unit): Boolean {
+    private suspend fun moveCursor(start: NavPoint, goal: NavPoint, onStatus: (String) -> Unit,
+                                   smallWaypoint: Boolean = false): Boolean {
         val atlas = localizer?.worldMap ?: return false
         if (start.mapId != 2 || goal.mapId != 2 || start.layer != 0 || goal.layer != 0) return false
-        val controller = WorldMapController(goal)
+        val controller = WorldMapController(goal, smallWaypoint)
         var prior = start
         var scale: Float? = null
         var misses = 0

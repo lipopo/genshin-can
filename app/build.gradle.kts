@@ -21,6 +21,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Keep the signed personal install and its data when a different machine builds the test APK.
+            if (providers.gradleProperty("farmerPad").orNull == "true") {
+                applicationIdSuffix = ".field"
+                sourceSets.getByName("debug").res.srcDir("src/farmerPad/res")
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

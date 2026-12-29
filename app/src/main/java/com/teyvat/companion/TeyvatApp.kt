@@ -98,5 +98,8 @@ class TeyvatApp : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        if (BuildConfig.DEBUG && packageName.endsWith(".field")) {
+            container.agentWorkflowBrain.setAutoLootEnabled(false)
+        }
     }
 }

@@ -33,7 +33,8 @@ class CombatSafetyTest {
 
     @Test fun streakBreaksOnMissedFrameUiWeakIndicatorOrLowHealth() {
         for (interruption in listOf(null, world.copy(activeHpRatio = .05f),
-            world.copy(enemyIndicatorVisible = true), world.copy(state = GenshinScreenState.LOADING_SCREEN),
+            world.copy(enemyIndicatorVisible = true), world.copy(combatScore = .35f),
+            world.copy(state = GenshinScreenState.LOADING_SCREEN),
             world.copy(confidence = .25f), danger)) {
             val session = CombatSession()
             session.frame(1, danger)
@@ -78,6 +79,22 @@ class CombatSafetyTest {
     private val pixels = IntArray(1280 * 800) { 0x373737 }
     private fun rect(x: Int, y: Int, w: Int, h: Int, color: Int) {
         for (row in y until y + h) pixels.fill(color, row * 1280 + x, row * 1280 + x + w)
+    }
+
+    @Test fun almostEmptyEnemyBarPreventsClearButCannotAcquireTarget() {
+        val c = GenshinScreenStateClassifier()
+        val p = IntArray(960*600) { 0x547fa1 }
+        fun signals() = c.detectCombatSignals(p,960,600,1f)
+        for (y in 372..374) p.fill(0xea6662, y*960+517, y*960+522)
+        assertFalse(signals().indicator)
+        // Red scenery next to sunlit grass also produces a short red run.
+        for (y in 372..374) p.fill(0x926742, y*960+522, y*960+561)
+        assertFalse(signals().indicator)
+        for (y in 372..374) p.fill(0x393f60, y*960+522, y*960+561)
+        val weak = signals()
+        assertTrue(weak.indicator)
+        assertFalse(weak.engaged)
+        assertNull(weak.x)
     }
 
     @Test fun thinCompressedOddRowCountsButThickParticleDoesNot() {

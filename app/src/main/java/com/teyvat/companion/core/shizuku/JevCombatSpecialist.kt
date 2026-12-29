@@ -373,8 +373,13 @@ class JevCombatSpecialist(
                 return waitFor("等待敌人显血条")
             }
             if (s.enemyLevelX != null) noBarFrames = 0
-            val reversing = bearingOnly && lastTurn * dx < 0f && now - lastTurnMs in 0L..550L
-            if (abs(dx) >= (if (bearingOnly) .24f else .05f) && turns < 6 && !reversing) {
+            // In a group, a different enemy's Lv. label can replace a flickering HP bar.
+            // A direct bar may redirect immediately. Never turn a rejected hint into a blind hit.
+            if (s.targetBarX == null && lastTurn * dx < 0f && now - lastTurnMs in 0L..550L) {
+                noBarFrames = 0
+                return waitFor("反向弱提示，等待目标复核")
+            }
+            if (abs(dx) >= (if (bearingOnly) .24f else .05f) && turns < 6) {
                 return CombatDecision(CombatActionType.FACE_TARGET, rx = (dx * .55f + .08f * kotlin.math.sign(dx))
                     .coerceIn(-.52f, .52f), holdMs = 110, detail = "校正朝向 x=$dx")
             }

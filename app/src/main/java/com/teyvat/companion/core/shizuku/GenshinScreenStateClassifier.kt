@@ -801,6 +801,21 @@ class GenshinScreenStateClassifier {
         var chevLeft = 0
         var chevRight = 0
         var chevTotal = 0
+        var residualBar = false
+        // At low HP the red fill can shrink to four pixels. The empty track still
+        // extends to the right. This weak cue only vetoes a clear, never aims or casts.
+        fun hasEmptyTrack(x: Int, y: Int): Boolean {
+            if (w != 960 || h != 600 || y < 105 || y > 425) return false
+            fun light(i: Int) = (pixels[i] shr 8) and 255
+            val i = y*w + x
+            if (!(crimson(pixels[i-w-2]) || crimson(pixels[i+w-2]))) return false
+            var trough = 0
+            for (u in 4..24 step 2) {
+                val g = light(i+u)
+                if (g < 98 && g + 22 < maxOf(light(i+u-5*w), light(i+u+5*w))) trough++
+            }
+            return trough >= 8
+        }
         val y0 = (h * 0.10f).toInt()
         val y1 = (h * 0.90f).toInt()
         val yBarMax = (h * 0.78f).toInt()
@@ -822,6 +837,8 @@ class GenshinScreenStateClassifier {
                 if (!isBar || x + 2 >= x1) {
                     // Pick one thin horizontal run. Two flanking enemies must never average to a centre lock.
                     val span = run.toFloat() / w
+                    if (!residualBar && run in 4..16 && !isBar && hasEmptyTrack(x, y) &&
+                        thinStrip(x - run/2, y)) residualBar = true
                     if (span in .018f.. .18f && run >= 8 && y >= pad && y + pad < h) {
                         val cx = x + (if (isBar) 2 else 0) - run / 2
                         val offset = (cx - midX) * 2f / w
@@ -854,7 +871,8 @@ class GenshinScreenStateClassifier {
         val score = (0.55f * mmScore + 0.60f * maxOf(barScore, chevScore) + hpDrop).coerceIn(0f, 1f)
         val chevron = chevTotal >= 8
         val dirHint = barX ?: if (chevron) (chevRight - chevLeft).toFloat() / chevTotal else 0f
-        return CombatSignals(score >= 0.40f, score, dirHint, barX != null || chevron, barX, barY, barSpan, chevron)
+        return CombatSignals(score >= 0.40f, score, dirHint, barX != null || chevron || residualBar,
+            barX, barY, barSpan, chevron)
     }
 
     /**

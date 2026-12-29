@@ -61,6 +61,15 @@ class FloatingAgentOverlayService : Service() {
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var expanded = false
+    private data class Camp(val name: String, val x: Float, val y: Float)
+    private val camps = listOf(
+        Camp("风起地西侧丘丘人", 415f, 381f),
+        Camp("风起地西侧射手", 408f, 360f),
+        Camp("风起地西北丘丘人", 263f, 289f),
+        Camp("鹰翔海滩丘丘人", 809f, 449f),
+        Camp("风起地史莱姆", 429f, 472f)
+    )
+    private var campIndex = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -316,13 +325,15 @@ class FloatingAgentOverlayService : Service() {
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row2.addView(makeActionBtn("🔥 清怪闭环", "#8A3B12", "#FFF1E0") {
+            val camp = camps[campIndex]
             setExpanded(false)
             brain().startMission(
                 mission = AgentMissionType.CLEAR_CAMP,
-                targetName = "风起地史莱姆营地",
-                targetX = 435f,
-                targetY = 490f,
-                noTeleportOverland = false
+                targetName = camp.name,
+                targetX = camp.x,
+                targetY = camp.y,
+                noTeleportOverland = false,
+                maxTicks = 320
             )
         })
         row2.addView(hSpace(dp(6)))
@@ -331,10 +342,20 @@ class FloatingAgentOverlayService : Service() {
             brain().startMission(AgentMissionType.SWITCH_TO_GAMEPAD)
         })
         row2.addView(hSpace(dp(6)))
-        row2.addView(makeActionBtn("■ 急停", "#B82936", "#FFFFFF") {
+        // Captures include this panel. Keep the stop button outside the enemy HP colour range.
+        row2.addView(makeActionBtn("■ 急停", "#FFB84D", "#141A29") {
             brain().stop("悬浮球一键急停")
         })
         panel.addView(row2)
+        panel.addView(vSpace(dp(6)))
+
+        fun campLabel() = "清怪目标  ·  ${camps[campIndex].name}     换一个 ›"
+        val selector = makeToggleChip(campLabel()) {
+            campIndex = (campIndex + 1) % camps.size
+            text = campLabel()
+        }
+        panel.addView(selector, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         panel.addView(vSpace(dp(6)))
 
         // 4. Feature Toggle Strip
@@ -378,7 +399,7 @@ class FloatingAgentOverlayService : Service() {
         val (label, strokeHex, textHex) = when {
             !snap.running -> Triple("JEV", "#E6C27A", "#F5DFB0")
             snap.specialist == ActiveSpecialist.MAP_TELEPORT -> Triple("传送", "#6CC8FF", "#DFF4FF")
-            snap.specialist == ActiveSpecialist.COMBAT -> Triple("战斗", "#FF5C6C", "#FFD6DA")
+            snap.specialist == ActiveSpecialist.COMBAT -> Triple("战斗", "#E4AEFF", "#F2D9FF")
             snap.specialist == ActiveSpecialist.UI_INTERACTION -> Triple("UI", "#FFB84D", "#FFE8C2")
             snap.specialist == ActiveSpecialist.TRAVERSAL_JEV -> Triple("跑图", "#38D39F", "#C8FFEE")
             else -> Triple("运行", "#5CA8FF", "#DCEBFF")
@@ -468,7 +489,7 @@ class FloatingAgentOverlayService : Service() {
         }
     }
 
-    private fun makeToggleChip(label: String, onClick: () -> Unit): TextView {
+    private fun makeToggleChip(label: String, onClick: TextView.() -> Unit): TextView {
         return TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
