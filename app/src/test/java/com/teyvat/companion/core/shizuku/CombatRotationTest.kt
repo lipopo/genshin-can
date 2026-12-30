@@ -28,6 +28,7 @@ class CombatRotationTest {
         assertEquals(100L, tap.holdMs)
         assertEquals(WAIT_OBSERVE, step(600).action)
         assertEquals(CAST_BURST_Q, step(850, target.copy(skillEReady = false)).action)
+        assertEquals(WAIT_OBSERVE, step(1000, target.copy(burstQReady = false)).action)
         val swap = step(1200, target.copy(burstQReady = false))
         assertEquals(ROTATE_TEAMMATE, swap.action)
         assertEquals(3, swap.dpad)
@@ -40,6 +41,50 @@ class CombatRotationTest {
         assertEquals(5, step(2600, slot3.copy(skillEReady = false)).dpad)
         assertTrue(p.features[36] > 0f)
         assertEquals(WAIT_OBSERVE, step(3000, slot3).action)
+    }
+
+    @Test fun burstFlickerAndTimeoutDoNotCreateAFullCooldown() {
+        val events = mutableListOf<String>()
+        val p = JevCombatSpecialist(team.copy(rotation = listOf(ComboStep(1, ComboMove.Q),
+            ComboStep(1, ComboMove.ATTACK)))) { events.add(it) }
+        val dark = target.copy(burstQReady = false)
+        p.applied(p.decide(target, nowMs = 100), 100)
+        assertEquals(WAIT_OBSERVE, p.decide(dark, nowMs = 500).action)
+        assertEquals(WAIT_OBSERVE, p.decide(target, nowMs = 850).action)
+        assertEquals(WAIT_OBSERVE, p.decide(dark, nowMs = 1100).action)
+        assertTrue(events.isEmpty())
+        val filler = p.decide(target, nowMs = 2800)
+        assertEquals(ATTACK_COMBO, filler.action)
+        assertTrue(events.single().startsWith("cast_check=timeout"))
+        p.applied(filler, 2800)
+        assertEquals(CAST_BURST_Q, p.decide(target, nowMs = 3300).action)
+    }
+
+    @Test fun lateShieldCooldownRequiresHudEvidenceAndHasABoundedWait() {
+        val shieldTeam = team.copy(members = members.map { it.copy(holdMs = 0) },
+            rotation = listOf(ComboStep(3, ComboMove.E), ComboStep(1, ComboMove.E)))
+        val slot3 = target.copy(partySlotKeys = intArrayOf(1, 5, 7))
+        for (confirmed in listOf(true, false)) {
+            val p = JevCombatSpecialist(shieldTeam)
+            val cast = p.decide(slot3, nowMs = 100)
+            assertEquals(SHIELD_OR_HEAL_SKILL, cast.action)
+            p.applied(cast, 100)
+            assertEquals(WAIT_OBSERVE, p.decide(slot3, nowMs = 881).action)
+            assertEquals(0f, p.features[36], .001f)
+            val after = p.decide(slot3.copy(skillEReady = !confirmed), nowMs = if (confirmed) 1210 else 1540)
+            assertEquals(ROTATE_TEAMMATE, after.action)
+            assertEquals(confirmed, p.features[36] > 0f)
+        }
+    }
+
+    @Test fun singleMissOnShieldPortraitDoesNotSkipOpenerOrSwapBlindly() {
+        val p = JevCombatSpecialist(team.copy(rotation = listOf(ComboStep(3, ComboMove.HOLD_E),
+            ComboStep(1, ComboMove.E))))
+        val missing = target.copy(partySlotHpRatios = floatArrayOf(0f, 1f, 1f))
+        val filler = p.decide(missing, nowMs = 100)
+        assertEquals(ATTACK_COMBO, filler.action)
+        p.applied(filler, 100)
+        assertEquals(3, p.decide(target, nowMs = 1200).dpad)
     }
 
     @Test fun defensiveSwapPreservesReasonEvenWhenNewCharacterHealthy() {
@@ -127,7 +172,7 @@ class CombatRotationTest {
         p.applied(p.decide(target, nowMs = 100), 100)
         assertEquals(WAIT_OBSERVE, p.decide(target, nowMs = 500).action)
         // After pendingCast times out without icon change, recast is rejected (no blind RT cast)
-        assertEquals(0f, p.decide(target, nowMs = 950).rt, .001f)
+        assertEquals(0f, p.decide(target, nowMs = 1300).rt, .001f)
         assertTrue(runCatching { followTeam.copy(rotation = listOf(ComboStep(1, ComboMove.E, recast = true))) }.isFailure)
         val short = JevCombatSpecialist(followTeam.copy(members = followTeam.members.map {
             if (it.key == 1) it.copy(recastWindowMs = 800) else it
@@ -203,12 +248,18 @@ class CombatRotationTest {
             // 5-star Burst animation hides HUD -> UNKNOWN frame at +900ms must NOT interrupt or discard!
             val cinematic = ScreenStateSnapshot(GenshinScreenState.UNKNOWN, 0.2f, GenshinControlMode.UNKNOWN)
             assertTrue(runtime.specialist.isInBurstCinematic(1350))
+            assertTrue(runtime.deferBurstUi(cinematic, 1350))
+            val falseMap = cinematic.copy(state = GenshinScreenState.WORLD_MAP)
+            assertTrue(runtime.deferBurstUi(falseMap, 1650))
+            assertFalse(runtime.deferBurstUi(cinematic.copy(state = GenshinScreenState.DEATH_REVIVE), 1700))
+            assertFalse(runtime.deferBurstUi(falseMap, 3000))
             runtime.observe(true, cinematic, 1350)
             assertEquals(WAIT_OBSERVE, runtime.specialist.decide(cinematic, nowMs = 1350).action)
             // Open world returns at +1800ms with burstQReady=false -> cleanly advances to slot 3 swap!
             val afterQ = afterE.copy(burstQReady = false)
             runtime.observe(true, afterQ, 2250)
             val d4 = runtime.specialist.decide(afterQ, nowMs = 2250)
+            assertFalse(runtime.deferBurstUi(falseMap, 2300))
             assertEquals(ROTATE_TEAMMATE, d4.action)
             assertEquals(3, d4.dpad)
             runtime.record(2250, afterQ, d4)
@@ -295,6 +346,27 @@ class CombatRotationTest {
         assertEquals(WAIT_OBSERVE, p.decide(level, nowMs = 680).action)
         assertTrue(p.decide(target.copy(targetBarX = .42f), nowMs = 710).rx > 0)
         assertTrue(p.decide(level, nowMs = 810).rx > 0)
+    }
+
+    @Test fun repeatedNonConvergingTurnsApproachOnlyOnClearGround() {
+        val safe = CombatTerrainContext(verifiedGround = true)
+        fun replay(terrain: CombatTerrainContext): CombatDecision {
+            val p = JevCombatSpecialist(team)
+            for ((index, x) in listOf(.43f, .41f, .44f).withIndex()) {
+                val now = 100L + index * 400L
+                val turn = p.decide(target.copy(targetBarX = x), terrain, now)
+                assertEquals(FACE_TARGET, turn.action)
+                p.applied(turn, now)
+            }
+            return p.decide(target.copy(targetBarX = .43f), terrain, 1300L)
+        }
+        val move = replay(safe)
+        assertEquals(APPROACH_TARGET, move.action)
+        assertTrue(move.lx > 0f && move.ly < 0f && move.rx == 0f)
+        for (unsafe in listOf(CombatTerrainContext(), safe.copy(blockedAhead = .8f),
+            safe.copy(dropoffRisk = .35f), safe.copy(waterAheadRisk = .55f))) {
+            assertEquals(WAIT_OBSERVE, replay(unsafe).action)
+        }
     }
 
     @Test fun levelCueApproachesOnlyOnVerifiedGroundAndNeverSpendsSkill() {

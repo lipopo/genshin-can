@@ -42,17 +42,12 @@ class UiInteractionSpecialist(
             }
 
             GenshinScreenState.WELKIN_MOON -> {
-                if (gamepadConnected) {
+                // Controller connection alone does not mean the game has left touch mode.
+                if (gamepadConnected && snapshot.controlMode == GenshinControlMode.XBOX_GAMEPAD)
                     tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 140L)
-                    delay(1000L)
-                    tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 140L)
-                } else {
-                    tapScreenRatio(0.50f, 0.89f)
-                    delay(1000L)
-                    tapScreenRatio(0.50f, 0.89f)
-                }
-                delay(700L)
-                "已领取「空月祝福」今日原石奖励"
+                else tapScreenRatio(0.50f, 0.797f)
+                delay(1400L)
+                "已发送空月领取操作，等待画面确认"
             }
 
             GenshinScreenState.TITLE_OR_DOOR -> {
@@ -89,7 +84,9 @@ class UiInteractionSpecialist(
             }
 
             GenshinScreenState.REWARD_POPUP -> {
-                if (gamepadConnected) {
+                if (snapshot.controlMode == GenshinControlMode.TOUCH_SCREEN) {
+                    tapScreenRatio(.50f, .85f)
+                } else if (gamepadConnected) {
                     tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 130L)
                     delay(450L)
                     tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 130L)
@@ -200,8 +197,7 @@ class UiInteractionSpecialist(
                     if (switchedInSettings) {
                         onProgress("已切手柄，退出派蒙菜单返回大世界")
                         tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
-                        delay(450L)
-                        executor.execShell("input keyevent 4", timeoutMs = 3000L)
+                        // A second BACK from open world would immediately reopen this menu.
                         delay(800L)
                     } else {
                         onProgress("已在「派蒙菜单」：点击左侧齿轮图标进入设置")
@@ -218,8 +214,6 @@ class UiInteractionSpecialist(
                         onProgress("✓ 设置页已切换为「手柄」(检测到 A 离开/B 更换)，正在退出设置")
                         // In Genshin CN Xbox UI, BTN_A = 离开 (NEVER press BTN_B, which triggers 更换!)
                         tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
-                        delay(450L)
-                        executor.execShell("input keyevent 4", timeoutMs = 3000L)
                         delay(850L)
                     } else {
                         settingsAttempts++

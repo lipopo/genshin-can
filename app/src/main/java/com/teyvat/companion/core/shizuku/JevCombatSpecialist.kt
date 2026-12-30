@@ -49,12 +49,17 @@ data class CombatDecision(
  */
 class JevCombatSpecialist(
     private val team: CombatTeam? = null,
-    private val model: JevCombatPolicyNet? = null
+    private val model: JevCombatPolicyNet? = null,
+    private val log: (String) -> Unit = {}
 ) {
     private data class Cast(
         val key: Int, val burst: Boolean, val shield: Boolean, val advance: Boolean,
-        val at: Long, val icon: Long?, val recast: Boolean
-    )
+        val at: Long, val icon: Long?, val recast: Boolean,
+        var dimAt: Long = -1L, var hudHidden: Boolean = false
+    ) {
+        fun report(result: String, now: Long) =
+            "cast_check=$result key=$key move=${if (burst) "Q" else if (recast) "recast" else "E"} elapsedMs=${now - at}"
+    }
     private var currentIcon: Long? = null
     private var swapDeadline = 0L
     private var nextInputAt = 0L
@@ -94,6 +99,8 @@ class JevCombatSpecialist(
     private var lastMs = -1L
     private var tick = 0
     private var turns = 0
+    private var turnedBarX: Float? = null
+    private var stalledTurns = 0
     private var blindSpinCount = 0
     private var scanCooldownTicks = 0
     private var modelDeferrals = 0
@@ -121,6 +128,10 @@ class JevCombatSpecialist(
         return c.burst && nowMs - c.at in 0L..2500L
     }
 
+    internal fun noteHiddenHud(now: Long) {
+        if (isInBurstCinematic(now)) pendingCast?.hudHidden = true
+    }
+
     fun cancelPendingSwap() {
         pendingKey = 0
         retryKey = 0
@@ -140,6 +151,8 @@ class JevCombatSpecialist(
         previousHp = -1f
         stable = 0
         turns = 0
+        turnedBarX = null
+        stalledTurns = 0
         blindSpinCount = 0
         scanCooldownTicks = 0
         noBarFrames = 0
@@ -194,6 +207,7 @@ class JevCombatSpecialist(
         }
         val burstCinematic = !s.isGamepadReady && s.state == GenshinScreenState.UNKNOWN && isInBurstCinematic(nowMs)
         if (burstCinematic) {
+            noteHiddenHud(nowMs)
             observation = CombatObservation.fromSnapshot(s, terrain, -1f, ++tick)
             features = encode(s, terrain, previousKey, team?.rotation?.get(phase), nowMs, false)
             prediction = -1
@@ -208,7 +222,11 @@ class JevCombatSpecialist(
         previousHp = s.activeHpRatio
         advanceAttack = false
         val x = s.targetBarX
-        val aligned = x != null && abs(x) <= (team?.alignX ?: .26f)
+        val aimLimit = team?.alignX ?: .26f
+        // Only retain lock on the same recently aligned bar, never widen initial acquisition.
+        val keepLock = x != null && lastX?.let { abs(x - it) <= .13f } == true &&
+            lastAlignedMs >= 0 && nowMs - lastAlignedMs in 0L..650L && stable > 0
+        val aligned = x != null && abs(x) <= aimLimit + (if (keepLock) .05f else 0f)
         stable = if (aligned) {
             if (lastX != null && abs(x!! - lastX!!) <= .22f &&
                 abs((s.targetBarY ?: 0f) - (lastY ?: 0f)) <= .14f) stable + 1 else 1
@@ -219,6 +237,8 @@ class JevCombatSpecialist(
             blindSpinCount = 0
         }
         if (aligned) {
+            turnedBarX = null
+            stalledTurns = 0
             turns = 0
             scanCooldownTicks = 0
             noBarFrames = 0
@@ -250,35 +270,70 @@ class JevCombatSpecialist(
                 activeFrames = 0
             }
         }
+        checkCast(s, nowMs)
+        val step = team?.rotation?.get(phase)
+        features = encode(s, terrain, key, step, nowMs, aligned)
+        prediction = -1
+        source = "rules"
+        if (!live) return waitFor("战斗信号消失或画面不可用")
+        return choose(s, terrain, key, step, nowMs, hurt, aligned)
+    }
+
+    // Read the HUD even during a short target dropout. This path never sends input.
+    internal fun checkCast(s: ScreenStateSnapshot, nowMs: Long) {
+        val key = s.activeKey()
         pendingCast?.let { c ->
             val member = team?.member(c.key)
             val elapsed = nowMs - c.at
-            val timeoutMs = if (c.burst) 2600L else maxOf(750L, (member?.holdMs ?: 0L) + 650L)
+            // The shield animation can cover the RT cooldown for three capture intervals.
+            val timeoutMs = when {
+                c.burst -> 2600L
+                c.shield -> maxOf(1350L, (member?.holdMs ?: 0L) + 650L)
+                else -> maxOf(1100L, (member?.holdMs ?: 0L) + 650L)
+            }
             // Some skills replace E with a lit follow-up instead of darkening it.
             val changed = !c.burst && member != null && member.maxRecasts > 0 &&
                 c.icon != null && s.skillIcon != null && (c.icon xor s.skillIcon).countOneBits() >= 14
             if (elapsed > timeoutMs || (key != 0 && key != c.key)) {
+                log(c.report(if (elapsed > timeoutMs) "timeout" else "slot_changed", nowMs))
                 pendingCast = null
+                // Skip this step, but do not invent a full cooldown or unlock a follow-up.
+                if (c.recast) recastsLeft = 0
+                if (!c.burst && !c.recast) eUntil[c.key] = nowMs + 900L
                 if (c.advance) advance()
-            } else if (key == c.key && elapsed >= 0 &&
-                (if (c.burst) !s.burstQReady else !s.skillEReady || changed)) {
-                if (c.shield) shieldUntil = c.at + (member?.shieldMs ?: 0)
-                if (member != null && !c.burst && !c.recast && member.maxRecasts > 0) {
+            } else if (key == c.key && elapsed >= 0 && member != null && s.isGamepadReady && s.confidence >= .45f) {
+                if (c.burst) {
+                    if (s.burstQReady) {
+                        c.dimAt = -1
+                        return
+                    }
+                    // A single dark frame amid particles is not evidence of an energy spend.
+                    if (!c.hudHidden || elapsed < 900L) {
+                        if (c.dimAt < 0L || nowMs - c.dimAt > 750L) c.dimAt = nowMs
+                        if (nowMs - c.dimAt < 80L) return
+                    }
+                    qUntil[key] = c.at + member.qCooldownMs
+                } else {
+                    if (s.skillEReady && !changed) return
+                    if (c.recast) recastsLeft-- else eUntil[key] = c.at + member.eCooldownMs
+                }
+                log(c.report(if (changed) "glyph" else if (c.burst && c.hudHidden) "hud_return" else "dim", nowMs))
+                if (c.shield) shieldUntil = c.at + member.shieldMs
+                if (!c.burst && !c.recast && member.maxRecasts > 0) {
                     recastKey = key
                     recastsLeft = member.maxRecasts
                     recastUntil = c.at + member.recastWindowMs
-                } else if (c.burst && member?.refreshOnBurst == true && recastKey == key) {
+                } else if (c.burst && member.refreshOnBurst && recastKey == key) {
                     recastUntil = c.at + member.recastWindowMs
                 }
                 if (c.advance) advance()
                 pendingCast = null
             }
         }
-        val step = team?.rotation?.get(phase)
-        features = encode(s, terrain, key, step, nowMs, aligned)
-        prediction = -1
-        source = "rules"
-        if (!live) return waitFor("战斗信号消失或画面不可用")
+    }
+
+    private fun choose(s: ScreenStateSnapshot, terrain: CombatTerrainContext, key: Int, step: ComboStep?,
+                       nowMs: Long, hurt: Boolean, aligned: Boolean): CombatDecision {
         val pred = if (team != null && team.mode != CombatMode.RULES && model?.inputDim == FEATURE_DIM) {
             model.predict(features).takeIf { it.actionProbs.all(Float::isFinite) && it.rx.isFinite() }
         } else null
@@ -368,8 +423,16 @@ class JevCombatSpecialist(
                 }
             }
             val bearingOnly = s.targetBarX == null && s.enemyLevelX == null
+            if (s.targetBarX != null && stalledTurns >= 2 && lastTurn * dx > 0f &&
+                abs(dx) <= .55f && now - lastTurnMs in 0L..750L) {
+                if (safeCloseIn && t.staminaRatio > .25f && approaches < 3 && key != 0 && !s.bossBarVisible) {
+                    return CombatDecision(CombatActionType.APPROACH_TARGET, lx = dx, ly = -.72f,
+                        holdMs = 280, detail = "连续转向未缩小偏差，斜向接近后复核")
+                }
+                return waitFor("转向未收敛，等待画面稳定")
+            }
             if (bearingOnly && !s.bossBarVisible && blindSpinCount >= 4 &&
-                t.waterAheadRisk < .45f && t.dropoffRisk < .70f && t.staminaRatio > .20f) {
+                safeCloseIn && t.staminaRatio > .25f && approaches < 3) {
                 blindSpinCount = 0
                 turns = 0
                 lastTurn = 0f
@@ -455,6 +518,11 @@ class JevCombatSpecialist(
         val normal = step.move == ComboMove.ATTACK
         val shieldStep = !burst && !normal && member.shieldMs > 0
         if (key != step.key && s.partyDimmed) return attack(closeIn = safeCloseIn)
+        // A single green-on-grass miss at combat entry must not skip the shield opener.
+        if (!alive(step.key) && now >= failedSwapUntil[step.key]) {
+            if (waitingSince < 0) waitingSince = now
+            if (now - waitingSince < 700L) return attack(closeIn = safeCloseIn)
+        }
         if (!alive(step.key) || now < failedSwapUntil[step.key] || (!normal && now < (if (burst) qUntil else eUntil)[step.key]) ||
             (shieldStep && now < shieldUntil)) {
             advance()
@@ -492,6 +560,11 @@ class JevCombatSpecialist(
         val key = previousKey
         when (d.action) {
             CombatActionType.FACE_TARGET -> {
+                val prev = turnedBarX
+                val x = lastX
+                stalledTurns = if (prev != null && x != null && prev * x > 0f &&
+                    now - lastTurnMs in 0L..950L && abs(prev) - abs(x) < .04f) stalledTurns + 1 else 0
+                turnedBarX = x
                 turns++
                 lastTurn = d.rx
                 lastTurnMs = now
@@ -512,6 +585,8 @@ class JevCombatSpecialist(
                 waitingSince = -1
             }
             CombatActionType.APPROACH_TARGET -> {
+                stalledTurns = 0
+                turnedBarX = null
                 approachY = lastY
                 approaches++
             }
@@ -521,15 +596,12 @@ class JevCombatSpecialist(
             }
             CombatActionType.CAST_BURST_Q, CombatActionType.CAST_SKILL_E, CombatActionType.HOLD_SKILL_E,
             CombatActionType.SHIELD_OR_HEAL_SKILL -> {
-                val member = team?.member(key) ?: return
+                team?.member(key) ?: return
                 val burst = d.action == CombatActionType.CAST_BURST_Q
                 val shield = d.action == CombatActionType.SHIELD_OR_HEAL_SKILL
                 if (shield) protectionKey = 0
                 val matched = step?.key == key && (!shield || step.move == ComboMove.E || step.move == ComboMove.HOLD_E)
                 val recast = matched && step?.recast == true
-                if (burst) qUntil[key] = now + member.qCooldownMs
-                else if (recast) recastsLeft--
-                else eUntil[key] = now + member.eCooldownMs
                 if (matched) onStepInput(step, now)
                 pendingCast = Cast(key, burst, shield, matched, now, currentIcon, recast)
             }

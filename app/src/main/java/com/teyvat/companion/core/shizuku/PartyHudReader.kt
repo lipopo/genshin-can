@@ -82,9 +82,20 @@ internal object PartyHudReader {
                 val first = u
                 var thin = 0
                 var bright = 0
+                var limeEdge = 0
                 while (u < end && green(u, y)) {
                     val c = p[y*w+u]
                     val g = c shr 8 and 255
+                    val b = c and 255
+                    // Bright grass can match green() both above and below a real HP strip.
+                    // Require the keyed HUD's yellow-green fill and a narrow chroma peak.
+                    if (slots.keys[i] != 0 && g >= 185 && g - b >= 125 && g - (c shr 16 and 255) in 28..95) {
+                        val top = p[(y-margin)*w+u]
+                        val bottom = p[(y+margin)*w+u]
+                        val topChroma = (top shr 8 and 255) - (top and 255)
+                        val bottomChroma = (bottom shr 8 and 255) - (bottom and 255)
+                        if (g - b >= maxOf(topChroma, bottomChroma) + 18) limeEdge++
+                    }
                     if (g > 167) bright++
                     val above = p[(y-margin)*w+u] shr 8 and 255
                     val below = p[(y+margin)*w+u] shr 8 and 255
@@ -94,7 +105,8 @@ internal object PartyHudReader {
                             g - maxOf(above, below) >= 22)) thin++
                     u++
                 }
-                if (thin > (u - first) * .7f) {
+                if (thin > (u - first) * .7f ||
+                    (limeEdge >= (end - start) * .55f && limeEdge >= (u - first) * .68f)) {
                     // The anti-aliased edges of an otherwise bright bar are muted too.
                     if (bright > (end - start) / 6) brightStrip = true
                     slots.hp[i] = maxOf(slots.hp[i], (u - first).toFloat() / (end - start))

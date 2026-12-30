@@ -167,6 +167,36 @@ class CombatSafetyTest {
         repeat(24) { assertEquals(0, policy.decide(ambiguous).dpad) }
     }
 
+    @Test fun brightGrassRequiresAThinKeyedChromaPeak() {
+        rect(1206, 211, 31, 31, 0xb5805a)
+        rect(1125, 220, 58, 36, 0x91c861)
+        rect(1125, 239, 58, 4, 0x96d530)
+        fun hp() = PartyHudReader.read(pixels, 1280, 800).hp[0]
+        assertEquals(0f, hp(), .001f)
+        rect(1244, 223, 7, 7, 0xffffff)
+        assertTrue(hp() > .9f)
+        rect(1125, 220, 58, 36, 0x96d530)
+        assertEquals(0f, hp(), .001f)
+    }
+
+    @Test fun nightClimbRequiresMinimapAndThreeKeysToOverrideSlateLoading() {
+        fun state() = GenshinScreenStateClassifier().classifyPixels(pixels, 1280, 800).state
+        pixels.fill(0x20242a)
+        rect(550, 376, 110, 40, 0x969696)
+        assertEquals(GenshinScreenState.LOADING_SCREEN, state())
+        rect(118, 85, 35, 35, 0x20faff)
+        rect(24, 15, 52, 55, 0xffffff)
+        assertEquals(GenshinScreenState.LOADING_SCREEN, state())
+        rect(1244, 223, 7, 7, 0xffffff)
+        rect(1252, 291, 7, 7, 0xffffff)
+        rect(1260, 375, 7, 7, 0xffffff)
+        assertTrue(GenshinScreenStateClassifier().classifyPixels(pixels, 1280, 800).minimapPresent)
+        pixels.fill(0)
+        assertEquals(GenshinScreenState.LOADING_SCREEN, state())
+        pixels.fill(0xffffff)
+        assertEquals(GenshinScreenState.LOADING_SCREEN, state())
+    }
+
     @Test fun foodDialogNeedsPanelDishAndBothXboxHints() {
         fun state() = GenshinScreenStateClassifier().classifyPixels(pixels, 1280, 800).state
         rect(420, 220, 440, 350, 0xe8dfca)

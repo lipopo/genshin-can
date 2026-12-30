@@ -168,9 +168,26 @@ class GenshinScreenStateClassifier {
             lum in 120..215 && abs(r - b) < 26
         }
 
+        // 2. Minimap cyan player arrow & circular HUD check (Open World primary anchor)
+        val cyanArrowCount = countPixels(pixels, w, h, 0.092f, 0.125f, 0.105f, 0.155f, 2) { r, g, b ->
+            b > 190 && g > 175 && r < 120 && (b - r) > 85
+        }
+        // Top-left Paimon white portrait badge presence
+        val paimonBright = fracPixels(pixels, w, h, 0.015f, 0.062f, 0.015f, 0.095f, 3) { r, g, b ->
+            r > 200 && g > 195 && b > 190
+        }
+        // In domains the Paimon portrait is replaced by a thinner exit icon.
+        val boss = cyanArrowCount >= 8 && hasBossBar(pixels, w, h)
+        val minimapPresent = cyanArrowCount >= 8 &&
+            (paimonBright > .14f || (boss && paimonBright > .05f && readActiveHpRatio(pixels, w, h) > .02f))
+
+        // A dark cliff can occupy the entire central crop during a night climb.
+        // Only override the slate heuristic when the independent Xbox HUD anchors agree.
+        val slateCandidate = darkSlateLoadFrac > 0.74f && centerElementIcons > 0.012f
+        val visibleParty = if (slateCandidate && minimapPresent) PartyHudReader.read(pixels, w, h) else null
+        val keyedWorld = visibleParty != null && visibleParty.keys.all { it != 0 }
         if (whiteFrac > 0.74f || blackFrac > 0.82f || creamWhiteFrac > 0.72f ||
-            (darkSlateLoadFrac > 0.74f && centerElementIcons > 0.012f) ||
-            meanLum < 26f || meanLum > 232f
+            (slateCandidate && !keyedWorld) || meanLum < 26f || meanLum > 232f
         ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.LOADING_SCREEN,
@@ -184,19 +201,6 @@ class GenshinScreenStateClassifier {
                 classifyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
             )
         }
-
-        // 2. Minimap cyan player arrow & circular HUD check (Open World primary anchor)
-        val cyanArrowCount = countPixels(pixels, w, h, 0.092f, 0.125f, 0.105f, 0.155f, 2) { r, g, b ->
-            b > 190 && g > 175 && r < 120 && (b - r) > 85
-        }
-        // Top-left Paimon white portrait badge presence
-        val paimonBright = fracPixels(pixels, w, h, 0.015f, 0.062f, 0.015f, 0.095f, 3) { r, g, b ->
-            r > 200 && g > 195 && b > 190
-        }
-        // In domains the Paimon portrait is replaced by a thinner exit icon.
-        val boss = cyanArrowCount >= 8 && hasBossBar(pixels, w, h)
-        val minimapPresent = cyanArrowCount >= 8 &&
-            (paimonBright > .14f || (boss && paimonBright > .05f && readActiveHpRatio(pixels, w, h) > .02f))
 
         // Check before the world HUD, reward and wipe classifiers. The minimap can show through.
         val foodState = reviveFoodState(pixels, w, h)
@@ -240,7 +244,21 @@ class GenshinScreenStateClassifier {
         val welkinTopRightDark = fracPixels(pixels, w, h, 0.76f, 0.96f, 0.12f, 0.48f, 6) { r, g, b ->
             (299 * r + 587 * g + 114 * b) / 1000 < 62
         }
-        if (!minimapPresent && outerDark > 0.50f && welkinTopRightDark > 0.55f &&
+        // The translucent 16:10 variant has a white title and remaining-days line over daylight.
+        // Keep the original gold variant separate and require the bilateral moon + central crest.
+        fun moonWing(x0: Float, x1: Float) = fracPixels(pixels,w,h,x0,x1,.282f,.431f,3) { r,g,b ->
+            b >= 180 && b - r > 20 && g > 112
+        }
+        fun cream(y0: Float, y1: Float) = fracPixels(pixels,w,h,.381f,.619f,y0,y1,2) { r,g,b ->
+            r > 202 && g > 195 && b > 167 && r >= b
+        }
+        val silverMoon = !minimapPresent && welkinMoonBlue > .26f &&
+            moonWing(.405f,.438f) > .35f && moonWing(.562f,.595f) > .35f &&
+            cream(.778f,.815f) > .07f && cream(.828f,.857f) > .014f &&
+            fracPixels(pixels,w,h,.448f,.552f,.61f,.69f,3) { r,g,b ->
+                b >= 100 && b-r > 30 && b-g > 18
+            } > .22f
+        if (silverMoon || !minimapPresent && outerDark > 0.50f && welkinTopRightDark > 0.55f &&
             welkinMoonBlue > 0.08f && welkinBottomGold > 0.010f
         ) {
             return ScreenStateSnapshot(
@@ -252,6 +270,24 @@ class GenshinScreenStateClassifier {
             )
         }
 
+        // The single primogem receipt still expects touch even if a controller is attached.
+        if (!minimapPresent && cream(.278f,.306f) > .021f &&
+            fracPixels(pixels,w,h,.458f,.542f,.36f,.482f,2) { r,g,b ->
+                r > 180 && r-b > 52 && g > 100
+            } > .32f &&
+            fracPixels(pixels,w,h,.48f,.52f,.392f,.465f,2) { r,g,b ->
+                b > 180 && b-r > 25 && g > 144
+            } > .11f &&
+            fracPixels(pixels,w,h,.463f,.537f,.49f,.513f,2) { r,g,b ->
+                minOf(r,g,b) > 190
+            } > .50f &&
+            fracPixels(pixels,w,h,.44f,.56f,.874f,.901f,2) { r,g,b ->
+                r > 164 && g > 155 && b > 136 && r >= b
+            } > .045f) {
+            return ScreenStateSnapshot(GenshinScreenState.REWARD_POPUP, .94f,
+                GenshinControlMode.TOUCH_SCREEN, detail = "原石获得回执，点击空白区域继续")
+        }
+
         // 5. Open World check -> Distinguish Xbox Gamepad Mode vs Touch Screen Mode!
         if (minimapPresent) {
             val xboxScore = computeXboxHudScore(pixels, w, h)
@@ -259,7 +295,7 @@ class GenshinScreenStateClassifier {
             val controlMode = if (isXbox) GenshinControlMode.XBOX_GAMEPAD else GenshinControlMode.TOUCH_SCREEN
 
             val activeHp = readActiveHpRatio(pixels, w, h)
-            val party = PartyHudReader.read(pixels, w, h)
+            val party = visibleParty ?: PartyHudReader.read(pixels, w, h)
             val partyHps = party.hp
             val aliveOffField = partyHps.count { it > 0.04f }
             val partyAliveCount = (if (activeHp > 0.02f) 1 else 0) + aliveOffField

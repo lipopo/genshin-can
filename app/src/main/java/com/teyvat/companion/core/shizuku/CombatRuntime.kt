@@ -28,10 +28,22 @@ internal class CombatRuntime(
                 require(it.inputDim == JevCombatSpecialist.FEATURE_DIM)
             }
         }.onFailure { log("战斗权重缺失或不兼容，已回退规则") }.getOrNull() else null
-        specialist = JevCombatSpecialist(team, net)
+        specialist = JevCombatSpecialist(team, net, log)
         log("战斗策略 ${if (net == null) CombatMode.RULES else team?.mode} · ${team?.rotation?.size ?: 0} 步连招")
         logger.open()
         if (!logger.isOpen) log("战斗回放无法写入 ${dir.path}")
+    }
+
+    // On farmer-pad the burst cut-in can alternate UNKNOWN and WORLD_MAP.
+    // Never allow generic UI dismissal to inject a button into this short window.
+    fun deferBurstUi(s: ScreenStateSnapshot, now: Long): Boolean {
+        if (!fighting || !specialist.isInBurstCinematic(now) || s.isGamepadReady) return false
+        when (s.state) {
+            GenshinScreenState.UNKNOWN, GenshinScreenState.WORLD_MAP,
+            GenshinScreenState.LOADING_SCREEN -> specialist.noteHiddenHud(now)
+            else -> return false
+        }
+        return true
     }
 
     fun observe(active: Boolean, s: ScreenStateSnapshot, now: Long) {
@@ -53,13 +65,16 @@ internal class CombatRuntime(
                 interrupt()
             } else if (s.state == GenshinScreenState.UNKNOWN && specialist.isInBurstCinematic(now)) {
                 // 5-star Burst animations hide the HUD briefly (~1.8s); keep pendingCast & transition intact.
+                specialist.noteHiddenHud(now)
                 return
             } else {
                 interrupt()
             }
+        } else if (lastMs >= 0 && now - lastMs > 2800 && !specialist.isInBurstCinematic(now)) {
+            interrupt()
         } else if (!s.combatEngaged) {
-            specialist.cancelPendingSwap()
-        } else if (lastMs >= 0 && now - lastMs > 2800 && !specialist.isInBurstCinematic(now)) interrupt()
+            specialist.checkCast(s, now)
+        }
     }
 
     fun record(now: Long, s: ScreenStateSnapshot, d: CombatDecision) {
