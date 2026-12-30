@@ -6,7 +6,7 @@
 
 [使用说明和逐轮记录](WORLD_GATHER.md) · [下一步与验收条件](REPAIR_PLAN.md#world-gather)
 
-**已验证的范围**　farmer-pad、中文 Xbox 布局、蒙德风起地/清泉镇地表与墙面短途。累计画面与自动核验确认：薄荷 ×1、日落果 ×1、甜甜花 ×2、蘑菇 ×2、松果 ×2、**风车菊 ×2**（`1078` 聚集优先 + `1083` `VISUAL_LOCK` 视觉引导）、**墙面慕风蘑菇 ×1**（`11718`，攀爬状态下自动核验 `before=0 now=1`）。已落地 `GatherTargetTracker`（收敛视觉伺服 + 闪烁记忆 + 静止误闪光拉黑）、`LocalObstacleMemory`（`gather_obstacles.csv` 局部障碍软惩罚与 `OverlandPilot` 侧翼绕行）及 `CombatRuntime.deferBurstUi` 爆发动画防误判 `TITLE_OR_DOOR`。但仍仅覆盖有限路线，不能推算全地图 18,435 点整体成功率。
+**已验证的范围**　farmer-pad、中文 Xbox 布局、蒙德风起地/清泉镇地表与墙面短途。累计画面与自动核验确认：薄荷 ×1、日落果 ×1、甜甜花 ×2、蘑菇 ×2、松果 ×2、**风车菊 ×3**（`1078` 聚集优先 + `1083` `VISUAL_LOCK` 视觉引导与 `p1_verify` 账号隔离续跑）、**墙面慕风蘑菇 ×1**（`11718`，攀爬状态下自动核验 `before=0 now=1`）。已落地 `GatherTargetTracker`、`LocalObstacleMemory`、`GatherAccountScope`（多账号隔离）、`GatherRegionStats`、`GatherRouteScorer`（动态收益/地形/传送/聚集评分）、`CombatRuntime.deferBurstUi` 爆发防误判与 `tools/desensitize_gather_replay.py` 脱敏回放包。同时已在 Colab T4 完成 16,843 条 64D 真机转移与 1,326 条 `combat_v2` 转移的会话隔离对照训练与 Kotlin `<6e-7` 数值对齐，实验权重保留本地，生产权重继续采用稳定的 V8+V4。但仍仅覆盖有限路线，不能推算全地图 18,435 点整体成功率。
 
 | 限制 | 对使用者的影响 | 当前建议 |
 |---|---|---|

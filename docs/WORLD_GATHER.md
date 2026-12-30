@@ -42,6 +42,7 @@ adb -s farmer-pad:5555 shell am start -W -n com.teyvat.companion.field/com.teyva
 |---|---|
 | `gather_material` | 省略时选择全目录。材料中文全名按半角或全角逗号分隔，未知名称会报错。 |
 | `gather_stops` | 本轮巡查点数上限，含空点和受阻点。默认 0，表示没有点数上限。 |
+| `gather_account` | 可选账号隔离标识，默认 `default`（兼容根目录旧账本）；非默认账号隔离存储于 `gather_profiles/<id>/`（含独立账本、障碍记忆与区域收益统计）。 |
 | `max_ticks` | 决策帧预算，默认 15,000。即使未设点数上限，到达预算仍会停止。 |
 | `allow_teleport` | 命令行默认关闭。开启后由路径规划器决定是否值得传送。 |
 
@@ -124,8 +125,10 @@ adb -s farmer-pad:5555 shell tail -n 15 /sdcard/Android/data/com.teyvat.companio
 | p0-v6 (`stageAD_p0_v6`) | 验证 `LocalObstacleMemory` 毫秒时钟落盘与换点重复障碍保护。从房檐攀爬下撤落地站稳，`gather_obstacles.csv` 持久化 `(200,354) count=2` | 巡查 2 点均记 BLOCKED，按重复同区保护安全落地停机，随后补齐 `OverlandPilot` 接入 `flankGoal` |
 | p0-v7 (`stageAD_windwheel_v7`) | 风起地神像周边风车菊测试。`#1083` 触发 `gather_detour flank=(489,373)` 实机绕障将距离由 `12.7` 收敛至 `4.7`；遇敌自主切战斗放 E/Q 后，五星爆发动画期过亮帧被误判 `TITLE_OR_DOOR` 中止采集 | 巡查 3 点记 EMPTY，暴露 `CombatRuntime.deferBurstUi` 需放行爆发窗内 `TITLE_OR_DOOR` 假阳性 |
 | p0-v8 (`stageAC_windrise_v8`) | 补齐 `deferBurstUi` `TITLE_OR_DOOR` 防护后风起地 8 点连采（薄荷/甜甜花/风车菊）。`#1078` 读到 `风车菊` 即刻按 X 并在 575ms 核验入包并触发同类聚集优先；`#1083` 由 `VisualTargetTracker`（`VISUAL_LOCK + mem=true`）将距离从 `4.55 → 0.86 → 0` 引导后 565ms 核验入包。`gather_probe` 46 样本 `age_p50=131ms / p95=141ms` | **巡查 8/8 点全部完成（`PARTIAL_SUCCESS`），`#1078`、`#1083` 风车菊 2 次按 X 全部 `RECEIPT`（100% 核验转化），0 误按、0 受阻、0 阵亡、35.0°C** |
+| p1-t1 (`p1_t1_bg_resume`) | 上线 `GatherAccountScope`、`GatherRegionStats` 与 `GatherRouteScorer`。第一段切至系统设置后 4 秒内触发 `FINISH [BLOCKED] 原神已离开前台，停止采集`；第二段切回原神使用 `account=p1_verify` 续跑 4 点，`#1083` 风车菊借 `VISUAL_LOCK` 于 1099ms 自动核验入包，并独立落盘 `gather_profiles/p1_verify/{gather_ledger,gather_stats}.csv`，`default` 账本行数 34→34 零污染 | **切后台零盲操验证通过 + 账号隔离验证通过 + 4/4 点完成（`#1083` 记为 RECEIPT）** |
+| p1-t2 (`p1_t2_cross_region_tp_v2/v3`) | 使用 `account=p1_verify` + `allow_teleport=true` 测试跨区 `小灯草`（751u 外奔狼领）。`GatherRouteScorer` 正确输出 `tp=true` 选中 `#17932`；首测暴露大地图失败退出未等待关图与手柄磁吸偏移，修复 `closeMapToOpenWorld()` 并在 v2 验证失败退图后安全恢复徒步/接战，随后补充 11px 磁吸确认放行；v3 运行中设备前台切至用户语音应用，前台保护再次零干扰停机 | `GatherRouteScorer` 传送折算与安全退图已实机验证；完整跨区落地采获待设备空闲后补跑一轮确认 |
 
-上述新增 P0 迭代合计新增 **5 次自动确认回执**（`蘑菇 #9050`、`松果 #6051`、`慕风蘑菇 #11718` 首次墙面攀爬实采、`风车菊 #1078`、`风车菊 #1083` 视觉锁定引导实采；另含 `stageA_p0_v1` 独立包复测 `松果 #6051`），全程 0 误按非目标提示、0 阵亡、温度 34.0–36.2°C、近点决策中位数 `131 ms`（P95 `141 ms`）。离线全量单测增至 **168 项（含 `GatherTargetTracker`、`LocalObstacleMemory`、易混容错、禁用词黑名单、攀爬侧移下撤与 `deferBurstUi` 回归）**。
+上述 P0+P1 实机迭代合计新增 **6 次独立自动确认回执**（`蘑菇 #9050`、`松果 #6051`、`慕风蘑菇 #11718` 首次墙面攀爬实采、`风车菊 #1078`、`风车菊 #1083` ×2；另含 `stageA_p0_v1` 复测 `松果 #6051`），全程 0 误按非目标提示、0 阵亡、温度 33.0–36.2°C、近点决策中位数 `131 ms`（P95 `141 ms`）。另通过 `tools/desensitize_gather_replay.py` 生成本地脱敏回放包（12 帧脱敏画面 + 22 条提示 + 6 组真实回执），经 `DeviceFrameProbeTest -PdeviceFrames=build/gather-replay-desensitized` 全量通过。离线全量单测增至 **171 项**。
 
 上述轮次的获得提示合计对应 5 件材料，其中 3 件由助手自动确认，另 2 件由画面核对。最后两轮验证的是脱困，未验证慕风蘑菇采集成功。建筑附近仍可能从地面反复接近墙上或屋顶的候选坐标。当前只在地面检查选中行，攀爬中不会触发拾取。后续需保存候选材料的高度或附着面信息，识别可接近的一侧，并验证绕开同一障碍后能否实际拾取。
 

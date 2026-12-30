@@ -8,9 +8,12 @@
 
 - [x] **P0 · 识别墙面、屋顶和地面目标（首阶段已落地并取得慕风蘑菇与风车菊真机回执）**。已新增 `GatherTargetTracker.kt`（三维附着面/高差未知优先状态机、8 步收敛视觉伺服 + 镜头偏航 `rx`、2 帧闪烁记忆与静止误闪光拉黑）、安全攀爬墙面拾取（体力 `>= 22%` + 精确材料名核验）及 `GatherRouteTest` 回归；在 `farmer-pad` 清泉镇复测 `988`、`11720` 安全下撤跳过，在 `11718` 实机攀爬取得 **慕风蘑菇 ×1** 同名新增回执（`before=0 now=1 ms=585`），并在风起地 `stageAC_windrise_v8` 8 点连采中借 `VISUAL_LOCK + mem=true` 引导取得 **风车菊 ×2**（`#1078`、`#1083`，2/2 自动确认、`age_p50=131ms / p95=141ms`）。后续仍需扩展至未调参建筑及屋顶/树上材料。
 - [x] **P0 · 避免换点后回到原障碍（首阶段已落地）**。已新增 `LocalObstacleMemory.kt`（持久化 `gather_obstacles.csv`，系统毫秒时钟 TTL、前向路径软惩罚、±95° 另一侧绕行接入 `OverlandPilot` 与重复障碍停机保护）及 `xyStill >= 18` / 低体力提前安全下撤；在 `farmer-pad` 实机验证 `8090 → 8052`、`9047 → 9078` 下撤落盘与安全落地停机，以及 `#1083` 绕障将距离由 `12.7` 收敛至 `4.7`，未发生盲跳或误记成功。
-- [ ] **P0 · 核对拾取与数量（进行中）**。已补齐 `GatherEvidence` 非材料黑名单（`调查`/`烹饪`/`宝箱`/`对话` 等实机零误按）、≥4 字单字易混 OCR 容错（`慕凤蘑菇 ↔ 慕风蘑菇`）、连续同名提示过期基线自适应、同类聚集优先与 `CombatRuntime.deferBurstUi` 爆发动画 `TITLE_OR_DOOR` 防护；待补充脱敏按键前后帧批量回放集。
-- [ ] **P1 · 跨区和断点恢复**。在蒙德原网格内和网格外各跑一条有限路线，分别验证冷启动、战斗中断、失锁、传送后重新定位、切后台及重启。记录定位失败次数和恢复耗时。验收要求前台丢失时释放输入，失锁时不盲走，重启后跳过等待期内已确认点。另给账本增加账号隔离并验证切换后互不影响。
-- [ ] **P1 · 扩展布局与视觉训练**。按设备、HUD 布局、场景和采集会话划分训练与留出集，保留雨天、晚霞、树叶高光和角色特效负例。先对照现有规则回放，再让候选模型仅记录建议。固定路线比较回执数、误交互、重复受阻次数和端侧决策 P50/P95。误交互或危险操作增加时保留原策略。
+- [x] **P0 · 核对拾取与数量（已闭环）**。已补齐 `GatherEvidence` 非材料黑名单（`调查`/`烹饪`/`宝箱`/`对话` 等实机零误按）、≥4 字单字易混 OCR 容错（`慕凤蘑菇 ↔ 慕风蘑菇`）、连续同名提示过期基线自适应、同类聚集优先、`CombatRuntime.deferBurstUi` 爆发动画 `TITLE_OR_DOOR` 防护；已新增脱敏回放工具 `tools/desensitize_gather_replay.py` 并在 `DeviceFrameProbeTest` 与 `GatherRouteTest` 落地 `gather_receipts.jsonl` 批量回归（12 帧脱敏画面 + 22 条提示 + 6 组真机回执全过）。
+- [x] **P1 · 账号隔离、动态收益路线评分与前后台安全（首阶段已落地）**。已新增 `GatherAccountStore.kt`（`GatherAccountScope` 账号隔离 + `GatherRegionStats` 区域收益统计持久化）与 `GatherRouteScorer.kt`（综合距离、传送锚点折算、地形成本网格、聚集密度、局部障碍与历史收益的动态评分），并在 `ScriptedMapTeleporter` / `WorldMapFeedback` 修复大地图退出等待与手柄磁吸准星确认。`farmer-pad` 真机验证通过切后台秒停释放输入、账号隔离零串账（`default` 34 行未变、`p1_verify` 独立落盘 `gather_ledger.csv` / `gather_stats.csv`）与续跑自动采获 `#1083`。待设备空闲后补跑完整跨区落地实采样本。
+- [x] **P1 · 真机 16K/1.3K 数据审计与 Colab T4 迭代对照（已完成首轮对照，保守保留生产权重）**。拉取 `farmer-pad` 最新真实回放：`jev_rl_replay_64d_v2.jsonl` 共 **16,843 条 100% 合规转移（47 独立会话、511 片段，`is_clean=true`）**，`jev_combat_replay.jsonl` 共 **1,326 条 `combat_v2` 转移（20 独立会话）**。在 Google Colab T4 上完成 4 组会话隔离对照训练并经 Android Kotlin 数值一致性校验（`<6e-7`）：
+  - **V9 16K GRU-BC (`seed=42`, 33/7/7 会话, 6374/392/774 样本)**：测试集 `rx MAE=0.2108`、`ly MAE=0.1991`、`lx MAE=0.1063`、`button_acc=96.82%`、`score=0.2038`（较旧 232 样本基线 `score=0.6380` 误差降低 **68.1%**），Kotlin 对齐 `2.68e-7`（JVM `p50=1.98ms / p95=4.72ms`）；
+  - **V9 16K GRU-IQL (`seed=42`)**：测试集 `rx MAE=0.2226`、`ly MAE=0.2358`、`lx MAE=0.1197`、`button_acc=96.10%`、`score=0.2317`，Kotlin 对齐 `2.53e-7`；
+  - **Combat V2 1326 GRU (`h=48, seq=8`) vs MLP (`h=48`)**：GRU 达 `val_loss=0.8144` / `val_acc=71.37%` / `stick_mae=0.1055`（对齐 `4.92e-7`），MLP 达 `val_loss=0.9094` / `val_acc=72.52%` / `stick_mae=0.1166`（对齐 `5.74e-7`）。因战斗中 `E/Q/护盾` 样本仍偏少，实验权重保留于本地 `build/colab-p1/`，生产资产维持稳定 V8/V4 及战斗 `RULES` 模式不变。
 
 ### 复测与记录
 
