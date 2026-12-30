@@ -127,6 +127,33 @@ adb -s farmer-pad:5555 shell tail -n 15 /sdcard/Android/data/com.teyvat.companio
 | p0-v8 (`stageAC_windrise_v8`) | 补齐 `deferBurstUi` `TITLE_OR_DOOR` 防护后风起地 8 点连采（薄荷/甜甜花/风车菊）。`#1078` 读到 `风车菊` 即刻按 X 并在 575ms 核验入包并触发同类聚集优先；`#1083` 由 `VisualTargetTracker`（`VISUAL_LOCK + mem=true`）将距离从 `4.55 → 0.86 → 0` 引导后 565ms 核验入包。`gather_probe` 46 样本 `age_p50=131ms / p95=141ms` | **巡查 8/8 点全部完成（`PARTIAL_SUCCESS`），`#1078`、`#1083` 风车菊 2 次按 X 全部 `RECEIPT`（100% 核验转化），0 误按、0 受阻、0 阵亡、35.0°C** |
 | p1-t1 (`p1_t1_bg_resume`) | 上线 `GatherAccountScope`、`GatherRegionStats` 与 `GatherRouteScorer`。第一段切至系统设置后 4 秒内触发 `FINISH [BLOCKED] 原神已离开前台，停止采集`；第二段切回原神使用 `account=p1_verify` 续跑 4 点，`#1083` 风车菊借 `VISUAL_LOCK` 于 1099ms 自动核验入包，并独立落盘 `gather_profiles/p1_verify/{gather_ledger,gather_stats}.csv`，`default` 账本行数 34→34 零污染 | **切后台零盲操验证通过 + 账号隔离验证通过 + 4/4 点完成（`#1083` 记为 RECEIPT）** |
 | p1-t2 (`p1_t2_cross_region_tp_v2/v3`) | 使用 `account=p1_verify` + `allow_teleport=true` 测试跨区 `小灯草`（751u 外奔狼领）。`GatherRouteScorer` 正确输出 `tp=true` 选中 `#17932`；首测暴露大地图失败退出未等待关图与手柄磁吸偏移，修复 `closeMapToOpenWorld()` 并在 v2 验证失败退图后安全恢复徒步/接战，随后补充 11px 磁吸确认放行；v3 运行中设备前台切至用户语音应用，前台保护再次零干扰停机 | `GatherRouteScorer` 传送折算与安全退图已实机验证；完整跨区落地采获待设备空闲后补跑一轮确认 |
+| demo-s1/s2 (`live_demo`) | 两阶段全程端侧自主演示（`account=live_demo`，电池 100%，29.0–35.0°C）：S1（195s）大地图退图后从风起地沿道路徒步抵达清泉镇/晨曦酒庄岔路口，途中自主清理 3 次遇敌且零卡死；S2（225s）多材料连采同步触发动态评分（`ter/cl`）、2 次战斗抢占与爆发切镜保护（`burst_hud_wait`）、5 步收敛 `VISUAL_LOCK`、`#10639` 攀爬受阻下撤并落盘 `gather_obstacles.csv`、相邻材料 `甜甜花×5` 零误按，切换 `#68086` 后 577ms 自动确认 `甜甜花1`（`RECEIPT`） | **独立账号 `live_demo` 全模块联调通过（4 点结算、`#68086` 记 RECEIPT、2 处障碍与 3 组区域统计独立落盘，0 阵亡、0 误交互）** |
+
+## 下一步实战指导
+
+### 1. 日常采集怎么跑最稳（推荐命令）
+- **多账号隔离短途连采**（不干扰默认账本与 `.field` 数据）：
+  ```bash
+  adb -s farmer-pad:5555 shell am start -W -n com.teyvat.companion/com.teyvat.companion.MainActivity \
+    --ez start_overlay true --ez move_to_back true \
+    --es start_mission WORLD_GATHER --es gather_account main_daily \
+    --es gather_material "风车菊,薄荷,甜甜花,蘑菇,松果" \
+    --ei gather_stops 10 --ei max_ticks 360 --ez allow_teleport false
+  ```
+- **墙面特产专项**（清泉镇/蒙德城墙 `慕风蘑菇`）：保持体力充沛且先站在建筑区附近，建议 `gather_stops 6`、`max_ticks 240`、`allow_teleport false`。
+- **随时急停与核账**：点击悬浮球「急停」，或切出原神前台（4 秒内自动释放手柄停机）；核对账本与区域收益：
+  ```bash
+  adb -s farmer-pad:5555 shell "tail -n 20 /sdcard/Android/data/com.teyvat.companion/files/gather_profiles/main_daily/gather_ledger.csv"
+  adb -s farmer-pad:5555 shell "cat /sdcard/Android/data/com.teyvat.companion/files/gather_profiles/main_daily/gather_stats.csv"
+  ```
+
+### 2. 跨区传送抽屉校准（待补 1 项精准修复）
+- 实测中奔狼领锚点磁吸定位已触发按 `B`，但 `isTeleportDrawerVisible` 在该锚点误判未弹出抽屉而退回徒步。下一步在打开奔狼领锚点传送抽屉时抓 1 帧原图，核对右侧抽屉亮度/图标锚点阈值并纳入 `DeviceFrameProbeTest`，即可打通全图无人工跨区传送连采。
+
+### 3. 模型闭环升级节奏（采集 + 跑图 + 战斗）
+1. **每次跑图/采集结束后**，拉取最新的 `jev_rl_replay_64d_v2.jsonl` 与 `jev_combat_replay.jsonl`，先跑 `python3 ml/data_validator.py` 确认 `is_clean=true`；
+2. **导航策略升级**：当前 16,843 条 64D 实测数据训出的 V9 GRU-BC 测试集误差已较旧基线下降 **68.1%**（`score=0.2038`，Kotlin 对齐 `2.68e-7`），下一步先通过 `SHADOW` 旁路对比 V8+V4，再评估小步长 `ACTIVE` 灰度；
+3. **战斗经验积累**：见 [COMBAT_POLICY.md](COMBAT_POLICY.md#下一步实战指导)。
 
 上述 P0+P1 实机迭代合计新增 **6 次独立自动确认回执**（`蘑菇 #9050`、`松果 #6051`、`慕风蘑菇 #11718` 首次墙面攀爬实采、`风车菊 #1078`、`风车菊 #1083` ×2；另含 `stageA_p0_v1` 复测 `松果 #6051`），全程 0 误按非目标提示、0 阵亡、温度 33.0–36.2°C、近点决策中位数 `131 ms`（P95 `141 ms`）。另通过 `tools/desensitize_gather_replay.py` 生成本地脱敏回放包（12 帧脱敏画面 + 22 条提示 + 6 组真实回执），经 `DeviceFrameProbeTest -PdeviceFrames=build/gather-replay-desensitized` 全量通过。离线全量单测增至 **171 项**。
 

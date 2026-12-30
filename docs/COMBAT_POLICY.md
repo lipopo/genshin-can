@@ -77,3 +77,19 @@ python ml/train_combat_policy.py --data data/jev_combat_replay.jsonl \
 同一队伍、营地和镜头设置下分别复跑 RULES、SHADOW、ACTIVE。分开统计方向误差、由发现目标到首次有效命中的耗时、切人确认失败率、空放 E/Q、错序、续盾间隔、敌人消失后的多余输入、退出耗时与误清场次数。对照逐帧视频检查实际效果，不能只看动作分类准确率。
 
 在 farmer-pad 上分别量取抓帧、HUD 提取、地形网络、战斗推理、门禁与手柄写入的 p50/p95，记录长时间发热和掉帧。优先比较 48 隐层 GRU 与同宽 MLP。只有实战收益稳定且端侧开销可接受才启用主动控制。若主要错误来自目标漏检，优先改进视觉证据和标注。
+
+## 下一步实战指导
+
+截至 2026-12-30，`jev_combat_replay.jsonl` 已自动累积 **1,326 条 `combat_v2` 样本（20 个独立会话）**，Colab T4 上 48 隐层 GRU 达 `val_loss=0.8144 / val_acc=71.37% / stick_mae=0.1055`（Kotlin 对齐 `4.92e-7`），但核心技能样本（`CAST_SKILL_E=15`、`SHIELD_OR_HEAL_SKILL=4`、`CAST_BURST_Q=3`）仍偏稀缺，`FACE_TARGET + WAIT_OBSERVE` 占 85%。按以下四步高效攒高质量战斗经验并平滑升级：
+
+1. **定向高密度清营采样（提高 E/Q/闪避占比）**：满血状态下使用 `CLEAR_CAMP` 轮换近战营地、远程丘丘人、木盾/岩盾怪与水边营地，每次运行自动追加至 `/sdcard/Android/data/<包名>/files/jev_combat_replay.jsonl`；
+2. **定期拉取并云端复训对照**：
+   ```bash
+   adb -s farmer-pad:5555 pull /sdcard/Android/data/com.teyvat.companion/files/jev_combat_replay.jsonl build/device-audit/
+   python3 ml/colab_job.py --combat-data build/device-audit/jev_combat_replay.jsonl \
+     --out-dir build/colab-combat --encoder gru --hidden-dim 48 --epochs 40 --seed 42
+   ./gradlew :app:testDebugUnitTest --offline -PcombatPolicyDir=build/colab-combat/<job>/combat_gru_42 \
+     --tests "*CombatSafetyTest.optionalExportedCombatPolicyMatchesPythonParity"
+   ```
+3. **先 `SHADOW` 后 `ACTIVE` 灰度验证**：把通过数值对齐（`<1e-4`）的 `jev_combat_policy.json` 推到设备目录，先将 `combat_team.json` 中 `mode` 改为 `"SHADOW"` 跑 3–5 个营地核对一致率与护盾/技能建议，确认零误切、零落水且清营更快后再切 `"ACTIVE"`；
+4. **突破规则天花板**：后续在 `train_combat_policy.py` 引入基于 `cast_check` 成功、敌方血条掉血速率与低掉血清营的加权/离线 RL（AWR/IQL），并支持旁路录制人工手柄示范，让模型学到超越规则的聚怪、闪避与爆发时机。
