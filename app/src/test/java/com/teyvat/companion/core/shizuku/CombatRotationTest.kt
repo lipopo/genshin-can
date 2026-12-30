@@ -251,6 +251,7 @@ class CombatRotationTest {
             assertTrue(runtime.deferBurstUi(cinematic, 1350))
             val falseMap = cinematic.copy(state = GenshinScreenState.WORLD_MAP)
             assertTrue(runtime.deferBurstUi(falseMap, 1650))
+            assertTrue(runtime.deferBurstUi(cinematic.copy(state = GenshinScreenState.TITLE_OR_DOOR), 1680))
             assertFalse(runtime.deferBurstUi(cinematic.copy(state = GenshinScreenState.DEATH_REVIVE), 1700))
             assertFalse(runtime.deferBurstUi(falseMap, 3000))
             runtime.observe(true, cinematic, 1350)

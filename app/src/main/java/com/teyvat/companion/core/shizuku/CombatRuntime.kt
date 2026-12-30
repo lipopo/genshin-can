@@ -34,13 +34,13 @@ internal class CombatRuntime(
         if (!logger.isOpen) log("战斗回放无法写入 ${dir.path}")
     }
 
-    // On farmer-pad the burst cut-in can alternate UNKNOWN and WORLD_MAP.
-    // Never allow generic UI dismissal to inject a button into this short window.
+    // On farmer-pad the burst cut-in can alternate UNKNOWN, WORLD_MAP, LOADING_SCREEN, or bright TITLE_SCREEN.
+    // Never allow generic UI dismissal or gather abort to trigger inside this short burst window.
     fun deferBurstUi(s: ScreenStateSnapshot, now: Long): Boolean {
         if (!fighting || !specialist.isInBurstCinematic(now) || s.isGamepadReady) return false
         when (s.state) {
             GenshinScreenState.UNKNOWN, GenshinScreenState.WORLD_MAP,
-            GenshinScreenState.LOADING_SCREEN -> specialist.noteHiddenHud(now)
+            GenshinScreenState.LOADING_SCREEN, GenshinScreenState.TITLE_OR_DOOR -> specialist.noteHiddenHud(now)
             else -> return false
         }
         return true
