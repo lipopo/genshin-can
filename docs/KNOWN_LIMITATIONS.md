@@ -6,7 +6,7 @@
 
 [使用说明和逐轮记录](WORLD_GATHER.md) · [下一步与验收条件](REPAIR_PLAN.md#world-gather)
 
-**已验证的范围**　farmer-pad、中文 Xbox 布局、蒙德地表短途。跨多个构建，画面确认薄荷 ×1、日落果 ×1、甜甜花 ×2、蘑菇 ×1。其中甜甜花和蘑菇共 3 次自动记账，前两次漏读数量，原记录为 `UNVERIFIED`。这组数据不能推算当前构建的采集成功率。最后两轮只验证了脱困，慕风蘑菇未采到。
+**已验证的范围**　farmer-pad、中文 Xbox 布局、蒙德风起地/清泉镇地表与墙面短途。累计画面与自动核验确认：薄荷 ×1、日落果 ×1、甜甜花 ×2、蘑菇 ×2、松果 ×2、**风车菊 ×2**（`1078` 聚集优先 + `1083` `VISUAL_LOCK` 视觉引导）、**墙面慕风蘑菇 ×1**（`11718`，攀爬状态下自动核验 `before=0 now=1`）。已落地 `GatherTargetTracker`（收敛视觉伺服 + 闪烁记忆 + 静止误闪光拉黑）、`LocalObstacleMemory`（`gather_obstacles.csv` 局部障碍软惩罚与 `OverlandPilot` 侧翼绕行）及 `CombatRuntime.deferBurstUi` 爆发动画防误判 `TITLE_OR_DOOR`。但仍仅覆盖有限路线，不能推算全地图 18,435 点整体成功率。
 
 | 限制 | 对使用者的影响 | 当前建议 |
 |---|---|---|
