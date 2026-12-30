@@ -128,7 +128,9 @@ internal class GatherThreat {
 internal class GatherRoute(
     nodes: List<GatherNode>, request: String, private val ledger: File,
     private val maxStops: Int, now: Long = System.currentTimeMillis(),
-    val obstacles: LocalObstacleMemory = LocalObstacleMemory()
+    val obstacles: LocalObstacleMemory = LocalObstacleMemory(),
+    val stats: GatherRegionStats = GatherRegionStats(),
+    val scorer: GatherRouteScorer = GatherRouteScorer()
 ) {
     private val names = request.split(',', '，').map { it.trim() }.filter { it.isNotBlank() }.toSet()
     val requestedNames: Set<String> get() = names
@@ -163,6 +165,8 @@ internal class GatherRoute(
     var pitchedDown = false
     var flankGoal: NavPoint? = null
     var flankAttempts = 0
+    var lastScoreBreakdown: RouteScoreBreakdown? = null
+        private set
     private var lastReceiptMaterial: String? = null
     private var lastReceiptPos: NavPoint? = null
     var climb = GatherClimbRecovery()
@@ -252,15 +256,29 @@ internal class GatherRoute(
         current?.let { return it }
         if (maxStops > 0 && visited >= maxStops) return null
         val penalty = localMisses.filterValues { misses -> misses.count { pos.distanceTo(it) <= 100f } >= 2 }.keys
-        val index = pending.indices.minByOrNull {
-            val candidate = pending[it]
-            val clusterBonus = if (candidate.material == lastReceiptMaterial &&
-                (lastReceiptPos?.distanceTo(candidate.pos) ?: Float.MAX_VALUE) <= 16f) -12f else 0f
-            pos.distanceTo(candidate.pos) +
-                clusterBonus +
-                (if (candidate.material in penalty) 75f else 0f) +
-                obstacles.routePenalty(pos, candidate.pos, nowMs)
-        } ?: return null
+        var bestIdx = -1
+        var bestScore: RouteScoreBreakdown? = null
+        for (i in pending.indices) {
+            val candidate = pending[i]
+            val score = scorer.score(
+                pos = pos,
+                candidate = candidate,
+                pending = pending,
+                obstacles = obstacles,
+                stats = stats,
+                deferredMaterials = penalty,
+                lastReceiptMaterial = lastReceiptMaterial,
+                lastReceiptPos = lastReceiptPos,
+                nowMs = nowMs
+            )
+            if (bestScore == null || score.totalCost < bestScore.totalCost) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        if (bestIdx < 0) return null
+        val index = bestIdx
+        lastScoreBreakdown = bestScore
         searchTicks = 0
         routeTicks = 0
         presses = 0
@@ -288,6 +306,7 @@ internal class GatherRoute(
         tracker.recordInteractionResult(result)
         ledger.parentFile?.mkdirs()
         ledger.appendText("${node.id},$now,$result\n")
+        stats.record(node.pos, node.material, result, now)
         if (result == GatherResult.RECEIPT) {
             receipts++
             localMisses.remove(node.material)

@@ -371,4 +371,119 @@ class GatherRouteTest {
         repeat(17) { assertEquals(Action.PASS, sidestep.step(p, 40f, true, false, .30f, .70f)) }
         assertEquals(Action.DESCEND, sidestep.step(p, 40f, true, false, .30f, .70f))
     }
+
+    @Test fun desensitizedReceiptReplayCoversStackedExpiryForbiddenAndWallConfusables() {
+        // Real OCR transcripts observed across farmer-pad g9a..g22a and p0-b0..p0-v8 runs
+        data class PromptCase(val row: String, val want: String, val allow: Boolean)
+        val prompts = listOf(
+            PromptCase(">薄荷", "薄荷", true),
+            PromptCase("风车菊", "风车菊", true),
+            PromptCase("慕风蘑菇", "慕风蘑菇", true),
+            PromptCase("慕凤蘑菇", "慕风蘑菇", true), // ML Kit single-stroke confusable on 11721
+            PromptCase("蘑菇", "慕风蘑菇", false),
+            PromptCase("调查", "慕风蘑菇", false),
+            PromptCase("烹饪", "甜甜花", false),
+            PromptCase("与杜拉夫对话", "薄荷", false),
+            PromptCase("精致的宝箱", "松果", false),
+            PromptCase("传送锚点", "风车菊", false),
+            PromptCase("复苏", "甜甜花", false),
+            PromptCase("商店", "蘑菇", false)
+        )
+        for (c in prompts) {
+            assertEquals("prompt=${c.row} want=${c.want}", c.allow, GatherEvidence.selected(c.row, c.want))
+        }
+
+        // Receipt replay helper mirroring GatherRuntime.observeReceipt toast-expiry lowering logic
+        fun replayReceipt(item: String, beforeCount: Int, frames: List<List<String>>): GatherResult {
+            var baseline = beforeCount
+            for (lines in frames) {
+                val now = GatherEvidence.pickedCount(lines, item)
+                if (now < baseline) baseline = now
+                if (now > baseline) return GatherResult.RECEIPT
+            }
+            return GatherResult.UNVERIFIED
+        }
+
+        // 1. Standard delimiter variants observed on farmer-pad
+        assertEquals(GatherResult.RECEIPT, replayReceipt("薄荷", 0, listOf(listOf("薄荷1"))))
+        assertEquals(GatherResult.RECEIPT, replayReceipt("日落果", 0, listOf(listOf("日落果 1"))))
+        assertEquals(GatherResult.RECEIPT, replayReceipt("风车菊", 0, listOf(listOf("风车菊,1"))))
+        assertEquals(GatherResult.RECEIPT, replayReceipt("慕风蘑菇", 0, listOf(listOf("慕风蘑菇 1"))))
+        // 2. Stacked cluster pickup: already had 1 on-screen, second pickup raises count 1 -> 2
+        assertEquals(GatherResult.RECEIPT, replayReceipt("甜甜花", 1, listOf(listOf("甜甜花 ×1"), listOf("甜甜花 ×2"))))
+        // 3. Previous toast expired right after X press (1 -> 0 -> 1) still confirms fresh pickup!
+        assertEquals(GatherResult.RECEIPT, replayReceipt("松果", 1, listOf(emptyList(), listOf("松果 1"))))
+        // 4. Non-target loot / Mora / EXP / vanished prompt MUST stay UNVERIFIED
+        assertEquals(GatherResult.UNVERIFIED, replayReceipt("蘑菇", 0, listOf(listOf("摩拉 24", "冒险阅历 10"), emptyList())))
+        assertEquals(GatherResult.UNVERIFIED, replayReceipt("风车菊", 1, listOf(listOf("风车菊 1"), listOf("风车菊 1"))))
+    }
+
+    @Test fun accountScopeIsolatesLedgersObstaclesAndStatsWithoutBreakingDefault() {
+        val baseDir = File.createTempFile("gather_accounts", "").apply { delete(); mkdirs() }
+        val defaultScope = GatherAccountScope(baseDir, "")
+        assertEquals("default", defaultScope.accountId)
+        assertEquals(File(baseDir, "gather_ledger.csv"), defaultScope.ledgerFile)
+
+        val accA = GatherAccountScope(baseDir, "uid_main#1")
+        val accB = GatherAccountScope(baseDir, "uid_alt_2")
+        assertEquals("uid_main_1", accA.accountId)
+        assertNotEquals(accA.ledgerFile, accB.ledgerFile)
+
+        val n1 = GatherNode(101, "风车菊", NavPoint(500f, 380f))
+        val n2 = GatherNode(102, "风车菊", NavPoint(510f, 380f))
+
+        // Account A harvests n1 -> n1 enters 48h cooldown ONLY in Account A
+        val statsA = GatherRegionStats(accA.statsFile)
+        val routeA = GatherRoute(listOf(n1, n2), "风车菊", accA.ledgerFile, 0, now = 10_000L, stats = statsA)
+        assertEquals(101, routeA.next(NavPoint(500f, 380f), nowMs = 10_000L)?.id)
+        routeA.finish(GatherResult.RECEIPT, now = 10_500L)
+
+        // Restarting Account A skips 101; Account B still sees 101 and has zero stats bleed
+        val routeA2 = GatherRoute(listOf(n1, n2), "风车菊", accA.ledgerFile, 0, now = 20_000L, stats = GatherRegionStats(accA.statsFile))
+        assertEquals(102, routeA2.next(NavPoint(500f, 380f), nowMs = 20_000L)?.id)
+        val statsB = GatherRegionStats(accB.statsFile)
+        val routeB = GatherRoute(listOf(n1, n2), "风车菊", accB.ledgerFile, 0, now = 20_000L, stats = statsB)
+        assertEquals(101, routeB.next(NavPoint(500f, 380f), nowMs = 20_000L)?.id)
+        assertTrue(statsB.snapshot().isEmpty())
+    }
+
+    @Test fun dynamicRouteScorerPrioritizesDenseClusterRespectsStatsAndTeleportDiscount() {
+        val origin = NavPoint(0f, 0f)
+        // Solitary node 30u east vs dense 4-node cluster 38u north
+        val solitary = GatherNode(1, "薄荷", NavPoint(30f, 0f))
+        val c1 = GatherNode(2, "薄荷", NavPoint(0f, 38f))
+        val c2 = GatherNode(3, "薄荷", NavPoint(4f, 40f))
+        val c3 = GatherNode(4, "薄荷", NavPoint(-4f, 41f))
+        val c4 = GatherNode(5, "薄荷", NavPoint(2f, 44f))
+        val route = GatherRoute(listOf(solitary, c1, c2, c3, c4), "薄荷", temp(), 0)
+        val picked = route.next(origin, nowMs = 1_000L)
+        assertNotNull(picked)
+        assertTrue("Dense 4-node cluster should beat solitary node 8u closer, got ${picked!!.id}", picked.id in setOf(2, 3, 4, 5))
+        assertTrue((route.lastScoreBreakdown?.clusterBonus ?: 0f) <= -15f)
+
+        // Empirical region stats bias: repeatedly blocked region gets deferred vs productive region at similar distance
+        val statsFile = temp()
+        val stats = GatherRegionStats(statsFile)
+        val badPos = NavPoint(50f, 0f)
+        val goodPos = NavPoint(-55f, 0f)
+        stats.record(badPos, "甜甜花", GatherResult.BLOCKED, 1000L)
+        stats.record(badPos, "甜甜花", GatherResult.BLOCKED, 2000L)
+        stats.record(goodPos, "甜甜花", GatherResult.RECEIPT, 3000L)
+        stats.record(goodPos, "甜甜花", GatherResult.RECEIPT, 4000L)
+        assertTrue(stats.costAdjustment(badPos, "甜甜花") > 20f)
+        assertTrue(stats.costAdjustment(goodPos, "甜甜花") < -5f)
+        val reloaded = GatherRegionStats(statsFile)
+        assertEquals(2, reloaded.statAt(goodPos, "甜甜花")?.receipts)
+
+        // Teleport discount: distant node next to a teleport anchor beats closer un-anchored 260u hike
+        val farAnchored = GatherNode(10, "风车菊", NavPoint(1000f, 1000f))
+        val midHike = GatherNode(11, "风车菊", NavPoint(240f, 0f))
+        val scorer = GatherRouteScorer(
+            teleportAnchors = listOf(NavPoint(1010f, 1005f)),
+            allowTeleport = true
+        )
+        val tpRoute = GatherRoute(listOf(midHike, farAnchored), "风车菊", temp(), 0, scorer = scorer)
+        assertEquals(10, tpRoute.next(origin, nowMs = 5_000L)?.id)
+        assertEquals(true, tpRoute.lastScoreBreakdown?.teleportAdjusted)
+    }
 }

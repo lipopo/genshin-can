@@ -281,7 +281,8 @@ class AgentWorkflowBrain(
         maxTicks: Int = 15_000,
         startStatueId: Int? = null,
         gatherMaterial: String = "*",
-        gatherStops: Int = 0
+        gatherStops: Int = 0,
+        gatherAccount: String = GatherAccountScope.DEFAULT_ACCOUNT
     ) {
         activeJob?.cancel()
         val lease = leaseManager.acquire("AgentWorkflowBrain", "${mission.name}@${System.currentTimeMillis()}")
@@ -314,6 +315,7 @@ class AgentWorkflowBrain(
                     initialX = targetX,
                     initialY = targetY,
                     gatherStops = gatherStops,
+                    gatherAccount = gatherAccount,
                     noTeleportOverland = noTeleportOverland,
                     maxTicks = maxTicks,
                     startStatueId = startStatueId
@@ -437,6 +439,7 @@ class AgentWorkflowBrain(
         initialX: Float,
         initialY: Float,
         gatherStops: Int,
+        gatherAccount: String,
         noTeleportOverland: Boolean,
         maxTicks: Int,
         startStatueId: Int?
@@ -445,7 +448,7 @@ class AgentWorkflowBrain(
         val gamepadOk = setup
         if (mission == AgentMissionType.SWITCH_TO_GAMEPAD) return
         val session = requireNotNull(kotlin.coroutines.coroutineContext[InputSession])
-        MissionLoop(lease, mission, initialName, initialX, initialY, gatherStops, noTeleportOverland,
+        MissionLoop(lease, mission, initialName, initialX, initialY, gatherStops, gatherAccount, noTeleportOverland,
             maxTicks, startStatueId, gamepadOk, session).run()
     }
 
@@ -453,6 +456,7 @@ class AgentWorkflowBrain(
     private inner class MissionLoop(
         private val lease: ControlLease, private val mission: AgentMissionType,
         private val initialName: String, initialX: Float, initialY: Float, private val gatherStops: Int,
+        private val gatherAccount: String,
         private val noTeleportOverland: Boolean, private val maxTicks: Int, private val startStatueId: Int?,
         gamepadOk: Boolean, private val liveSession: InputSession
     ) {
@@ -551,11 +555,26 @@ class AgentWorkflowBrain(
             return
         }
         val gather = if (gathering) {
-            val dir = java.io.File(replayPath).absoluteFile.parentFile
-            val file = java.io.File(dir, "gather_ledger.csv")
-            val obstacleMem = LocalObstacleMemory(java.io.File(dir, "gather_obstacles.csv"))
-            val route = GatherRoute(requireNotNull(planner).gatherNodes, initialName, file, gatherStops, obstacles = obstacleMem)
-            logLine("gather_start items=$initialName total=${route.total} limit=$gatherStops obstacles=${obstacleMem.snapshot().size}")
+            val dir = requireNotNull(java.io.File(replayPath).absoluteFile.parentFile)
+            val accountScope = GatherAccountScope(dir, gatherAccount)
+            val obstacleMem = LocalObstacleMemory(accountScope.obstaclesFile)
+            val regionStats = GatherRegionStats(accountScope.statsFile)
+            val navPlanner = requireNotNull(planner)
+            val routeScorer = GatherRouteScorer(
+                terrainGrid = terrainGrid,
+                teleportAnchors = navPlanner.anchors.map { it.point },
+                allowTeleport = !noTeleportOverland
+            )
+            val route = GatherRoute(
+                nodes = navPlanner.gatherNodes,
+                request = initialName,
+                ledger = accountScope.ledgerFile,
+                maxStops = gatherStops,
+                obstacles = obstacleMem,
+                stats = regionStats,
+                scorer = routeScorer
+            )
+            logLine("gather_start account=${accountScope.accountId} items=$initialName total=${route.total} limit=$gatherStops obstacles=${obstacleMem.snapshot().size} ${regionStats.summaryLine()}")
             GatherRuntime(route, executor, ::logLine)
         } else null
         val replayLogger = JevRlReplayLogger(replayPath).also { it.open() }
@@ -913,7 +932,12 @@ class AgentWorkflowBrain(
                                         recentCells90.clear()
                                         cruiseLockTicks = 0
                                         escapeCountInSpot = 0
-                                        logLine("gather_target $targetName ($targetX,$targetY) ${gather.route.summary()}")
+                                        val sb = gather.route.lastScoreBreakdown
+                                        val scoreTag = sb?.let {
+                                            String.format(Locale.US, "score=%.0f(d=%.0f,ter=%.0f,cl=%.0f,obs=%.0f,st=%.0f,tp=%s)",
+                                                it.totalCost, it.travelCost, it.terrainCost, it.clusterBonus, it.obstaclePenalty, it.statsAdjustment, it.teleportAdjusted)
+                                        }.orEmpty()
+                                        logLine("gather_target $targetName ($targetX,$targetY) $scoreTag ${gather.route.summary()}")
                                     }
                                     if (gather.handle(bmp, fix.pos, rawFeat, headingRadNow, liveSession.observedMs, fix.ncc)) {
                                         replayLogger.discardPending()

@@ -99,7 +99,8 @@ class MainActivity : ComponentActivity() {
                         maxTicks = maxTicks,
                         startStatueId = intent.getIntExtra("start_statue_id", -1).takeIf { it > 0 },
                         gatherMaterial = intent.getStringExtra("gather_material") ?: "*",
-                        gatherStops = intent.getIntExtra("gather_stops", 0).coerceAtLeast(0)
+                        gatherStops = intent.getIntExtra("gather_stops", 0).coerceAtLeast(0),
+                        gatherAccount = intent.getStringExtra("gather_account") ?: "default"
                     )
                 }
             }
