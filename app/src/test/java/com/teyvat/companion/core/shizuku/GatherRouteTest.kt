@@ -262,4 +262,113 @@ class GatherRouteTest {
             assertTrue("y ${n.id}", n.pos.y in area.minY..area.minY+(if(area === base) 5000f else 3072f))
         }
     }
+
+    @Test fun visualTrackerFollowsConvergingGlintWithYawAndRejectsStagnantPullAway() {
+        val tracker = VisualTargetTracker()
+        val node = GatherNode(9048, "蘑菇", NavPoint(174f, 397.5f))
+        tracker.reset(node)
+        assertEquals(GatherHeightRelation.UNKNOWN, tracker.currentState?.estimatedHeightRelation)
+        assertEquals(GatherAttachmentType.UNKNOWN, tracker.currentState?.attachmentType)
+
+        // Reproduce 9048 converging glint sequence past old cap=4 -> must keep tracking + steer camera rx
+        val xs = listOf(0.088f, 0.143f, 0.215f, 0.289f, 0.360f, 0.430f)
+        val ys = listOf(0.380f, 0.385f, 0.407f, 0.433f, 0.480f, 0.540f)
+        var t = 1000L
+        var lastCmd: VisualServoCommand? = null
+        for (i in xs.indices) {
+            val cmd = tracker.observeGlint(GatherGlint.Hint(xs[i], ys[i]), distance = 2.5f, blockedAhead = 0.1f, nowMs = t)
+            assertNotNull("Expected converging glint step $i to stay locked", cmd)
+            if (xs[i] < 0.30f) assertTrue("Expected negative yaw toward left glint, got ${cmd!!.rx}", cmd.rx < -0.1f)
+            lastCmd = cmd
+            t += 300L
+        }
+        assertEquals(GatherPhase.FINE_ALIGN, lastCmd?.phase)
+
+        // Short-term blink memory holds for up to 2 frames (<= 1.8s), then clears cleanly
+        val mem1 = tracker.observeGlint(null, distance = 2.5f, blockedAhead = 0.1f, nowMs = t)
+        assertNotNull(mem1)
+        assertTrue(mem1!!.fromMemory)
+        val mem2 = tracker.observeGlint(null, distance = 2.5f, blockedAhead = 0.1f, nowMs = t + 300L)
+        assertNotNull(mem2)
+        assertNull(tracker.observeGlint(null, distance = 2.5f, blockedAhead = 0.1f, nowMs = t + 600L))
+
+        // Reproduce 9046 false stationary glint pulling away (d: 8.6 -> 10.6u) -> rejected & blacklisted
+        val tracker2 = VisualTargetTracker()
+        tracker2.reset(GatherNode(9046, "蘑菇", NavPoint(201.5f, 416.5f)))
+        assertNotNull(tracker2.observeGlint(GatherGlint.Hint(0.088f, 0.53f), distance = 8.6f, blockedAhead = 0.1f, nowMs = 1000L))
+        assertNull(tracker2.observeGlint(GatherGlint.Hint(0.088f, 0.53f), distance = 10.6f, blockedAhead = 0.1f, nowMs = 1400L))
+        // Re-observing the same blacklisted pixel stays rejected
+        assertNull(tracker2.observeGlint(GatherGlint.Hint(0.090f, 0.53f), distance = 10.4f, blockedAhead = 0.1f, nowMs = 1800L))
+    }
+
+    @Test fun localObstacleMemoryPenalizesBlockedPathGeneratesFlankAndPersists() {
+        val obsFile = Files.createTempFile("gather_obs", ".csv").toFile().also { it.deleteOnExit() }
+        val mem = LocalObstacleMemory(obsFile)
+        val player = NavPoint(160f, 380f)
+        val wallNode = GatherNode(988, "慕风蘑菇", NavPoint(160f, 392f))
+        val openNode = GatherNode(9050, "蘑菇", NavPoint(176f, 380f))
+
+        mem.recordObstacle(player, wallNode.pos, "CLIMB_EAVE_STALL", wasClimbing = true, hasEave = true, nowMs = 5000L)
+        assertTrue(mem.routePenalty(player, wallNode.pos, nowMs = 5500L) > 30f)
+        assertEquals(0f, mem.routePenalty(player, openNode.pos, nowMs = 5500L), 0.01f)
+
+        // Alternate-side flanking point is rotated off the blocked direct line
+        val flank = mem.alternateApproachPoint(player, wallNode.pos, attempt = 0, nowMs = 5500L)
+        assertNotNull(flank)
+        assertTrue("Flank should step laterally around building", kotlin.math.abs(flank!!.x - wallNode.pos.x) > 8f)
+
+        // Route defers blocked wallNode in favor of openNode without deleting wallNode
+        val ledger = temp()
+        val route = GatherRoute(listOf(wallNode, openNode), "*", ledger, 0, now = 5600L, obstacles = mem)
+        assertEquals(openNode.id, route.next(player, nowMs = 5600L)?.id)
+        route.finish(GatherResult.RECEIPT, now = 5700L)
+        assertEquals(wallNode.id, route.next(player, nowMs = 5800L)?.id)
+        assertNotNull("Approaching remembered obstacle should schedule a flanking point", route.flankGoal)
+
+        // Persistence round-trip
+        val reloaded = LocalObstacleMemory(obsFile)
+        assertEquals(1, reloaded.snapshot(nowMs = 6000L).size)
+        assertTrue(reloaded.snapshot(nowMs = 6000L).first().wasClimbing)
+    }
+
+    @Test fun forbiddenNonMaterialPromptsAreRejectedEvenWithPrefix() {
+        for (bad in listOf("烹饪", "X烹饪", ">调查", "对话", "精致的宝箱", "复苏", "商店", "合成台", "进入秘境")) {
+            assertTrue("Expected forbidden: $bad", GatherEvidence.isForbiddenPrompt(bad))
+            assertFalse(GatherEvidence.selected(bad, bad))
+        }
+        assertFalse(GatherEvidence.isForbiddenPrompt("慕风蘑菇"))
+        assertTrue(GatherEvidence.selected(">慕风蘑菇", "慕风蘑菇"))
+        // Real farmer-pad ML Kit confusable (11721): 慕凤蘑菇 -> 慕风蘑菇 (allowed only on >=4 chars)
+        assertTrue(GatherEvidence.selected("慕凤蘑菇", "慕风蘑菇"))
+        assertEquals(1, GatherEvidence.pickedCount(listOf("获得 慕凤蘑菇 1"), "慕风蘑菇"))
+        // Never allow short-name or cross-material false matches
+        assertFalse(GatherEvidence.selected("慕凤蘑菇", "蘑菇"))
+        assertFalse(GatherEvidence.selected("风蘑菇", "慕风蘑菇"))
+    }
+
+    @Test fun sameMaterialClusterGetsPriorityAndEarlyLowStaminaClimbDescendsSafely() {
+        val p = NavPoint(211f, 419f)
+        val pinecone1 = GatherNode(6051, "松果", NavPoint(211.5f, 419f))
+        val mushroom = GatherNode(9046, "蘑菇", NavPoint(205f, 419f)) // 6u away
+        val pinecone2 = GatherNode(6058, "松果", NavPoint(218.5f, 419f)) // 7.5u away, same cluster as 6051!
+        val r = GatherRoute(listOf(pinecone1, mushroom, pinecone2), "*", temp(), 0)
+        assertEquals(6051, r.next(p)?.id)
+        r.finish(GatherResult.RECEIPT)
+        // Cluster bonus (-12u) keeps harvesting stacked pinecones before walking away to a different material
+        assertEquals(6058, r.next(p)?.id)
+
+        // Early safe descent triggers at stamina=0.24 before OverlandPilot hard cutoff, while 0.10 still STOP
+        val climb = GatherClimbRecovery()
+        assertEquals(Action.DESCEND, climb.step(p, 50f, true, false, .25f, .24f))
+        assertFalse(climb.stopped)
+        val critical = GatherClimbRecovery()
+        repeat(3) { assertEquals(Action.PASS, critical.step(p, 4f, true, false, .02f, .50f)) }
+        assertEquals(Action.STOP, critical.step(p, 4f, true, false, .02f, .10f))
+        assertTrue(critical.stopped)
+
+        // Sideways cliff climbing with high background motion still descends safely after 18 stationary XY ticks
+        val sidestep = GatherClimbRecovery()
+        repeat(17) { assertEquals(Action.PASS, sidestep.step(p, 40f, true, false, .30f, .70f)) }
+        assertEquals(Action.DESCEND, sidestep.step(p, 40f, true, false, .30f, .70f))
+    }
 }

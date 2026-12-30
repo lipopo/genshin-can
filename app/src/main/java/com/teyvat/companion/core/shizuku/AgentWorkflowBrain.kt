@@ -551,9 +551,11 @@ class AgentWorkflowBrain(
             return
         }
         val gather = if (gathering) {
-            val file = java.io.File(java.io.File(replayPath).absoluteFile.parentFile, "gather_ledger.csv")
-            val route = GatherRoute(requireNotNull(planner).gatherNodes, initialName, file, gatherStops)
-            logLine("gather_start items=$initialName total=${route.total} limit=$gatherStops")
+            val dir = java.io.File(replayPath).absoluteFile.parentFile
+            val file = java.io.File(dir, "gather_ledger.csv")
+            val obstacleMem = LocalObstacleMemory(java.io.File(dir, "gather_obstacles.csv"))
+            val route = GatherRoute(requireNotNull(planner).gatherNodes, initialName, file, gatherStops, obstacles = obstacleMem)
+            logLine("gather_start items=$initialName total=${route.total} limit=$gatherStops obstacles=${obstacleMem.snapshot().size}")
             GatherRuntime(route, executor, ::logLine)
         } else null
         val replayLogger = JevRlReplayLogger(replayPath).also { it.open() }
@@ -1203,13 +1205,21 @@ class AgentWorkflowBrain(
                         prevHeadingRad = headingRadNow
                         val yawRateNorm = (yawRateDeg / 45f).coerceIn(-1f, 1f)
 
+                        val activeFlank = gather?.route?.flankGoal?.let { fg ->
+                            if (NavPoint(liveX, liveY).distanceTo(fg) <= 6f) {
+                                gather.route.flankGoal = null
+                                null
+                            } else fg
+                        }
+                        val navTargetX = activeFlank?.x ?: targetX
+                        val navTargetY = activeFlank?.y ?: targetY
                         val pursuit = computePurePursuitLookahead(
                             liveX = liveX,
                             liveY = liveY,
-                            waypoints = waypoints,
-                            wpIdx = wpIdx,
-                            targetX = targetX,
-                            targetY = targetY,
+                            waypoints = if (activeFlank != null) emptyList() else waypoints,
+                            wpIdx = if (activeFlank != null) 0 else wpIdx,
+                            targetX = navTargetX,
+                            targetY = navTargetY,
                             lookaheadUnits = if (pilot != null) 14f else 55f
                         )
                         val gridLookahead = if (hasGps && terrainGrid != null) {
@@ -1276,7 +1286,7 @@ class AgentWorkflowBrain(
                             netProgress10sNorm = netProgress10sNorm
                         )
                         val position = NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ)
-                        val target = NavPoint(targetX, targetY)
+                        val target = NavPoint(navTargetX, navTargetY)
                         val core = navigationCore.decide(
                             NavigationCoreInput(
                                 features = fusedFeat, pred3d = pred3d, pos = position, targetPos = target,
@@ -1302,11 +1312,22 @@ class AgentWorkflowBrain(
                             replayLogger.discardPending()
                             recordGoal("stopped")
                             val reason = pilot?.stopReason ?: "自主徒步已停止"
-                            if (gather != null && !rawFeat.isClimbing && !rawFeat.isSwimming &&
-                                !rawFeat.isAirborne && !rawFeat.isGliding && !rawFeat.isDiving) {
-                                logLine("采集点暂时不可达 $reason")
-                                gather.finish(GatherResult.BLOCKED)
-                                continue
+                            if (gather != null) {
+                                gather.route.obstacles.recordObstacle(
+                                    pos = position,
+                                    target = target,
+                                    obstacleType = if (rawFeat.isClimbing) "CLIMB_ABORT" else "PILOT_BLOCKED",
+                                    wasClimbing = rawFeat.isClimbing,
+                                    nowMs = System.currentTimeMillis()
+                                )
+                                if (!rawFeat.isClimbing && !rawFeat.isSwimming &&
+                                    !rawFeat.isAirborne && !rawFeat.isGliding && !rawFeat.isDiving) {
+                                    logLine("采集点暂时不可达 $reason")
+                                    gather.finish(GatherResult.BLOCKED)
+                                    continue
+                                }
+                                // Even on unsafe-posture stop, persist node as BLOCKED so restart never loops back into the same cliff!
+                                if (gather.route.current != null) gather.finish(GatherResult.BLOCKED)
                             }
                             markStep("main_loop", WorkflowStepStatus.FAILED, reason)
                             finishWorkflow(reason, MissionOutcome.BLOCKED)

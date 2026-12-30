@@ -88,6 +88,11 @@ internal class GatherRuntime(
         val count = GatherEvidence.pickedCount(lines, item)
         val evidence = lines.filter { GatherEvidence.normalize(it).contains(item) }.take(3).map { it.take(18) }
         log("gather_receipt item=$item before=${route.beforeCount} now=$count ms=$elapsed lines=$evidence")
+        // If a previous same-material toast expired right after pressing X (e.g. 1 -> 0 -> 1),
+        // track the lower baseline so the freshly arrived toast still counts as a genuine receipt.
+        if (count < route.beforeCount) {
+            route.beforeCount = count
+        }
         if (count > route.beforeCount) finish(GatherResult.RECEIPT)
         else if (elapsed >= 3100L || elapsed < 0) finish(GatherResult.UNVERIFIED)
         else delay(160L)
@@ -127,13 +132,58 @@ internal class GatherRuntime(
                     route.rememberRetreat(pos)
                     finish(GatherResult.BLOCKED)
                 }
-                GatherClimbRecovery.Action.STOP -> finish(GatherResult.BLOCKED)
+                GatherClimbRecovery.Action.STOP -> {
+                    route.rememberRetreat(pos)
+                    finish(GatherResult.BLOCKED)
+                }
                 GatherClimbRecovery.Action.PASS -> Unit
             }
             return true
         }
+        // Safe wall-climbing pickup: wall-attached materials (e.g., 慕风蘑菇) can only be picked while climbing.
+        // Strictly require verified selected-row OCR match for 2 frames, safe stamina >= 22%, and close distance <= 13u.
+        if (f.isClimbing && !otherPosture && distance <= 13f && f.staminaRatio >= .22f) {
+            val climbRow = GatherPrompt.selectedRow(b)
+            if (climbRow != null) {
+                val left = .5f + .186f*b.height/b.width
+                val label = read(b, left, climbRow-.027f, .239f*b.height/b.width, .056f).joinToString("")
+                log("gather_prompt=$label want=$item d=${distance.toInt()} climb=true")
+                if (GatherEvidence.selected(label, item)) {
+                    pad.gamepadReset()
+                    route.tracker.updatePhase(distance, true, true, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
+                    val requiredReads = if (item.length >= 3) 1 else 2
+                    if (++route.lastSeen < requiredReads) {
+                        route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
+                        delay(100L)
+                        return true
+                    }
+                    if (requiredReads == 1) route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
+                    if (System.nanoTime()/1_000_000L - now > 750L) return true
+                    check(pad.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_X))
+                    route.pendingAt = System.nanoTime()/1_000_000L
+                    route.presses++
+                    log("gather_press id=${node.id} item=$item climb=true")
+                    try { delay(100L) } finally { pad.gamepadReset() }
+                    delay(300L)
+                    return true
+                }
+            }
+            route.lastSeen = 0
+            return false
+        }
         if (distance > 19f || f.isClimbing || otherPosture) {
             route.lastSeen = 0
+            route.tracker.updatePhase(distance, f.isClimbing, false, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
+            return false
+        }
+        // Check detour BEFORE consuming near-search ticks so obstacle detours don't starve close search.
+        if (route.needDetour(distance)) {
+            if (route.flankGoal == null) {
+                val wallNow = System.currentTimeMillis()
+                route.obstacles.recordObstacle(pos, node.pos, "DETOUR_STALL", wasClimbing = false, nowMs = wallNow)
+                route.flankGoal = route.obstacles.alternateApproachPoint(pos, node.pos, ++route.flankAttempts, wallNow)
+            }
+            log("gather_detour id=${node.id} d=$distance flank=${route.flankGoal?.let { "(${it.x.toInt()},${it.y.toInt()})" } ?: "none"}")
             return false
         }
         pad.gamepadReset()
@@ -142,7 +192,8 @@ internal class GatherRuntime(
             return true
         }
         if (route.searchTicks % 4 == 1) {
-            log("gather_probe d=$distance ncc=$ncc heading=${f.headingObserved} risk=${f.lowerDropoffRisk}/${f.v7.cnnWaterAheadRisk}/${f.v8.cnnDropoffRisk} age=${System.nanoTime()/1_000_000L-now}")
+            val st = route.tracker.currentState
+            log("gather_probe d=$distance ncc=$ncc heading=${f.headingObserved} phase=${st?.phase ?: "NEAR"} att=${st?.attachmentType ?: "UNKNOWN"} risk=${f.lowerDropoffRisk}/${f.v7.cnnWaterAheadRisk}/${f.v8.cnnDropoffRisk} age=${System.nanoTime()/1_000_000L-now}")
         }
         val row = GatherPrompt.selectedRow(b)
         if (row != null && distance <= 13f) {
@@ -151,11 +202,14 @@ internal class GatherRuntime(
             val label = read(b, left, row-.027f, .239f*b.height/b.width, .056f).joinToString("")
             log("gather_prompt=$label want=$item d=${distance.toInt()}")
             if (GatherEvidence.selected(label, item)) {
-                if (++route.lastSeen < 2) {
+                route.tracker.updatePhase(distance, false, true, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
+                val requiredReads = if (item.length >= 3) 1 else 2
+                if (++route.lastSeen < requiredReads) {
                     route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
                     delay(100L)
                     return true
                 }
+                if (requiredReads == 1) route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
                 if (System.nanoTime()/1_000_000L - now > 750L) return true
                 check(pad.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_X))
                 route.pendingAt = System.nanoTime()/1_000_000L
@@ -166,34 +220,64 @@ internal class GatherRuntime(
                 return true
             }
         }
+        // Overshoot recovery: if we JUST read a matching target prompt on the previous frame
+        // (lastSeen == 1) and deceleration momentum carried us half a step past it (row == null),
+        // gently backstep once instead of walking away from a confirmed material!
+        val hadRecentMatch = route.lastSeen > 0
         route.lastSeen = 0
-        if (route.needDetour(distance)) {
-            log("gather_detour id=${node.id} d=$distance")
-            return false
+        if (hadRecentMatch && row == null && route.backstepsUsed < 2 && f.lowerDropoffRisk < .20f &&
+            f.v7.cnnWaterAheadRisk < .35f && System.nanoTime()/1_000_000L - now < 750L) {
+            route.backstepsUsed++
+            log("gather_backstep id=${node.id} item=$item d=$distance attempt=${route.backstepsUsed}")
+            check(pad.gamepadSetState(ly = .60f))
+            try { delay(175L) } finally { pad.gamepadReset() }
+            delay(170L)
+            return true
         }
         if (ncc < .44f || !f.headingObserved || f.lowerDropoffRisk >= .30f ||
             f.v7.cnnWaterAheadRisk >= .45f || f.v8.cnnDropoffRisk >= .40f) {
             delay(180L)
             return true
         }
-        val goal = route.searchGoal(distance)
-        val step = goal.distanceTo(pos)
-        val hint = if (row == null && distance <= 12f && route.glintSteps < 4 &&
-            f.lowerDropoffRisk < .15f && f.staminaRatio > .25f) {
+        // One-shot downward pitch correction when entering near-range search staring up at the sky.
+        if (!route.pitchedDown && route.searchTicks <= 2 && f.v8.cnnGroundWalkable < .45f &&
+            f.upperWallRatio < .25f && System.nanoTime()/1_000_000L - now < 750L) {
+            route.pitchedDown = true
+            check(pad.gamepadSetState(ry = .45f))
+            try { delay(180L) } finally { pad.gamepadReset() }
+            delay(120L)
+            return true
+        }
+        // Clear flanking waypoint once reached so we pivot cleanly onto the alternate side of the target.
+        route.flankGoal?.let { fg ->
+            if (pos.distanceTo(fg) <= 5.5f) route.flankGoal = null
+        }
+        val rawHint = if (row == null && distance <= 14f &&
+            f.lowerDropoffRisk < .18f && f.staminaRatio > .25f) {
             if (glintPixels.size != b.width*b.height) glintPixels = IntArray(b.width*b.height)
             b.getPixels(glintPixels,0,b.width,0,0,b.width,b.height)
             GatherGlint.detect(glintPixels,b.width,b.height)
         } else null
-        val rel = hint?.angle ?: (atan2((goal.y-pos.y).toDouble(), (goal.x-pos.x).toDouble()) - heading)
+        val servo = route.tracker.observeGlint(rawHint, distance, 1f - f.clearCenter, now)
+        route.tracker.updatePhase(distance, false, false, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
+        if (servo != null && System.nanoTime()/1_000_000L - now < 750L) {
+            check(pad.gamepadSetState(lx = servo.lx, ly = servo.ly, rx = servo.rx))
+            try {
+                route.glintSteps++
+                log("gather_glint id=${node.id} phase=${servo.phase} ${servo.detail} d=$distance")
+                delay(servo.holdMs)
+            } finally { pad.gamepadReset() }
+            delay(170L)
+            return true
+        }
+        val goal = route.flankGoal ?: route.searchGoal(distance)
+        val step = goal.distanceTo(pos)
+        val rel = atan2((goal.y-pos.y).toDouble(), (goal.x-pos.x).toDouble()) - heading
         val speed = if (step < 7f) .72f else .92f
         if (System.nanoTime()/1_000_000L - now < 750L) {
             check(pad.gamepadSetState(lx = speed*sin(rel).toFloat(), ly = -speed*cos(rel).toFloat()))
             try {
-                if (hint != null) {
-                    route.glintSteps++
-                    log("gather_glint id=${node.id} x=${hint.x} y=${hint.y} d=$distance")
-                    delay(300L)
-                } else delay((step*36).toLong().coerceIn(175L,460L))
+                delay((step*36).toLong().coerceIn(175L,460L))
             } finally { pad.gamepadReset() }
         }
         delay(190L)

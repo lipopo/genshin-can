@@ -20,6 +20,7 @@ internal class GatherClimbRecovery {
     enum class Action { PASS, DESCEND, WAIT, SKIP, STOP }
     private var anchor: NavPoint? = null
     private var still = 0
+    private var xyStill = 0
     private var pulses = 0
     private var settleFrames = 0
     private var grounded = 0
@@ -32,6 +33,7 @@ internal class GatherClimbRecovery {
         if (otherPosture || !climbing) {
             anchor = null
             still = 0
+            xyStill = 0
             if (otherPosture || pulses == 0) {
                 grounded = 0
                 return Action.PASS
@@ -40,13 +42,30 @@ internal class GatherClimbRecovery {
         }
         grounded = 0
         if (pulses == 0) {
-            // The minimap alone cannot distinguish a stuck character from vertical progress.
-            if (motion >= .12f || (anchor?.distanceTo(pos) ?: 0f) > 6f) {
-                anchor = null
+            // Early safe descent: if climbing stamina drops into [0.16, 0.28], descend onto safe
+            // ground BEFORE OverlandPilot hits its hard low-stamina cutoff and aborts the whole run.
+            if (stamina in .16f.. .28f) {
+                pulses++
+                return Action.DESCEND
+            }
+            if ((anchor?.distanceTo(pos) ?: 0f) > 6f) {
+                anchor = pos
                 still = 0
+                xyStill = 0
                 return Action.PASS
             }
             if (anchor == null) anchor = pos
+            // Even when sideways climbing shifts the background (motion >= 0.12), staying within
+            // 6u XY for 18+ climbing ticks means we are trapped on a cliff face -> descend safely!
+            if (++xyStill >= 18) {
+                pulses++
+                return Action.DESCEND
+            }
+            // The minimap alone cannot distinguish a stuck character from vertical progress.
+            if (motion >= .12f) {
+                still = 0
+                return Action.PASS
+            }
             // Changing the destination can leave the climber on the exact same structure.
             val required = if (distance <= 12f) 4 else 8
             if (++still < required) return Action.PASS
@@ -108,12 +127,15 @@ internal class GatherThreat {
 /** Each node has its own identity. Nearby plants can share both a minimap pixel and a label. */
 internal class GatherRoute(
     nodes: List<GatherNode>, request: String, private val ledger: File,
-    private val maxStops: Int, now: Long = System.currentTimeMillis()
+    private val maxStops: Int, now: Long = System.currentTimeMillis(),
+    val obstacles: LocalObstacleMemory = LocalObstacleMemory()
 ) {
     private val names = request.split(',', '，').map { it.trim() }.filter { it.isNotBlank() }.toSet()
+    val requestedNames: Set<String> get() = names
     private val pending = nodes.filter { it.pos.mapId == 2 && it.pos.layer == 0 &&
         (names.isEmpty() || "*" in names || it.material in names) }.toMutableList()
     val total = pending.size
+    val tracker = VisualTargetTracker()
     private val localMisses = mutableMapOf<String, ArrayDeque<NavPoint>>()
 
     // A cluster of empty points may be on another level, exhausted or offset on the base map.
@@ -137,15 +159,31 @@ internal class GatherRoute(
     var lastSeen = 0
     var closeFrames = 0
     var glintSteps = 0
+    var backstepsUsed = 0
+    var pitchedDown = false
+    var flankGoal: NavPoint? = null
+    var flankAttempts = 0
+    private var lastReceiptMaterial: String? = null
+    private var lastReceiptPos: NavPoint? = null
     var climb = GatherClimbRecovery()
         private set
     private var lastRetreat: NavPoint? = null
     var repeatedObstacle = false
         private set
 
-    fun rememberRetreat(pos: NavPoint) {
+    fun rememberRetreat(pos: NavPoint, nowMs: Long = System.currentTimeMillis()) {
         repeatedObstacle = (lastRetreat?.distanceTo(pos) ?: Float.MAX_VALUE) <= 12f
         lastRetreat = pos
+        current?.let {
+            obstacles.recordObstacle(
+                pos = pos,
+                target = it.pos,
+                obstacleType = "CLIMB_EAVE_STALL",
+                wasClimbing = true,
+                hasEave = true,
+                nowMs = nowMs
+            )
+        }
     }
     private var approachBest = Float.MAX_VALUE
     private var stalled = 0
@@ -210,13 +248,18 @@ internal class GatherRoute(
         }
     }
 
-    fun next(pos: NavPoint): GatherNode? {
+    fun next(pos: NavPoint, nowMs: Long = System.currentTimeMillis()): GatherNode? {
         current?.let { return it }
         if (maxStops > 0 && visited >= maxStops) return null
         val penalty = localMisses.filterValues { misses -> misses.count { pos.distanceTo(it) <= 100f } >= 2 }.keys
         val index = pending.indices.minByOrNull {
             val candidate = pending[it]
-            pos.distanceTo(candidate.pos) + if (candidate.material in penalty) 75f else 0f
+            val clusterBonus = if (candidate.material == lastReceiptMaterial &&
+                (lastReceiptPos?.distanceTo(candidate.pos) ?: Float.MAX_VALUE) <= 16f) -12f else 0f
+            pos.distanceTo(candidate.pos) +
+                clusterBonus +
+                (if (candidate.material in penalty) 75f else 0f) +
+                obstacles.routePenalty(pos, candidate.pos, nowMs)
         } ?: return null
         searchTicks = 0
         routeTicks = 0
@@ -225,24 +268,35 @@ internal class GatherRoute(
         beforeCount = 0
         closeFrames = 0
         glintSteps = 0
+        backstepsUsed = 0
+        pitchedDown = false
+        flankAttempts = 0
         climb = GatherClimbRecovery()
         approachBest = Float.MAX_VALUE
         stalled = 0
         detourFrames = 0
         lastSeen = 0
-        return pending.removeAt(index).also { current = it }
+        val chosen = pending.removeAt(index)
+        current = chosen
+        tracker.reset(chosen)
+        flankGoal = obstacles.alternateApproachPoint(pos, chosen.pos, flankAttempts, nowMs)
+        return chosen
     }
 
     fun finish(result: GatherResult, now: Long = System.currentTimeMillis()) {
         val node = checkNotNull(current)
+        tracker.recordInteractionResult(result)
         ledger.parentFile?.mkdirs()
         ledger.appendText("${node.id},$now,$result\n")
         if (result == GatherResult.RECEIPT) {
             receipts++
             localMisses.remove(node.material)
+            lastReceiptMaterial = node.material
+            lastReceiptPos = node.pos
         } else if (result == GatherResult.EMPTY) rememberMiss(node)
         visited++
         current = null
+        flankGoal = null
     }
 
     fun summary() = "本轮巡查 ${visited} 点，获得提示 ${receipts} 次，待巡 ${pending.size} 点"
@@ -254,12 +308,55 @@ internal object GatherEvidence {
         state == GenshinScreenState.LOADING_SCREEN || state == GenshinScreenState.RECONNECTING_SERVER
 
     fun normalize(value: String) = value.filterNot { it.isWhitespace() }
+    private val FORBIDDEN_PROMPTS = listOf(
+        "烹饪", "对话", "调查", "宝箱", "传送", "复苏", "商店", "合成", "锻造", "祈愿", "消耗", "挑战", "进入"
+    )
+
+    // Verified single-stroke OCR confusable pairs seen on farmer-pad ML Kit (e.g. 慕风蘑菇 -> 慕凤蘑菇).
+    // Only permitted on >= 4-char material names with exact same length and at most 1 differing glyph.
+    private val CONFUSABLE_PAIRS = setOf(
+        '风' to '凤', '凤' to '风',
+        '蘑' to '磨', '磨' to '蘑',
+        '菇' to '姑', '姑' to '菇',
+        '莲' to '连', '连' to '莲',
+        '果' to '菓', '菓' to '果',
+        '甜' to '恬', '恬' to '甜'
+    )
+
+    private fun materialMatches(observed: String, material: String): Boolean {
+        if (observed == material) return true
+        if (material.length < 4 || observed.length != material.length) return false
+        var diffs = 0
+        for (i in material.indices) {
+            val a = observed[i]
+            val b = material[i]
+            if (a != b) {
+                if ((a to b) !in CONFUSABLE_PAIRS) return false
+                if (++diffs > 1) return false
+            }
+        }
+        return diffs == 1
+    }
+
+    fun isForbiddenPrompt(row: String): Boolean {
+        val clean = normalize(row).removePrefix("X").removePrefix("×").removePrefix(">").removePrefix("＞")
+        return FORBIDDEN_PROMPTS.any { clean.contains(it) }
+    }
+
     fun pickedCount(lines: List<String>, material: String): Int {
         // On the narrow obtained-items strip ML Kit often drops the small × glyph.
         // Keep exact item boundaries and a mandatory quantity, even when the glyph is absent.
-        val rx = Regex("(?:获得[：:]?)?" + Regex.escape(material) + "[×xX✕*、,，]?([1-9]\\d{0,2})")
-        return lines.sumOf { line -> rx.matchEntire(normalize(line))?.groupValues?.get(1)?.toIntOrNull() ?: 0 }
+        val tailRx = Regex("^(?:获得[：:]?)?(.+?)[×xX✕*、,，]?([1-9]\\d{0,2})$")
+        return lines.sumOf { line ->
+            val m = tailRx.matchEntire(normalize(line)) ?: return@sumOf 0
+            val name = m.groupValues[1]
+            if (!materialMatches(name, material)) 0 else m.groupValues[2].toIntOrNull() ?: 0
+        }
     }
-    fun selected(row: String, material: String): Boolean =
-        normalize(row).removePrefix("X").removePrefix("×").removePrefix(">").removePrefix("＞") == material
+
+    fun selected(row: String, material: String): Boolean {
+        if (isForbiddenPrompt(row)) return false
+        val clean = normalize(row).removePrefix("X").removePrefix("×").removePrefix(">").removePrefix("＞")
+        return materialMatches(clean, material)
+    }
 }
