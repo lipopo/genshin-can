@@ -132,6 +132,45 @@ class DeviceFrameProbeTest {
                     kotlin.math.abs(hint.y*h-fields[2].toInt()) < 5)
             } finally { bitmap.recycle() }
         }
+        // Optional gather_receipts.jsonl: desensitized prompt & press-receipt transcripts from real runs.
+        File(directory, "gather_receipts.jsonl").takeIf { it.isFile }?.forEachLine { line ->
+            if (line.isBlank()) return@forEachLine
+            val obj = org.json.JSONObject(line)
+            when (obj.optString("kind")) {
+                "prompt" -> {
+                    val row = obj.getString("row")
+                    val want = obj.getString("want")
+                    val matched = GatherEvidence.selected(row, want)
+                    if (GatherEvidence.isForbiddenPrompt(row)) {
+                        assertTrue("Forbidden prompt must never match: $line", !matched)
+                    }
+                    if (obj.has("expected_match")) {
+                        assertEquals(line, obj.getBoolean("expected_match"), matched)
+                    }
+                }
+                "receipt" -> {
+                    val item = obj.getString("item")
+                    var baseline = obj.optInt("before_count", 0)
+                    val obs = obj.getJSONArray("observations")
+                    var verdict = GatherResult.UNVERIFIED
+                    for (i in 0 until obs.length()) {
+                        val step = obs.getJSONObject(i)
+                        val arr = step.getJSONArray("lines")
+                        val lines = List(arr.length()) { idx -> arr.getString(idx) }
+                        val count = GatherEvidence.pickedCount(lines, item)
+                        if (count < baseline) baseline = count
+                        if (count > baseline) {
+                            verdict = GatherResult.RECEIPT
+                            break
+                        }
+                    }
+                    val expectedResult = obj.optString("expected_result")
+                    if (expectedResult.isNotBlank()) {
+                        assertEquals(line, GatherResult.valueOf(expectedResult), verdict)
+                    }
+                }
+            }
+        }
         // Optional gather.csv: image,screen state[,reference X,Y,tolerance]. No controls are sent.
         File(directory, "gather.csv").takeIf { it.isFile }?.forEachLine { row ->
             val fields = row.split(',')

@@ -77,6 +77,11 @@ android {
                 it.systemProperty("combatPolicyDir", dir.absolutePath)
                 it.inputs.dir(dir)
             }
+            providers.gradleProperty("v9ParityDir").orNull?.let { directory ->
+                val dir = rootProject.file(directory)
+                it.systemProperty("v9ParityDir", dir.absolutePath)
+                it.inputs.dir(dir)
+            }
             it.systemProperty("runLiveApiTests", System.getProperty("runLiveApiTests") ?: "false")
             it.testLogging {
                 showStandardStreams = true

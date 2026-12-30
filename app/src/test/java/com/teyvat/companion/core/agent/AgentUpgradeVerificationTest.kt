@@ -518,10 +518,15 @@ class AgentUpgradeVerificationTest {
     // =========================================================================
     @Test
     fun optionalRealColabV9Exports_matchPythonProbeAndMeasureLatency() {
-        val baseDir = listOf(File("ml/artifacts/v9_real_64d_v2"), File("../ml/artifacts/v9_real_64d_v2"))
+        val customDir = System.getProperty("v9ParityDir")?.let { File(it) }?.takeIf { it.isDirectory }
+        val baseDir = customDir ?: listOf(File("ml/artifacts/v9_real_64d_v2"), File("../ml/artifacts/v9_real_64d_v2"))
             .firstOrNull { it.isDirectory }
         org.junit.Assume.assumeNotNull(baseDir)
-        val targets = listOf("gru_bc_42", "tcn_bc_42", "mlp_bc_42", "gru_iql_42", "visual_branch/gru_bc_42")
+        val targets = if (customDir != null && File(customDir, "policy_android.json").isFile) {
+            listOf(".")
+        } else {
+            listOf("gru_bc_42", "tcn_bc_42", "mlp_bc_42", "gru_iql_42", "visual_branch/gru_bc_42")
+        }
         for (rel in targets) {
             val dir = File(baseDir, rel)
             val modelFile = File(dir, "policy_android.json")
