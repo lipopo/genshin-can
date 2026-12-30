@@ -128,7 +128,7 @@ internal class WorldMapController(private val goal: NavPoint, private val smallW
             val advance = (vx*last.lx + vy*last.ly)/mag
             if (advance > 4f) speed = .55f*speed + .45f*(advance/(last.ms*mag)).coerceIn(.22f,1.5f)
             val improvement = goal.distanceTo(prev.center)*fix.pxPerUnit - dist
-            stalled = if (improvement < 3f) stalled+1 else 0
+            stalled = if (improvement < 1.5f) stalled+1 else 0
             if (stalled >= 4 || advance < -45f) {
                 blocked = true
                 return null
@@ -137,13 +137,13 @@ internal class WorldMapController(private val goal: NavPoint, private val smallW
         val baseMag = when {
             dist > 160f -> 1f
             dist > 52f -> .78f
-            smallWaypoint && dist <= 14f -> .34f
+            smallWaypoint && dist <= 14f -> .38f
             else -> .52f
         }
-        // If a low-magnitude micro-nudge fell inside the map joystick deadzone, escalate gently on retry.
-        val mag = if (stalled > 0) (baseMag + stalled * .08f).coerceAtMost(.56f) else baseMag
+        // If a low-magnitude micro-nudge fell inside the map joystick deadzone, escalate cleanly past deadzone on retry.
+        val mag = if (stalled > 0) (baseMag + stalled * .14f).coerceAtMost(.72f) else baseMag
         val baseMs = (dist * .84f / (mag*speed)).roundToLong().coerceIn(45L, 460L)
-        val ms = if (stalled > 0) maxOf(baseMs, 50L + stalled * 10L) else baseMs
+        val ms = if (stalled > 0) maxOf(baseMs, 75L + stalled * 15L) else baseMs
         previous = fix
         return PanPulse(dx/dist*mag,dy/dist*mag,ms).also { pulse = it }
     }

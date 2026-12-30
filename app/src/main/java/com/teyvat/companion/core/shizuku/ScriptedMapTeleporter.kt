@@ -36,7 +36,7 @@ class ScriptedMapTeleporter(
         }
 
         if (!moveCursor(currentPos, targetAnchor.point, onStatus, smallWaypoint = targetAnchor.kind == "waypoint")) {
-            tapButton(UhidVirtualGamepad.BTN_A, 120L)
+            closeMapToOpenWorld()
             return MapTeleportResult(false, currentPos, "地图定位或准星对齐未通过")
         }
         tapButton(UhidVirtualGamepad.BTN_B, 130L)
@@ -57,9 +57,7 @@ class ScriptedMapTeleporter(
         }
         if (!drawerOpened) {
             // Safely close map back to open world
-            tapButton(UhidVirtualGamepad.BTN_A, 130L)
-            delay(400)
-            tapButton(UhidVirtualGamepad.BTN_A, 130L)
+            closeMapToOpenWorld()
             return MapTeleportResult(false, currentPos, "地图准星附近未吸附到已解锁传送锚点，已安全退出地图")
         }
 
@@ -105,17 +103,7 @@ class ScriptedMapTeleporter(
         delay(250)
         val bmp = captureBitmap()
         // Close World Map AND Paimon Menu cleanly back to Open World (from Paimon Menu, World Map takes 2x A!)
-        for (exitTry in 1..3) {
-            tapButton(UhidVirtualGamepad.BTN_A, 140L)
-            delay(650)
-            val check = captureBitmap() ?: break
-            val inWorld = try {
-                extractor.extract(check).isOpenWorld
-            } finally {
-                check.recycle()
-            }
-            if (inWorld) break
-        }
+        closeMapToOpenWorld()
         if (bmp == null) return null
         return try {
             val detectedPx = findAllAnchorIconOffsetsPx(bmp)
@@ -298,7 +286,10 @@ class ScriptedMapTeleporter(
             onStatus("准星=(${prior.x},${prior.y}) 目标=(${goal.x},${goal.y}) 距离=${remaining.toInt()} " +
                 "缩放=$scale 匹配=${fix.score} 指令=$pulse")
             if (controller.blocked) return false
-            if (pulse == null) {
+            // After reaching <=6px once (aligned == 1), Genshin's Xbox World Map magnetically snaps
+            // the crosshair onto the waypoint icon center (~5-9px from raw catalog coords).
+            // Accept the settled snap within 11px and let isTeleportDrawerVisible verify selection.
+            if (pulse == null || (aligned >= 1 && remaining * fix.pxPerUnit <= 11f && fix.score >= 0.70f)) {
                 if (++aligned >= 2) return true
                 radius = 60f
                 delay(260)
@@ -315,6 +306,20 @@ class ScriptedMapTeleporter(
             delay(360L)
         }
         return false
+    }
+
+    private suspend fun closeMapToOpenWorld() {
+        for (exitTry in 1..4) {
+            tapButton(UhidVirtualGamepad.BTN_A, 140L)
+            delay(650L)
+            val check = captureBitmap() ?: break
+            val inWorld = try {
+                extractor.extract(check).isOpenWorld
+            } finally {
+                check.recycle()
+            }
+            if (inWorld) return
+        }
     }
 
     private suspend fun tapButton(mask: Int, holdMs: Long) {
