@@ -4,6 +4,10 @@
 
 ## 决策系统与模型训练
 
+**Android 自主采集** · [安装、单点试跑和结果核对](docs/WORLD_GATHER.md) · [已知限制](docs/KNOWN_LIMITATIONS.md#world-gather) · [后续任务与验收条件](docs/REPAIR_PLAN.md#world-gather)
+
+建议先在蒙德开阔地测试一个地面材料点。悬浮球的「全域采集」允许传送，候选目录覆盖 91 种材料。真机已验证部分地面材料和攀爬脱困，墙面、屋顶和跨区域连续采集仍待验证。
+
 [战斗队伍配置和单模型训练](docs/COMBAT_POLICY.md) 介绍四人队伍绑定、开盾和技能顺序、目标对齐、脱战确认及 Colab 验收。
 
 [自主徒步实测与调试入口](docs/OVERLAND_FIELD_TEST.md) 记录了风起地至须弥路线的现场问题、停滞预测、训练过滤和安全停机方法。

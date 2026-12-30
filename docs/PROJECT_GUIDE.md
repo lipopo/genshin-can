@@ -2,6 +2,8 @@
 
 仓库包含 Android 助手、离线决策实验室和 Python 训练工程。使用源码压缩包时直接在解压后的根目录运行构建命令，跳过克隆步骤。第一次运行建议先构建调试版，进入「我的 → 决策实验室」，选择风起地采集预设，先单步检查动作，再运行完整回合。实验室可在无游戏、无账号、无 Shizuku 的环境运行。它使用合成几何生成观测，不能测量真实截图识别率。
 
+要在真机运行 `WORLD_GATHER`，请按[Android 自主采集指南](WORLD_GATHER.md)安装并授权实测包。实验室的风起地预设不会操作游戏，也不会写入真机采集账本。
+
 ## 获取与构建
 
 需要 Git、JDK 17、Android SDK Platform 35 和 Build Tools。将 `JAVA_HOME` 和 `ANDROID_HOME` 指向本机安装目录，或使用 Android Studio 配置项目的 `local.properties`。首次构建需要网络下载 Gradle 和依赖。下列 Windows PowerShell 命令在新目录执行。
