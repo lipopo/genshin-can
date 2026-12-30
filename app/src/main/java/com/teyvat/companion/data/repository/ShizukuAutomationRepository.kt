@@ -260,6 +260,9 @@ class ShizukuAutomationRepository(
         } else {
             TeyvatNavigationPlanner(emptyList(), terrainGrid = terrainGrid)
         }
+        assetTextLoader?.invoke("map/gather_surface.csv")?.let {
+            planner.gatherNodes = com.teyvat.companion.core.shizuku.GatherNode.parse(it)
+        }
         cachedNavPlanner = planner
         return planner
     }
@@ -268,6 +271,9 @@ class ShizukuAutomationRepository(
         cachedMinimapLocalizer?.let { return it }
         val bytes = assetBytesLoader?.invoke(MinimapLocalizer.ASSET_PATH) ?: return null
         return runCatching { MinimapLocalizer.fromJpegBytes(bytes) }.getOrNull()?.also {
+            it.extraTiles = assetBytesLoader?.invoke("map/gather_tiles.bin")?.let { bytes ->
+                com.teyvat.companion.core.shizuku.GatherAtlas(bytes)
+            }
             cachedMinimapLocalizer = it
         }
     }

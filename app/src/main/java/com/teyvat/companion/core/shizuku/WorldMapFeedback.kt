@@ -90,14 +90,16 @@ internal class WorldMapRegistration(
         val cy = ((prior.y-minY)/units).roundToInt()
         val scales = if (scaleHint == null) floatArrayOf(.36f,.42f,.49f,.54f,.59f,.65f,.71f,.78f,.86f,.96f,1.06f)
             .map { it * w / 1280f } else listOf(scaleHint)
-        for (scale in scales) scan(scale, cx, cy, (radius/units).roundToInt(), 4, 5)
+        val overview = units >= 32f
+        for (scale in scales) scan(scale, cx, cy, (radius/units).roundToInt(),
+            if (overview) 2 else 4, if (overview) 14 else 5)
         if (bestScale <= 0f) return null
         val rough = bestScale
         val bx = bestX
         val by = bestY
         best = -1f
         for (i in -5..5) scan(rough * (1f + i * .01f), bx, by, 6, 1, 1)
-        if (best < .62f) return null
+        if (best < (if (overview) .46f else .62f)) return null
         return MapFix(NavPoint(minX + bestX*units, minY + bestY*units), bestScale, best)
     }
 }

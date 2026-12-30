@@ -348,6 +348,16 @@ class FloatingAgentOverlayService : Service() {
         })
         panel.addView(row2)
         panel.addView(vSpace(dp(6)))
+        val gatherRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((label, material) in listOf("全域采集" to "*", "采风车菊" to "风车菊")) {
+            gatherRow.addView(makeActionBtn(label, "#205848", "#F2FFF8") {
+                setExpanded(false)
+                brain().startMission(AgentMissionType.WORLD_GATHER, noTeleportOverland = false,
+                    gatherMaterial = material)
+            })
+        }
+        panel.addView(gatherRow)
+        panel.addView(vSpace(dp(6)))
 
         fun campLabel() = "清怪目标  ·  ${camps[campIndex].name}     换一个 ›"
         val selector = makeToggleChip(campLabel()) {

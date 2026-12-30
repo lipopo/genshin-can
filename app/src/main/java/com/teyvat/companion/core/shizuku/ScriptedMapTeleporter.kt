@@ -119,7 +119,22 @@ class ScriptedMapTeleporter(
         if (bmp == null) return null
         return try {
             val detectedPx = findAllAnchorIconOffsetsPx(bmp)
-            matchConstellationToPosition(detectedPx, priorPos, anchors, searchRadiusUnits)
+            val estimate = if (detectedPx.size >= 3)
+                matchConstellationToPosition(detectedPx, priorPos, anchors, searchRadiusUnits)
+                else null
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            // A crosshair is only a prior. Always require a new minimap fix after closing.
+            val registration = localizer?.region(estimate ?: priorPos)?.worldMap?.locate(pixels, w, h, estimate ?: priorPos,
+                radius = if (estimate != null) 220f else searchRadiusUnits.coerceAtMost(1400f))
+            when {
+                registration != null && registration.score >= .69f -> registration.center
+                localizer != null && searchRadiusUnits >= 1400f ->
+                    localizer.extraTiles?.recover(localizer, pixels, w, h)?.center
+                else -> null
+            }
         } finally {
             bmp.recycle()
         }
@@ -224,7 +239,7 @@ class ScriptedMapTeleporter(
 
     private suspend fun moveCursor(start: NavPoint, goal: NavPoint, onStatus: (String) -> Unit,
                                    smallWaypoint: Boolean = false): Boolean {
-        val atlas = localizer?.worldMap ?: return false
+        val atlas = localizer ?: return false
         if (start.mapId != 2 || goal.mapId != 2 || start.layer != 0 || goal.layer != 0) return false
         val controller = WorldMapController(goal, smallWaypoint)
         var prior = start
@@ -238,7 +253,7 @@ class ScriptedMapTeleporter(
             val fix = try {
                 val pixels = IntArray(bmp.width * bmp.height)
                 bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                atlas.locate(pixels, bmp.width, bmp.height, prior, scale, radius)
+                atlas.region(prior).worldMap.locate(pixels, bmp.width, bmp.height, prior, scale, radius)
             } finally {
                 bmp.recycle()
             }

@@ -246,6 +246,7 @@ class TeyvatNavigationPlanner(
     val resourcePoints: Map<String, List<NavPoint>> = emptyMap(),
     val terrainGrid: TeyvatTerrainCostGrid? = null
 ) {
+    internal var gatherNodes: List<GatherNode> = emptyList()
     fun findAnchorById(id: Int): TeyvatNavAnchor? = anchors.firstOrNull { it.id == id }
 
     fun subMapName(mapId: Int): String =

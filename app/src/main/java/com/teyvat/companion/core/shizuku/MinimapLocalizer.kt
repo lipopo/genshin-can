@@ -40,13 +40,31 @@ class MinimapLocalizer(
     val unitsPerAtlasPx: Float = DEFAULT_UNITS_PER_ATLAS_PX
 ) {
     internal val worldMap = WorldMapRegistration(atlasW, atlasH, atlasR, atlasG, atlasB, minX, minY, unitsPerAtlasPx)
+    internal var extraTiles: GatherAtlas? = null
+    internal fun fillOverview(minColX: Int, minRowY: Int, w: Int, r: FloatArray, g: FloatArray, b: FloatArray) {
+        for (j in r.indices) {
+            val x = ((minColX + j%w*32 - minX)/unitsPerAtlasPx).roundToInt()
+            val y = ((minRowY + j/w*32 - minY)/unitsPerAtlasPx).roundToInt()
+            if (x !in 0 until atlasW || y !in 0 until atlasH) continue
+            val i = y*atlasW+x
+            r[j] = atlasR[i]
+            g[j] = atlasG[i]
+            b[j] = atlasB[i]
+        }
+    }
+    internal fun region(p: NavPoint): MinimapLocalizer {
+        if (p.x in minX+160f..minX+atlasW*unitsPerAtlasPx-160f &&
+            p.y in minY+160f..minY+atlasH*unitsPerAtlasPx-160f) return this
+        return extraTiles?.around(p, this) ?: this
+    }
 
     fun localize(
         frameBitmap: Bitmap,
         priorPos: NavPoint,
         headingRad: Double,
         searchRadiusUnits: Float = 112f,
-        forceGlobal: Boolean = false
+        forceGlobal: Boolean = false,
+        localOnly: Boolean = false
     ): MinimapFix? {
         val t0 = System.currentTimeMillis()
         val fw = frameBitmap.width
@@ -55,6 +73,8 @@ class MinimapLocalizer(
 
         // Only surface Teyvat mainland is covered by the surface minimap atlas
         if (priorPos.mapId != 2 || priorPos.layer != 0) return null
+        val area = region(priorPos)
+        if (area !== this) return area.localize(frameBitmap, priorPos, headingRad, searchRadiusUnits, forceGlobal, localOnly)
 
         // Auto-calibrate exact minimap center from the bright cyan player arrow centroid across
         // 16:9 / 16:10 / 20:9 aspect ratios and Touch vs Gamepad HUD offsets!
@@ -100,6 +120,7 @@ class MinimapLocalizer(
                 headingRad = headingRad,
                 searchRadiusUnits = searchRadiusUnits,
                 forceGlobal = forceGlobal,
+                localOnly = localOnly,
                 t0 = t0
             )
             if (fix != null && (overallBest == null || fix.ncc > overallBest.ncc)) {
@@ -127,6 +148,7 @@ class MinimapLocalizer(
                     headingRad = headingRad,
                     searchRadiusUnits = searchRadiusUnits,
                     forceGlobal = forceGlobal,
+                    localOnly = localOnly,
                     t0 = t0
                 )
                 if (canonFix != null && (overallBest == null || canonFix.ncc > overallBest.ncc)) {
@@ -195,6 +217,7 @@ class MinimapLocalizer(
         headingRad: Double,
         searchRadiusUnits: Float,
         forceGlobal: Boolean,
+        localOnly: Boolean,
         t0: Long
     ): MinimapFix? {
         // 1 atlas pixel (4 map units) = 2.0 * zoomFactor pixels on a 1280px frame
@@ -390,7 +413,7 @@ class MinimapLocalizer(
 
         // Global coarse-to-fine fallback only when explicitly requested or local window truly lost (< 0.38).
         // Flat featureless Mondstadt meadows lock accurately at NCC 0.40..0.52 and must not be hijacked.
-        if (forceGlobal || bestNcc < 0.38f) {
+        if (forceGlobal || (!localOnly && bestNcc < 0.38f)) {
             var gBestNcc = if (forceGlobal) -1f else bestNcc
             var gBestAx = bestAx
             var gBestAy = bestAy

@@ -91,7 +91,72 @@ class DeviceFrameProbeTest {
         val vision = requireNotNull(TinyVisualTraversabilityNet.fromJson(File(assets, TinyVisualTraversabilityNet.ASSET_PATH).readText()))
         val atlas = load(File(assets, "map/teyvat_minimap_atlas.jpg"), Int.MAX_VALUE)
         val localizer = MinimapLocalizer.fromBitmap(atlas)
+        val extraTiles = GatherAtlas(File(assets, "map/gather_tiles.bin").readBytes())
+        localizer.extraTiles = extraTiles
         atlas.recycle()
+        File(directory, "gather_climb.csv").takeIf { it.isFile }?.forEachLine { row ->
+            val (first, second, stationary) = row.split(',')
+            val bg = ClimbBackground()
+            fun sample(name: String): Float {
+                val bitmap = load(File(directory, name), 1280)
+                return try { bg.changedFraction(bitmap) } finally { bitmap.recycle() }
+            }
+            assertEquals(1f, sample(first), 0f)
+            val change = sample(second)
+            println("CLIMB_BG $first $second $change")
+            assertEquals(second, stationary.toBooleanStrict(), change < .12f)
+        }
+        File(directory, "gather_bars.csv").takeIf { it.isFile }?.forEachLine { row ->
+            val (name, expected) = row.split(',')
+            val bitmap = load(File(directory, name),1280)
+            try {
+                val snap = GenshinScreenStateClassifier().classify(bitmap)
+                val threat = GatherThreat()
+                val result = threat.filter(snap,threat.barConfirmed(bitmap,snap))
+                assertEquals(name,expected.toBooleanStrict(),result.combatEngaged || result.targetBarX != null)
+            } finally { bitmap.recycle() }
+        }
+        // Optional glints.csv: image,expected x pixel,expected y pixel, or image,NONE.
+        File(directory, "glints.csv").takeIf { it.isFile }?.forEachLine { row ->
+            val fields = row.split(',')
+            val bitmap = load(File(directory, fields[0]),1280)
+            try {
+                val w = bitmap.width
+                val h = bitmap.height
+                val p = IntArray(w*h)
+                bitmap.getPixels(p,0,w,0,0,w,h)
+                val hint = GatherGlint.detect(p,w,h)
+                println("GLINT $row got $hint")
+                if (fields[1] == "NONE") assertTrue(row, hint == null)
+                else assertTrue(row, hint != null && kotlin.math.abs(hint.x*w-fields[1].toInt()) < 5 &&
+                    kotlin.math.abs(hint.y*h-fields[2].toInt()) < 5)
+            } finally { bitmap.recycle() }
+        }
+        // Optional gather.csv: image,screen state[,reference X,Y,tolerance]. No controls are sent.
+        File(directory, "gather.csv").takeIf { it.isFile }?.forEachLine { row ->
+            val fields = row.split(',')
+            val bitmap = load(File(directory, fields[0]), 1280)
+            try {
+                val snap = GenshinScreenStateClassifier().classify(bitmap)
+                assertEquals(row, fields[1], snap.state.name)
+                if (fields.size == 3) {
+                    val y = GatherPrompt.selectedRow(bitmap)
+                    if (fields[2] == "NONE") assertTrue(row, y == null)
+                    else assertTrue(row, y != null && kotlin.math.abs(y-fields[2].toFloat()) <= .012f)
+                }
+                if (fields.size == 5) {
+                    val expected = NavPoint(fields[2].toFloat(), fields[3].toFloat())
+                    val view = GenshinFrameFeatureExtractor().extract(bitmap)
+                    val heading = atan2(view.headingSin.toDouble(), view.headingCos.toDouble())
+                    val global = localizer.localize(bitmap, NavPoint(0f,0f), heading, forceGlobal = true)
+                    val local = localizer.localize(bitmap, expected, heading, searchRadiusUnits = 36f)
+                    println("GATHER_CHECK ${fields[0]} heading=$heading global=$global local=$local")
+                    assertTrue(row, local != null && local.pos.distanceTo(expected) <= fields[4].toFloat())
+                }
+            } finally {
+                bitmap.recycle()
+            }
+        }
         // Optional map.csv: file,priorX,priorY,expectedX,expectedY,tolerance in map units.
         File(directory, "map.csv").takeIf { it.isFile }?.forEachLine { row ->
             if (row.isNotBlank()) {
@@ -105,6 +170,9 @@ class DeviceFrameProbeTest {
                     val fix = requireNotNull(localizer.worldMap.locate(p, bitmap.width, bitmap.height, prior)) { row }
                     assertTrue("$row got $fix", fix.center.distanceTo(expected) <= fields[5].toFloat())
                     println("MAP ${fields[0]} $fix")
+                    val cold = extraTiles.recover(localizer, p, bitmap.width, bitmap.height)
+                    println("COLD_MAP ${fields[0]} $cold")
+                    assertTrue(row, cold != null && cold.center.distanceTo(expected) <= fields[5].toFloat())
                 } finally {
                     bitmap.recycle()
                 }

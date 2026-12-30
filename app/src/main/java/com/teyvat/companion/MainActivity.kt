@@ -97,7 +97,9 @@ class MainActivity : ComponentActivity() {
                         targetY = targetY,
                         noTeleportOverland = !allowTeleport,
                         maxTicks = maxTicks,
-                        startStatueId = intent.getIntExtra("start_statue_id", -1).takeIf { it > 0 }
+                        startStatueId = intent.getIntExtra("start_statue_id", -1).takeIf { it > 0 },
+                        gatherMaterial = intent.getStringExtra("gather_material") ?: "*",
+                        gatherStops = intent.getIntExtra("gather_stops", 0).coerceAtLeast(0)
                     )
                 }
             }
