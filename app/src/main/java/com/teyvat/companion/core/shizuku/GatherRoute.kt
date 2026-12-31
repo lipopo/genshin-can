@@ -107,7 +107,7 @@ internal class GatherThreat {
         } >= 3
     }
 
-    fun filter(s: ScreenStateSnapshot, hasBar: Boolean): ScreenStateSnapshot {
+    fun filter(s: ScreenStateSnapshot, hasBar: Boolean, awaitingOrigin: Boolean = false): ScreenStateSnapshot {
         if (!s.isGamepadReady) {
             hp = 0f
             grace = 0
@@ -115,7 +115,9 @@ internal class GatherThreat {
         }
         val hit = hp > .05f && s.activeHpRatio > 0f && hp - s.activeHpRatio > .045f
         hp = s.activeHpRatio
-        val direct = s.bossBarVisible || s.breakFreePrompt || hasBar ||
+        // A static red mural can also satisfy temporal bar consistency. Before the
+        // requested teleport only damage or emergency cues should preempt the map.
+        val direct = s.bossBarVisible || s.breakFreePrompt || (hasBar && !awaitingOrigin) ||
             (hit && (s.combatEngaged || s.enemyIndicatorVisible)) ||
             (s.activeHpRatio < .30f && s.combatEngaged)
         if (direct) grace = 4 else if (grace > 0) grace--
@@ -158,19 +160,27 @@ internal class GatherRoute(
     private val maxStops: Int, now: Long = System.currentTimeMillis(),
     val obstacles: LocalObstacleMemory = LocalObstacleMemory(),
     val stats: GatherRegionStats = GatherRegionStats(),
-    val scorer: GatherRouteScorer = GatherRouteScorer()
+    val scorer: GatherRouteScorer = GatherRouteScorer(),
+    isolatedOnly: Boolean = false
 ) {
     private val names = request.split(',', '，').map { it.trim() }.filter { it.isNotBlank() }.toSet()
     val requestedNames: Set<String> get() = names
     private val allSurfaceNodes = nodes.filter { it.pos.mapId == 2 && it.pos.layer == 0 }
+    private val catalog by lazy { GatherGrid(6f, allSurfaceNodes) { it.pos } }
     private val pending = allSurfaceNodes.filter {
-        names.isEmpty() || "*" in names || it.material in names
+        (names.isEmpty() || "*" in names || it.material in names) &&
+            (!isolatedOnly || sameMaterialNeighborsCount(it) == 1)
     }.toMutableList()
     val total = pending.size
 
     /** Counts catalog nodes of the same material within [radiusUnits] (including [node] itself). */
-    fun sameMaterialNeighborsCount(node: GatherNode, radiusUnits: Float = 6.0f): Int =
-        allSurfaceNodes.count { it.material == node.material && it.pos.distanceTo(node.pos) <= radiusUnits }
+    fun sameMaterialNeighborsCount(node: GatherNode, radiusUnits: Float = 6.0f): Int {
+        fun matches(it: GatherNode) = it.material == node.material && it.pos.distanceTo(node.pos) <= radiusUnits
+        if (radiusUnits > 6f) return allSurfaceNodes.count(::matches)
+        var count = 0
+        catalog.nearby(node.pos) { if (matches(it)) count++ }
+        return count
+    }
     val tracker = VisualTargetTracker()
     private val localMisses = mutableMapOf<String, ArrayDeque<NavPoint>>()
 

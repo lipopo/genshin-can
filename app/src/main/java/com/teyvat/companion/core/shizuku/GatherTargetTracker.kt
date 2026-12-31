@@ -295,6 +295,11 @@ internal class VisualTargetTracker {
 
         fun isWallCapableMaterial(material: String): Boolean = material in WALL_MATERIALS
 
+        // A pickup prompt proves reachability, not the attachment surface.
+        // Keep in sync with GROUND_STAND_MATERIALS in the replay validator.
+        private val groundStandMaterials = setOf("甜甜花", "风车菊", "薄荷", "小灯草", "金鱼草", "蘑菇")
+        fun isGroundStandMaterial(material: String): Boolean = material in groundStandMaterials
+
         private fun computeUncertainty(distance: Float, visualConfidence: Float, promptVisible: Boolean): Float {
             if (promptVisible) return 0.05f
             val distFactor = (distance / 25f).coerceIn(0.15f, 1f)

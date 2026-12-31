@@ -80,12 +80,18 @@ internal class GatherSpatialReplayLogger(
             put("originXY", jsonFloatPair(target.originX, target.originY))
             put("playerXY", jsonFloatPair(obs.playerPos.x, obs.playerPos.y))
             put("ncc", round4(obs.minimapNcc))
+            put("headingObserved", obs.headingObserved)
+            put("modelUsed", obs.usedSpatialModel)
+            put("inferMs", obs.modelInferMs)
+            put("hazard", obs.hasTerrainHazard)
+            put("captureMs", obs.observedAtMonoMs)
+            put("neighbors", obs.nearbySameMaterialCount)
             put("yawRad", round4(obs.cameraYawRad.toFloat()))
             put("headingRad", round4(obs.playerHeadingRad.toFloat()))
             put("posture", obs.posture.name)
             put("track", target.trackId)
             if (resolvedNodeId != null) put("nodeId", resolvedNodeId) else put("nodeId", JsonNull)
-            put("ambiguous", target.ambiguousIdentity || obs.nearbySameMaterialCount > 1)
+            put("ambiguous", resolvedNodeId == null)
             put("material", target.materialName)
             put("catalogOffsetXY", jsonFloatPair(target.worldX - obs.playerPos.x, target.worldY - obs.playerPos.y))
             if (target.anchorU != null && target.anchorV != null) {
@@ -102,12 +108,16 @@ internal class GatherSpatialReplayLogger(
             if (target.relativeDepth != null) put("relDepth", round4(target.relativeDepth)) else put("relDepth", JsonNull)
             put("accessibility", target.accessibility.name)
             put("scaleSource", target.scaleSource.name)
-            if (target.targetOffsetX != null && target.targetOffsetY != null && target.scaleSource.isMetricReliable) {
+            if (resolvedNodeId != null && target.targetOffsetX != null && target.targetOffsetY != null && target.scaleSource.isMetricReliable) {
                 put("targetXY", jsonFloatPair(target.targetOffsetX, target.targetOffsetY))
             } else put("targetXY", JsonNull)
-            if (target.standOffsetX != null && target.standOffsetY != null && target.scaleSource.isMetricReliable) {
-                put("standXY", jsonFloatPair(target.standOffsetX, target.standOffsetY))
-            } else put("standXY", JsonNull)
+            // Predictions are telemetry, never training truth. The offline annotator
+            // joins eligible pre-action observations to a verified same-track receipt.
+            put("standXY", JsonNull)
+            put("standSource", "UNVERIFIED")
+            if (resolvedNodeId != null && target.standOffsetX != null && target.standOffsetY != null && target.scaleSource.isMetricReliable) {
+                put("proposedStandXY", jsonFloatPair(target.standOffsetX, target.standOffsetY))
+            }
             put("clearLength", round4(target.safeCorridorLength))
             put("halfWidth", round4(target.safeCorridorHalfWidth))
             put("confidence", round4(target.confidence))
@@ -121,6 +131,7 @@ internal class GatherSpatialReplayLogger(
             put("pressedX", action.pressedInteract)
             if (action.receiptDelta != null) put("receiptDelta", action.receiptDelta) else put("receiptDelta", JsonNull)
             put("action", buildJsonObject {
+                put("proposalOnly", action.controlMode == GatherControlMode.SPATIAL_SHADOW && !action.pressedInteract)
                 put("lx", round4(action.lx))
                 put("ly", round4(action.ly))
                 put("rx", round4(action.rx))
@@ -144,7 +155,9 @@ internal class GatherSpatialReplayLogger(
                 val cropCenterU = target.anchorU ?: target.screenX
                 val cropCenterV = target.anchorV ?: target.screenY
                 if (cropCenterU != null && cropCenterV != null) {
-                    val roi = extractDesensitizedRoi24x24(frameBitmap, cropCenterU, cropCenterV)
+                    val roi = extractDesensitizedRoi24x24(frameBitmap, cropCenterU, cropCenterV) { geometry ->
+                        put("roiGeometry", JsonArray(geometry.map { JsonPrimitive(it) }))
+                    }
                     put("roi24x24", enc.encodeToString(roi))
                 }
             }
@@ -213,7 +226,9 @@ internal class GatherSpatialReplayLogger(
          * Extracts a high-detail 24x24 RGB crop centered on `(u, v)` while blacking out any
          * pixels that overlap UID, chat, party names, or the obtained-item toast zone.
          */
-        internal fun extractDesensitizedRoi24x24(frame: Bitmap, u: Float, v: Float): ByteArray {
+        internal fun extractDesensitizedRoi24x24(
+            frame: Bitmap, u: Float, v: Float, reportBounds: ((IntArray) -> Unit)? = null
+        ): ByteArray {
             val w = frame.width
             val h = frame.height
             val box = (minOf(w, h) * 0.22f).toInt().coerceAtLeast(24)
@@ -224,14 +239,15 @@ internal class GatherSpatialReplayLogger(
             val y0 = (cy - half).coerceIn(0, (h - box).coerceAtLeast(0))
             val cropW = box.coerceAtMost(w - x0)
             val cropH = box.coerceAtMost(h - y0)
+            reportBounds?.invoke(intArrayOf(x0, y0, cropW, cropH, w, h))
             val sub = Bitmap.createBitmap(frame, x0, y0, cropW, cropH)
             val scaled = Bitmap.createScaledBitmap(sub, 24, 24, true)
-            if (sub !== frame) sub.recycle()
+            if (sub !== frame && sub !== scaled) sub.recycle()
             val px = IntArray(24 * 24)
             try {
                 scaled.getPixels(px, 0, 24, 0, 0, 24, 24)
             } finally {
-                scaled.recycle()
+                if (scaled !== frame) scaled.recycle()
             }
             val out = ByteArray(24 * 24 * 3)
             for (i in px.indices) {

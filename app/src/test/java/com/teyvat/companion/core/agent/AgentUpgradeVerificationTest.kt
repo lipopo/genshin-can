@@ -165,6 +165,16 @@ class AgentUpgradeVerificationTest {
         }
         val touchSnap = cls.classifyPixels(touchSunlit, w, h)
         assertEquals(GenshinScreenState.OPEN_WORLD_TOUCH, touchSnap.state)
+        // Bright orange floor overlaps the Xbox diamond, while the touch buttons remain visible.
+        for (y in (h*.80f).toInt() until (h*.92f).toInt())
+            for (x in (w*.87f).toInt() until (w*.942f).toInt())
+                touchSunlit[y*w+x] = rgb(203, 135, 52)
+        for ((right, cy) in listOf(.132f to .688f, .132f to .866f, .278f to .794f)) {
+            for (y in (h*(cy-.02f)).toInt() until (h*(cy+.02f)).toInt())
+                for (x in w-(h*(right+.02f)).toInt() until w-(h*(right-.02f)).toInt())
+                    touchSunlit[y*w+x] = rgb(244, 246, 248)
+        }
+        assertEquals(GenshinScreenState.OPEN_WORLD_TOUCH, cls.classifyPixels(touchSunlit, w, h).state)
     }
 
     // =========================================================================

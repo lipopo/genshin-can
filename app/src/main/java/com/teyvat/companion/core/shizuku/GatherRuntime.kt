@@ -112,6 +112,9 @@ internal class GatherRuntime(
     suspend fun onCombatPreempted() {
         watchdog.safeNeutralize(pad)
         scheduler.notifyCombatPreempted()
+        motionState = null
+        pendingReplayObs = null
+        pendingReplayTarget = null
         spatialMemory?.clearShortTermCache()
         cachedSpatialTarget = null
         lastCommandedMove = false
@@ -153,25 +156,27 @@ internal class GatherRuntime(
         return read(b, left, .31f, .33f*b.height/b.width, .44f)
     }
 
-    fun finish(result: GatherResult) {
+    fun finish(result: GatherResult, receiptDelta: Int = 0) {
         watchdog.cancelActiveSegment()
         val n = checkNotNull(route.current)
         val nowMono = System.nanoTime() / 1_000_000L
         val ambiguous = route.sameMaterialNeighborsCount(n) > 1
 
         if (result == GatherResult.RECEIPT) {
-            val verifiedStand = lastStandCandidatePos ?: lastPlayerPos ?: n.pos
-            spatialMemory?.recordVerifiedPickup(
+            val verifiedStand = lastStandCandidatePos
+            if (verifiedStand != null && receiptDelta > 0 && !ambiguous &&
+                VisualTargetTracker.isGroundStandMaterial(n.material)) spatialMemory?.recordVerifiedPickup(
                 node = n,
                 standWorldPos = verifiedStand,
                 approachBearingRad = lastApproachYawRad,
-                attachmentType = cachedSpatialTarget?.attachmentType ?: GatherAttachmentType.GROUND,
-                heightRelation = cachedSpatialTarget?.heightRelation ?: GatherHeightRelation.SAME_LEVEL,
+                attachmentType = GatherAttachmentType.GROUND,
+                heightRelation = GatherHeightRelation.SAME_LEVEL,
                 ambiguousIdentity = ambiguous
             )
             val obs = pendingReplayObs
             val tgt = pendingReplayTarget
-            if (obs != null && tgt != null) {
+            if (obs != null && tgt != null && obs.promptMatchesTarget &&
+                tgt.materialName == n.material && tgt.trackId == trackSeq && receiptDelta > 0) {
                 spatialReplayLogger?.record(
                     session = sessionKey,
                     obs = obs.copy(frameSeq = ++frameSeq),
@@ -184,7 +189,7 @@ internal class GatherRuntime(
                         postPos = verifiedStand,
                         promptAppeared = true,
                         pressedInteract = true,
-                        receiptDelta = 1,
+                        receiptDelta = receiptDelta,
                         completedGather = true,
                         schedulerState = GatherPerceptionScheduler.State.VERIFY.name,
                         controlMode = controlMode
@@ -228,7 +233,7 @@ internal class GatherRuntime(
         if (count < route.beforeCount) {
             route.beforeCount = count
         }
-        if (count > route.beforeCount) finish(GatherResult.RECEIPT)
+        if (count > route.beforeCount) finish(GatherResult.RECEIPT, count - route.beforeCount)
         else if (elapsed >= 3100L || elapsed < 0) finish(GatherResult.UNVERIFIED)
         else delay(160L)
         return true
@@ -263,6 +268,9 @@ internal class GatherRuntime(
         if (trackedNodeId != node.id) {
             trackedNodeId = node.id
             trackSeq++
+            motionState = null
+            pendingReplayObs = null
+            pendingReplayTarget = null
             cachedSpatialTarget = null
             depthEstimator.reset()
             trajectoryPlanner.resetSteeringState()
@@ -282,7 +290,7 @@ internal class GatherRuntime(
         }
         if (route.routeTicks == 1) incidental = null
         val otherPosture = f.isSwimming || f.isDiving || f.isAirborne || f.isGliding
-        if (f.isClimbing && !otherPosture && !VisualTargetTracker.isWallCapableMaterial(item)) {
+        if (f.isClimbing && !otherPosture && crestFrames == 0 && !VisualTargetTracker.isWallCapableMaterial(item)) {
             profiler.onWrongClimb()
         }
         // Do not carry a long uphill pulse across a narrow cliff edge.
@@ -342,7 +350,7 @@ internal class GatherRuntime(
                 if (GatherEvidence.selected(label, item)) {
                     watchdog.safeNeutralize(pad)
                     profiler.onTargetConfirmedVisible()
-                    lastStandCandidatePos = pos
+                    lastStandCandidatePos = null // climbing is not a ground stand
                     lastApproachYawRad = heading
                     route.tracker.updatePhase(distance, true, true, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
                     val requiredReads = if (item.length >= 3) 1 else 2
@@ -392,7 +400,11 @@ internal class GatherRuntime(
                 try {
                     route.redirectPickup(extra)
                     trackedNodeId = extra.id
-                    lastStandCandidatePos = pos
+                    trackSeq++
+                    cachedSpatialTarget = null
+                    pendingReplayObs = null
+                    pendingReplayTarget = null
+                    lastStandCandidatePos = pos.takeIf { ncc >= .75f && f.headingObserved }
                     lastApproachYawRad = heading
                     route.pendingAt = System.nanoTime()/1_000_000L
                     route.presses++
@@ -405,6 +417,11 @@ internal class GatherRuntime(
         }
         incidental = null
         if (distance > 19f || f.isClimbing || otherPosture) {
+            if (controlMode == GatherControlMode.SPATIAL_SHADOW && (f.isClimbing || otherPosture)) {
+                log("gather_shadow_guard reason=POSTURE posture=${PlayerPosture.fromFeatures(f)}")
+            }
+            motionState = null
+            cachedSpatialTarget = null
             watchdog.cancelActiveSegment()
             route.lastSeen = 0
             lastCommandedMove = false
@@ -435,7 +452,7 @@ internal class GatherRuntime(
         }
         if (selectedTarget) {
             profiler.onTargetConfirmedVisible()
-            lastStandCandidatePos = pos
+            lastStandCandidatePos = pos.takeIf { ncc >= .75f && f.headingObserved }
             lastApproachYawRad = heading
             route.tracker.updatePhase(distance, false, true, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
             if (controlMode != GatherControlMode.LEGACY) {
@@ -473,6 +490,8 @@ internal class GatherRuntime(
         }
         if (ncc < .44f || !f.headingObserved || f.lowerDropoffRisk >= .30f ||
             f.v7.cnnWaterAheadRisk >= .45f || f.v8.cnnDropoffRisk >= .40f) {
+            if (controlMode == GatherControlMode.SPATIAL_SHADOW)
+                log("gather_shadow_guard reason=UNSAFE_OR_UNLOCALIZED ncc=$ncc heading=${f.headingObserved}")
             delay(180L)
             return true
         }
@@ -518,11 +537,13 @@ internal class GatherRuntime(
         if (servo != null && System.nanoTime()/1_000_000L - now < 750L) {
             if (abs(servo.rx) > 0.05f) profiler.onCameraTurn()
             check(pad.gamepadSetState(lx = servo.lx, ly = servo.ly, rx = servo.rx))
+            val started = System.nanoTime() / 1_000_000L
             try {
                 route.glintSteps++
                 log("gather_glint id=${node.id} phase=${servo.phase} ${servo.detail} d=$distance")
                 delay(servo.holdMs)
             } finally { pad.gamepadReset() }
+            observeProbe(servo.lx, servo.ly, servo.rx, started)
             delay(170L)
             return true
         }
@@ -532,13 +553,29 @@ internal class GatherRuntime(
         val cautious = f.lowerDropoffRisk >= .10f || f.v8.cnnDropoffRisk >= .20f
         val speed = if (cautious) .50f else if (step < 7f) .72f else .92f
         if (System.nanoTime()/1_000_000L - now < 750L) {
-            check(pad.gamepadSetState(lx = speed*sin(rel).toFloat(), ly = -speed*cos(rel).toFloat()))
+            val lx = speed*sin(rel).toFloat()
+            val ly = -speed*cos(rel).toFloat()
+            check(pad.gamepadSetState(lx = lx, ly = ly))
+            val started = System.nanoTime() / 1_000_000L
             try {
                 delay(if (cautious) 150L else (step*36).toLong().coerceIn(175L,460L))
             } finally { pad.gamepadReset() }
+            observeProbe(lx, ly, 0f, started)
         }
         delay(190L)
         return true
+    }
+
+    // Keep the observer in sync with real legacy/fallback pulses, never a shadow proposal.
+    private fun observeProbe(lx: Float, ly: Float, rx: Float, started: Long) {
+        val prev = motionState ?: return
+        val end = System.nanoTime() / 1_000_000L
+        val next = predictor.integrateConfirmedInput(prev, lx, ly, rx, startMonoMs = started, endMonoMs = end)
+        motionState = next
+        positionFilter.recordPredictedState(next)
+        if (controlMode == GatherControlMode.SPATIAL_SHADOW) {
+            log("gather_shadow_input track=$trackSeq frame=$frameSeq lx=$lx ly=$ly rx=$rx ms=${end-started}")
+        }
     }
 
     private suspend fun runSpatialNearFieldStep(
@@ -554,7 +591,12 @@ internal class GatherRuntime(
         promptLabel: String
     ): Boolean {
         val nowExecMono = System.nanoTime() / 1_000_000L
-        val priorMotion = motionState
+        val priorMotion = motionState?.takeIf { now - it.updatedAtMonoMs in 0L..2000L }?.let {
+            // Account for braking between a reset and the next captured minimap fix.
+            if (it.actualSpeed <= .01f) it else predictor.integrateConfirmedInput(
+                it, 0f, 0f, startMonoMs = it.updatedAtMonoMs, endMonoMs = minOf(now, it.updatedAtMonoMs + 350L)
+            ).also(positionFilter::recordPredictedState)
+        }
         val fusion = if (priorMotion == null) {
             val init = positionFilter.reset(pos, heading, now, ncc)
             GatherPositionFilter.FusionResult(init, accepted = true, outlierRejected = false, residualUnits = 0f, kalmanGain = 1f, reason = "init")
@@ -620,39 +662,38 @@ internal class GatherRuntime(
                     inferMs = modelUs / 1000L
                     ranModel = true
                 } else {
-                    // Track target-level visual perception pass even when pure geometry/glint fallback ran
-                    profiler.onSpatialInference(350L)
+                    log("gather_spatial_fallback frame=$seq reason=no_model_output")
                 }
                 val standDist = updatedTarget.distanceToStand(fusion.state.predictedNavPoint(pos.mapId, pos.layer))
                 if (updatedTarget.canDriveGroundPrediction(now, sessionKey)) {
                     scheduler.recordConfirmedTarget(updatedTarget.nodeId, updatedTarget.trackId, heading, standDist)
                 }
             }
-        } else {
+        } else if (decision.allowSmoothPrediction) {
             profiler.onPredictionSkippedVision()
         }
 
         val activeTarget = cachedSpatialTarget ?: return false
-        val obs = baseObs.copy(activeTarget = activeTarget, modelInferMs = inferMs, usedSpatialModel = ranModel)
+        // Store measured position separately from the fused pose used for control.
+        val obs = baseObs.copy(playerPos = pos, activeTarget = activeTarget, modelInferMs = inferMs, usedSpatialModel = ranModel)
         pendingReplayObs = obs
         pendingReplayTarget = activeTarget
 
-        val corridor = decision.corridorEval ?: corridorVerifier.evaluate(
+        // Inference and OCR consume TTL. Recheck at dispatch, not at capture time.
+        val dispatchMs = System.nanoTime() / 1_000_000L
+        val corridor = corridorVerifier.evaluate(
             motion = fusion.state,
             target = activeTarget,
             leaseId = sessionKey,
-            nowMonoMs = now,
+            nowMonoMs = dispatchMs,
             dropoffRisk = maxOf(f.lowerDropoffRisk, f.v8.cnnDropoffRisk * 0.75f),
             waterRisk = f.v7.cnnWaterAheadRisk
         )
 
         val standGoal = activeTarget.activeControlGoalWorldPos()
         val plannedTraj = if (corridor.decision == GatherSafetyCorridor.DecisionType.ALLOW_SEGMENT && standGoal != null) {
-            val allowInMode = controlMode == GatherControlMode.SPATIAL_FULL ||
-                (controlMode == GatherControlMode.SPATIAL_ASSIST &&
-                    activeTarget.attachmentType == GatherAttachmentType.GROUND &&
-                    activeTarget.heightRelation == GatherHeightRelation.SAME_LEVEL)
-            if (allowInMode) {
+            if (activeTarget.nodeId == node.id && activeTarget.trackId == trackSeq &&
+                decision.permitsPlan(controlMode, obs, activeTarget, dispatchMs)) {
                 trajectoryPlanner.planSegment(
                     leaseId = sessionKey,
                     motion = fusion.state,
@@ -690,6 +731,9 @@ internal class GatherRuntime(
         // Shadow mode: record candidate observation & trajectory without touching gamepad!
         if (controlMode == GatherControlMode.SPATIAL_SHADOW) {
             val sample = plannedTraj?.sampleAt(plannedTraj.startMonoMs + plannedTraj.durationMs / 2, heading)
+            log("gather_shadow frame=$seq id=${activeTarget.nodeId} reason=${decision.reason} " +
+                "corr=${corridor.decision} dt=${plannedTraj?.durationMs ?: 0} model=$ranModel " +
+                "residual=${fusion.residualUnits} accepted=${fusion.accepted} age=${dispatchMs-now}")
             spatialReplayLogger?.record(
                 session = sessionKey,
                 obs = obs,
@@ -785,6 +829,12 @@ internal class GatherRuntime(
             ),
             frameBitmap = b
         )
+        if (decision.reason == GatherPerceptionScheduler.ReobserveReason.STAND_REACHED_NO_PROMPT ||
+            corridor.decision == GatherSafetyCorridor.DecisionType.AT_STAND_CHECK_PROMPT) {
+            watchdog.safeNeutralize(pad)
+            delay(110)
+            return true
+        }
         // Fall back safely to short bounded legacy probe/glint step when 3D corridor is unconfirmed
         return false
     }
@@ -806,8 +856,8 @@ internal class GatherRuntime(
             b.getPixels(glintPixels, 0, b.width, 0, 0, b.width, b.height)
             GatherGlint.detect(glintPixels, b.width, b.height)
         } else null
-        route.tracker.observeGlint(rawHint, planarCatalogDist, 1f - f.clearCenter, nowMonoMs)
-        route.tracker.updatePhase(planarCatalogDist, false, false, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, nowMonoMs)
+        // Only the legacy fallback consumes its glint tracker. Updating it here would
+        // advance locks twice per frame and change the real policy during shadow runs.
 
         val posture = PlayerPosture.fromFeatures(f)
         val catDx = node.pos.x - playerPos.x
@@ -871,9 +921,8 @@ internal class GatherRuntime(
         // When a ground flora target is visually confirmed on the ground plane and aligns in
         // bearing with a high-NCC unambiguous catalog coordinate, fuse the minimap catalog baseline
         // so first-approach segments can immediately decelerate smoothly into the 1.55u stand zone.
-        val wallCapable = VisualTargetTracker.isWallCapableMaterial(node.material) || node.material == "鸟蛋"
         val depthEst = if (!rawDepthEst.scaleSource.isMetricReliable &&
-            !isAmbiguous && !wallCapable && posture == PlayerPosture.GROUNDED &&
+            !isAmbiguous && VisualTargetTracker.isGroundStandMaterial(node.material) && posture == PlayerPosture.GROUNDED &&
             anchorU != null && anchorV != null && anchorV in 0.46f..0.88f &&
             rawDepthEst.heightRelation == GatherHeightRelation.SAME_LEVEL &&
             rawDepthEst.attachmentType == GatherAttachmentType.GROUND &&
@@ -896,9 +945,8 @@ internal class GatherRuntime(
             spatialMemory?.mapVersion ?: GatherSpatialMemory.DEFAULT_MAP_VERSION,
             calibration.version
         )
-        val modelStand = if (modelPred != null && modelPred.confidence >= 0.72f) {
-            modelPred.standDx to modelPred.standDy
-        } else null
+        // R1 has zero supervised training rows for this head. Confidence in the
+        // other heads cannot authorize stand or corridor predictions.
 
         val standPlan = interactionPlanner.compute(
             node = node,
@@ -910,9 +958,9 @@ internal class GatherRuntime(
             traversability = traversabilityProvider(),
             clearCenter = f.clearCenter,
             ambiguousIdentity = isAmbiguous,
-            modelStandOffsetXY = modelStand,
-            modelCorridorLen = modelPred?.clearLength,
-            modelHalfWidth = modelPred?.halfWidth
+            modelStandOffsetXY = null,
+            modelCorridorLen = null,
+            modelHalfWidth = null
         )
 
         val conf = when {
@@ -993,6 +1041,8 @@ internal class GatherRuntime(
         val neighborsCount = route.sameMaterialNeighborsCount(node)
         val isAmbiguous = neighborsCount > 1
         val seq = ++frameSeq
+        val ground = !isAmbiguous && VisualTargetTracker.isGroundStandMaterial(node.material) &&
+            PlayerPosture.fromFeatures(f) == PlayerPosture.GROUNDED && ncc >= .75f && f.headingObserved
         val tgt = GatherSpatialTarget(
             trackId = trackSeq,
             materialId = node.material.hashCode(),
@@ -1002,30 +1052,25 @@ internal class GatherRuntime(
             layerId = node.pos.layer,
             worldX = node.pos.x,
             worldY = node.pos.y,
-            heightRelation = GatherHeightRelation.SAME_LEVEL,
-            attachmentType = GatherAttachmentType.GROUND,
-            anchorU = 0.52f,
-            anchorV = 0.64f,
-            relativeDepth = 0.12f,
+            heightRelation = if (ground) GatherHeightRelation.SAME_LEVEL else GatherHeightRelation.UNKNOWN,
+            attachmentType = if (ground) GatherAttachmentType.GROUND else GatherAttachmentType.UNKNOWN,
             estimatedDistance = pos.distanceTo(node.pos),
             targetBearingRad = heading,
             visibility = if (isAmbiguous) GatherVisibility.AMBIGUOUS else GatherVisibility.VISIBLE,
-            accessibility = GatherAccessibility.DIRECT_WALK,
+            accessibility = if (ground) GatherAccessibility.DIRECT_WALK else GatherAccessibility.UNKNOWN,
             confidence = 0.94f,
             positionUncertainty = if (isAmbiguous) Float.MAX_VALUE else 0.85f,
             yawErrorRad = 0.05f,
-            scaleSource = if (isAmbiguous) GatherScaleSource.UNSCALED_RELATIVE else GatherScaleSource.MINIMAP_PARALLAX,
+            scaleSource = if (ground) GatherScaleSource.MINIMAP_PARALLAX else GatherScaleSource.UNSCALED_RELATIVE,
             ambiguousIdentity = isAmbiguous,
             observationTimestampMs = nowMonoMs,
             validUntilTimestampMs = nowMonoMs + 900L,
             originX = pos.x,
             originY = pos.y,
-            targetOffsetX = if (isAmbiguous) null else node.pos.x - pos.x,
-            targetOffsetY = if (isAmbiguous) null else node.pos.y - pos.y,
-            standOffsetX = if (isAmbiguous) null else 0f,
-            standOffsetY = if (isAmbiguous) null else 0f,
-            safeCorridorLength = 2.0f,
-            safeCorridorHalfWidth = 1.8f,
+            targetOffsetX = if (ground) node.pos.x - pos.x else null,
+            targetOffsetY = if (ground) node.pos.y - pos.y else null,
+            standOffsetX = if (ground) 0f else null,
+            standOffsetY = if (ground) 0f else null,
             interactionProbability = 0.98f,
             leaseId = sessionKey,
             frameSeq = seq
@@ -1044,7 +1089,7 @@ internal class GatherRuntime(
                 durationMs = 0L,
                 postPos = pos,
                 promptAppeared = true,
-                pressedInteract = true,
+                pressedInteract = false, // before OCR baseline, age check and actual X press
                 receiptDelta = null,
                 schedulerState = GatherPerceptionScheduler.State.INTERACT.name,
                 controlMode = controlMode

@@ -17,6 +17,33 @@ import kotlin.math.atan2
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class DeviceFrameProbeTest {
+    @Test fun darkMapEdgeNeedsBothLayerSelectorAndReticle() {
+        val cls = GenshinScreenStateClassifier()
+        val pixels = IntArray(800*500) { 0xff403953.toInt() }
+        for (y in -18..18) for (x in -18..18) {
+            if (x*x+y*y in 225..289) pixels[(250+y)*800+400+x] = -1
+        }
+        assertTrue(!cls.hasMapReticleAndLayerSelector(pixels,800,500))
+        for (y in -18..18) for (x in -18..18) {
+            if (x*x+y*y in 225..289) pixels[(215+y)*800+760+x] = 0xff24b9e8.toInt()
+        }
+        assertTrue(cls.hasMapReticleAndLayerSelector(pixels,800,500))
+        System.getProperty("deviceFrames")?.let { dir ->
+            File(dir, "map-exit.jpg").takeIf { it.isFile }?.let { file ->
+                val image = load(file, 1280)
+                try {
+                    assertEquals(file.name, GenshinScreenState.PAIMON_MENU, cls.classify(image, true).state)
+                } finally { image.recycle() }
+            }
+            File(dir, "map-edge").listFiles()?.filter { it.extension == "jpg" }?.forEach { file ->
+                val image = load(file, 1280)
+                try {
+                    assertEquals(file.name, GenshinScreenState.WORLD_MAP, cls.classify(image, true).state)
+                } finally { image.recycle() }
+            }
+        }
+    }
+
     private fun load(file: File, maxWidth: Int): Bitmap {
         val image = requireNotNull(BitmapFactory.decodeFile(file.absolutePath))
         if (image.width <= maxWidth) return image

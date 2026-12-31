@@ -411,7 +411,15 @@ class GenshinScreenStateClassifier {
         val profile = fracPixels(pixels, w, h, .075f, .47f, .06f, .30f, 4) { r, g, b ->
             r > 165 && g > 150 && b > 125 && r-b in 10..70
         }
-        if ((paimonLeftStrip > .60f && xboxTiles > .48f && profile > .32f) ||
+        // The profile background can be dark and the floating overlay obscures the
+        // left rail. Count actual slate tiles separated by bright vertical gutters.
+        val xboxGrid = xboxTiles > .46f && w.toFloat()/h in 1.57f..1.63f &&
+            listOf(.180f, .280f, .381f).count { center ->
+                fracPixels(pixels,w,h,center-.003f,center+.003f,.38f,.875f,1) { r,g,b ->
+                    r > 166 && g > 158 && b > 132
+                } > .65f
+            } >= 2
+        if (xboxGrid || (paimonLeftStrip > .60f && xboxTiles > .48f && profile > .32f) ||
             (paimonLeftStrip > 0.65f && paimonMidPanel > 0.62f && settingsRightPills < 0.35f)) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.PAIMON_MENU,
@@ -508,7 +516,8 @@ class GenshinScreenStateClassifier {
                     classifyMs=(System.currentTimeMillis()-startMs).coerceAtLeast(0L))
             }
         }
-        if ((mapPalette > 0.24f && topRightResinBar > 0.24f) ||
+        if (hasMapReticleAndLayerSelector(pixels, w, h) ||
+            (mapPalette > 0.24f && topRightResinBar > 0.24f) ||
             (mapPalette > 0.24f && mapBottomXboxBRed > 0.010f && mapBottomXboxAGreen > 0.010f) ||
             (rightDrawerParchment > 0.26f && leftMapPalette > 0.26f) ||
             (rightDrawerHeaderDark > 0.65f && rightDrawerDarkSlate > 0.45f && leftMapPalette > 0.26f)
@@ -644,7 +653,58 @@ class GenshinScreenStateClassifier {
      * white-grey pills (`RGB ~175..245` depending on dark/bright scene tint), `LB` gadget pill,
      * and colored `Y`/`B`/`A` diamond badges on 16:10 & 16:9 Genshin frames.
      */
+    // Dark uncharted edges and the play-time banner can hide both palette and resin bar.
+    // Require the centered white ring AND the cyan rim of the right-hand surface selector.
+    internal fun hasMapReticleAndLayerSelector(p: IntArray, w: Int, h: Int): Boolean {
+        if (h < 240 || w < h) return false
+        val rim = (0 until 32).count { i ->
+            val a = i*Math.PI/16
+            (h*28/1000..h*36/1000).any { r ->
+                val x = w - (.08f*h).toInt() + Math.round(r*kotlin.math.cos(a)).toInt()
+                val y = (.43f*h).toInt() + Math.round(r*kotlin.math.sin(a)).toInt()
+                val c = p[y*w+x]
+                val blue = c and 255
+                blue >= 155 && blue - (c shr 16 and 255) > 55 && (c shr 8 and 255) > 106
+            }
+        }
+        // Outside a charted region the layer button vanishes. The white diamond
+        // on the left zoom rail remains visible at a variable vertical position.
+        fun light(x: Int, y: Int): Boolean {
+            val c = p[y*w+x]
+            return (c shr 16 and 255) > 203 && (c shr 8 and 255) > 201 && (c and 255) > 181
+        }
+        if (rim < 16) {
+            val x = h / 20
+            val d = maxOf(2, h / 100)
+            fun nearWhite(cx: Int, cy: Int) = (-1..1).any { dx -> (-1..1).any { dy -> light(cx+dx,cy+dy) } }
+            if ((h/4..h*3/4).none { y ->
+                    !light(x,y) && nearWhite(x-d,y) && nearWhite(x+d,y) &&
+                        nearWhite(x,y-d) && nearWhite(x,y+d) &&
+                        !light(x,y-2*d) && !light(x,y+2*d)
+                }) return false
+        }
+        val arcs = (0 until 32).count { i ->
+            val a = i*Math.PI/16
+            fun at(r: Int) = light(w/2+Math.round(r*kotlin.math.cos(a)).toInt(),
+                h/2+Math.round(r*kotlin.math.sin(a)).toInt())
+            (h*29/1000..h*36/1000).any(::at) && !at(h*23/1000) && !at(h*42/1000)
+        }
+        return arcs >= 19
+    }
+
     private fun computeXboxHudScore(pixels: IntArray, w: Int, h: Int): Float {
+        // On the tablet, a sunlit wooden floor can satisfy the red B / yellow Y tests.
+        // Check the paired touch jump and sprint glyphs plus the attack slot first.
+        fun touchGlyph(right: Float, y: Float): Float {
+            val x = 1f - right * h / w
+            val dx = .035f * h / w
+            return fracPixels(pixels, w, h, x-dx, x+dx, y-.035f, y+.035f, 2) { r,g,b ->
+                r > 193 && g > 190 && b > 185 && abs(r-b) < 34
+            }
+        }
+        if (touchGlyph(.132f, .688f) in .19f.. .66f &&
+            touchGlyph(.132f, .866f) in .19f.. .66f &&
+            touchGlyph(.278f, .794f) in .07f.. .72f) return 0f
         // RB badge pill: x=0.958..0.994, y=0.604..0.642 (neutral bright grey/white pill >= 165)
         val rbWhite = fracPixels(pixels, w, h, 0.958f, 0.994f, 0.604f, 0.642f, 2) { r, g, b ->
             r > 165 && g > 165 && b > 165 && abs(r - b) < 28

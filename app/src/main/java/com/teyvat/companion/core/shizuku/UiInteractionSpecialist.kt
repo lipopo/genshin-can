@@ -120,7 +120,7 @@ class UiInteractionSpecialist(
                 } else {
                     tapScreenRatio(0.955f, 0.055f)
                 }
-                delay(650L)
+                delay(if (snapshot.state == GenshinScreenState.WORLD_MAP) 1250L else 650L)
                 "退出「${snapshot.state.labelZh}」返回大世界"
             }
 
@@ -179,12 +179,9 @@ class UiInteractionSpecialist(
                     switchedInSettings = false
                     justTappedGamepadOption = false
                     consecutiveIgnoredTouchTaps++
-                    if (consecutiveIgnoredTouchTaps >= 3 && executor.gamepadIsConnected()) {
-                        // In Genshin Android Xbox mode, ALL touch taps are disabled by the game engine.
-                        // If 3 consecutive taps on the Paimon icon leave Open World open (no Paimon Menu),
-                        // that physically proves Genshin is ALREADY in Xbox Gamepad mode!
-                        onProgress("✓ 连续点击派蒙菜单无响应且手柄在线 → 确认游戏已处于 Xbox 手柄模式")
-                        return true
+                    if (consecutiveIgnoredTouchTaps >= 3) {
+                        onProgress("派蒙菜单无响应，未能确认手柄布局，停止切换")
+                        return false
                     }
                     onProgress("检测到「触屏模式」(#$step)：点击左上角派蒙图标打开菜单")
                     tapScreenRatio(0.036f, 0.055f)

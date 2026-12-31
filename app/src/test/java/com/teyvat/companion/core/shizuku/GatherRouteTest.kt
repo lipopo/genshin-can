@@ -11,6 +11,15 @@ class GatherRouteTest {
     private val nodes = GatherNode.parse("1,风车菊,500.5,390\n2,风车菊,503.75,390.5\n3,苹果,505,391")
     private fun temp() = Files.createTempFile("gather", ".csv").toFile().also { it.deleteOnExit() }
 
+    @Test fun isolatedSamplingChecksFullCatalogAcrossGridAndCooldownBoundaries() {
+        val samples = listOf(-1f,5f,12f).mapIndexed { i, x -> GatherNode(i, "薄荷", NavPoint(x,0f)) }
+        val ledger = temp().apply { writeText("0,100,RECEIPT\n") }
+        val route = GatherRoute(samples, "薄荷", ledger, 1, now=101, isolatedOnly=true)
+        assertEquals(2, route.sameMaterialNeighborsCount(samples[1]))
+        assertEquals(3, route.sameMaterialNeighborsCount(samples[1], 7f))
+        assertEquals(2, route.next(NavPoint(5f,0f))?.id)
+    }
+
     @Test fun gridScoreMatchesReferenceAcrossNegativeCellsAndMaterialBoundaries() {
         val samples = listOf(-56.1f, -56f, -28f, -27.9f, -.1f, 0f, 28f, 28.01f, 56f).mapIndexed { i, x ->
             GatherNode(i, if (i%2==0) "薄荷" else "甜甜花", NavPoint(x,-28f))
@@ -292,6 +301,12 @@ class GatherRouteTest {
         repeat(4) { threat.filter(red, false) }
         assertFalse(threat.filter(red, false).combatEngaged)
         assertTrue(threat.filter(red.copy(targetBarX = -.2f), true).combatEngaged)
+        val entry = GatherThreat()
+        val edge = red.copy(targetBarX = .23f, targetBarY = .31f)
+        assertFalse(entry.filter(edge, true, awaitingOrigin = true).combatEngaged)
+        assertFalse(entry.filter(edge.copy(targetBarX = -.21f), true, awaitingOrigin = true).combatEngaged)
+        assertFalse(entry.filter(edge.copy(targetBarX = -.22f), true, awaitingOrigin = true).combatEngaged)
+        assertTrue(entry.filter(edge.copy(activeHpRatio = .8f), true, awaitingOrigin = true).combatEngaged)
     }
 
     @Test fun wallStallReturnsToOverlandPilotAndClearsOnApproach() {

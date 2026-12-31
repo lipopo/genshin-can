@@ -62,7 +62,18 @@ internal class GatherPerceptionScheduler(
         val reason: ReobserveReason,
         val allowSmoothPrediction: Boolean,
         val corridorEval: GatherSafetyCorridor.CorridorEvaluation?
-    )
+    ) {
+        // Shadow computes exactly the same proposal as live mode, but never executes it.
+        fun permitsPlan(mode: GatherControlMode, obs: GatherSpatialObservation,
+                        target: GatherSpatialTarget, nowMs: Long): Boolean =
+            mode != GatherControlMode.LEGACY && allowSmoothPrediction && !runVisualPerception &&
+                state in setOf(State.PREDICT, State.FINE_ALIGN) &&
+                reason == ReobserveReason.NONE && obs.headingObserved &&
+                obs.posture.isGroundSafe && !obs.hasTerrainHazard &&
+                !obs.promptMatchesTarget && obs.nearbySameMaterialCount == 1 &&
+                nowMs - obs.observedAtMonoMs in 0L..749L &&
+                target.canDriveGroundPrediction(nowMs, obs.leaseId)
+    }
 
     var currentState: State = State.EXPLORE
         private set

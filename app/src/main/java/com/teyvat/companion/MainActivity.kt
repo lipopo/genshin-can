@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
                         gatherStops = intent.getIntExtra("gather_stops", 0).coerceAtLeast(0),
                         gatherAccount = intent.getStringExtra("gather_account") ?: "default",
                         gatherMode = gatherModeExtra,
+                        isolatedGatherOnly = intent.getBooleanExtra("gather_isolated_only", false),
                         spatialDebug = spatialDebugExtra
                     )
                 }

@@ -19,6 +19,14 @@ import kotlin.math.abs
  * (Cases 17–24, 26, 27, 29, 30, 32 of Section 14).
  */
 class GatherSpatialSystemTest {
+    @Test
+    fun groundStandRequiresKnownGroundMaterialEvenAfterReceipt() {
+        assertTrue(VisualTargetTracker.isGroundStandMaterial("甜甜花"))
+        for (material in listOf("慕风蘑菇", "鸟蛋", "苹果", "未知材料")) {
+            assertFalse(VisualTargetTracker.isGroundStandMaterial(material))
+        }
+    }
+
 
     private fun tempFile(prefix: String, suffix: String): File =
         Files.createTempFile(prefix, suffix).toFile().also { it.deleteOnExit() }
@@ -106,6 +114,27 @@ class GatherSpatialSystemTest {
     )
 
     @Test
+    fun shadowCanProposeOnlyFreshSchedulerApprovedGroundSegments() {
+        val yes = GatherPerceptionScheduler.Decision(
+            GatherPerceptionScheduler.State.PREDICT, false,
+            GatherPerceptionScheduler.ReobserveReason.NONE, true, null)
+        val shadow = GatherControlMode.SPATIAL_SHADOW
+        val target = verifiedTarget()
+        assertTrue(yes.permitsPlan(shadow, baseObs(), target, 2150L))
+        assertFalse(yes.permitsPlan(GatherControlMode.LEGACY, baseObs(), target, 2150L))
+        for (mode in GatherControlMode.entries) {
+            for (unsafe in listOf(baseObs(neighbors = 2), baseObs(dropoff = .6f),
+                baseObs(posture = PlayerPosture.CLIMBING), baseObs(water = .5f),
+                baseObs().copy(headingObserved = false), baseObs().copy(promptMatchesTarget = true))) {
+                assertFalse(yes.permitsPlan(mode, unsafe, target, 2150L))
+            }
+            assertFalse(yes.copy(allowSmoothPrediction = false).permitsPlan(mode, baseObs(), target, 2150L))
+            assertFalse(yes.permitsPlan(mode, baseObs(), target, 2750L))
+            assertFalse(yes.permitsPlan(mode, baseObs(), target.copy(validUntilTimestampMs = 2100), 2150L))
+        }
+    }
+
+    @Test
     fun test17_arrivedAtStandWithoutPromptForcesReobserveNotBlindPush() {
         val scheduler = GatherPerceptionScheduler()
         val origin = NavPoint(500f, 390f)
@@ -178,6 +207,9 @@ class GatherSpatialSystemTest {
         }
         val logged = Json.parseToJsonElement(replayFile.readLines().single()).jsonObject
         assertEquals("Ambiguous overlapping nodes must serialize nodeId as null", JsonNull, logged["nodeId"])
+        assertEquals(JsonNull, logged["standXY"])
+        assertEquals(JsonNull, logged["targetXY"])
+        assertFalse(logged.containsKey("proposedStandXY"))
 
         // Spatial memory refuses to write ambiguous node stand
         val mem = GatherSpatialMemory(tempFile("sp_mem", ".jsonl"))
@@ -437,8 +469,13 @@ class GatherSpatialSystemTest {
             .flatMap { root ->
                 root.walkTopDown().filter { it.isDirectory && it.name == "spatial_v1_full_42" }.toList()
             }
-        val modelDir = fullDirs.firstOrNull { File(it, "spatial_gather_parity.json").isFile }
-            ?: return // Optional if build/spatial-models is absent on clean CI checkout
+        val explicit = System.getenv("JEV_SPATIAL_PARITY_DIR")?.let { File(it) }
+        val dirs = explicit?.let { listOf(it) } ?: fullDirs.filter { File(it, "spatial_gather_parity.json").isFile }
+        org.junit.Assume.assumeTrue("No Colab parity fixture installed", dirs.isNotEmpty())
+        for (modelDir in dirs) checkParity(modelDir)
+    }
+
+    private fun checkParity(modelDir: File) {
 
         val parity = Json.parseToJsonElement(File(modelDir, "spatial_gather_parity.json").readText()).jsonObject
         fun toFloatArray(key: String): FloatArray {
@@ -464,7 +501,7 @@ class GatherSpatialSystemTest {
             assertEquals(
                 exp["stand_xy_corridor"]!!.jsonArray[i].jsonPrimitive.doubleOrNull!!.toFloat(),
                 floatArrayOf(p32.standDx, p32.standDy, p32.clearLength, p32.halfWidth)[i],
-                1e-3f
+                1e-4f
             )
         }
         for (i in 0 until 7) {

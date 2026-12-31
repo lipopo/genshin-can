@@ -307,7 +307,8 @@ class AgentWorkflowBrain(
         gatherStops: Int = 0,
         gatherAccount: String = GatherAccountScope.DEFAULT_ACCOUNT,
         gatherMode: GatherControlMode? = null,
-        spatialDebug: Boolean? = null
+        spatialDebug: Boolean? = null,
+        isolatedGatherOnly: Boolean = false
     ) {
         activeJob?.cancel()
         if (gatherMode != null) setSpatialGatherMode(gatherMode)
@@ -347,6 +348,7 @@ class AgentWorkflowBrain(
                     gatherAccount = gatherAccount,
                     gatherMode = effectiveGatherMode,
                     spatialDebug = effectiveSpatialDebug,
+                    isolatedGatherOnly = isolatedGatherOnly && effectiveGatherMode == GatherControlMode.SPATIAL_SHADOW,
                     noTeleportOverland = noTeleportOverland,
                     maxTicks = maxTicks,
                     startStatueId = startStatueId
@@ -473,6 +475,7 @@ class AgentWorkflowBrain(
         gatherAccount: String,
         gatherMode: GatherControlMode,
         spatialDebug: Boolean,
+        isolatedGatherOnly: Boolean,
         noTeleportOverland: Boolean,
         maxTicks: Int,
         startStatueId: Int?
@@ -501,7 +504,8 @@ class AgentWorkflowBrain(
             return
         }
         MissionLoop(lease, mission, initialName, initialX, initialY, gatherStops, gatherAccount, gatherMode,
-            spatialDebug, noTeleportOverland, maxTicks, startStatueId, gamepadOk, session).run()
+            spatialDebug, noTeleportOverland, maxTicks, startStatueId, gamepadOk, session,
+            isolatedGatherOnly = isolatedGatherOnly).run()
     }
 
     // Per-lease state. Avoid spilling dozens of fields at every suspend point (JVM 64K method limit).
@@ -512,7 +516,8 @@ class AgentWorkflowBrain(
         private val gatherMode: GatherControlMode,
         private val spatialDebug: Boolean,
         private val noTeleportOverland: Boolean, private val maxTicks: Int, private val startStatueId: Int?,
-        gamepadOk: Boolean, private val liveSession: InputSession, private val dailyLanding: NavPoint? = null
+        gamepadOk: Boolean, private val liveSession: InputSession, private val dailyLanding: NavPoint? = null,
+        private val isolatedGatherOnly: Boolean = false
     ) {
         private var targetName = initialName
         private var targetX = initialX
@@ -631,6 +636,7 @@ class AgentWorkflowBrain(
                 nodes = navPlanner.gatherNodes,
                 request = initialName,
                 ledger = accountScope.ledgerFile,
+                isolatedOnly = isolatedGatherOnly,
                 maxStops = gatherStops,
                 obstacles = obstacleMem,
                 stats = regionStats,
@@ -707,7 +713,7 @@ class AgentWorkflowBrain(
                 val tCls0 = System.nanoTime()
                 val classified = stateClassifier.classify(bmp, isGenshinForeground = cachedForeground)
                 val observed = if (gathering) gatherThreat.filter(classified,
-                    gatherThreat.barConfirmed(bmp, classified)) else classified
+                    gatherThreat.barConfirmed(bmp, classified), awaitingOrigin = gatherStart != null) else classified
                 val hasDirectCombatCue = observed.breakFreePrompt ||
                     ((mission == AgentMissionType.CLEAR_CAMP || gathering) && observed.isGamepadReady &&
                         (observed.enemyLevelX != null || observed.targetBarX != null ||
@@ -848,7 +854,7 @@ class AgentWorkflowBrain(
                             prevLy = prevLy,
                             prevRx = prevRx
                         )
-                        lastObservedClimbing = rawFeat.isClimbing && !rawFeat.isSwimming && !rawFeat.isAirborne && !rawFeat.isGliding
+                        lastObservedClimbing = PlayerPosture.fromFeatures(rawFeat) == PlayerPosture.CLIMBING
                         lastTraversabilityPred = if (gathering && gatherMode != GatherControlMode.LEGACY) {
                             visual3d?.predict(bmp)
                         } else null
@@ -940,7 +946,7 @@ class AgentWorkflowBrain(
                                     delay(180)
                                     executor.gamepadReset()
                                 }
-                                if (missedFixes == 4 && planner != null && !movementOnly && !combat.active &&
+                                if (missedFixes in 4..7 && planner != null && !movementOnly && !combat.active &&
                                     !snap.combatEngaged && !rawFeat.isClimbing && !rawFeat.isSwimming &&
                                     !rawFeat.isAirborne && !rawFeat.isGliding && tick - mapRescueAt >= 40) {
                                     mapRescueAt = tick
@@ -1096,7 +1102,9 @@ class AgentWorkflowBrain(
                                         // Never act on a frame captured before a full-catalog search.
                                         continue
                                     }
-                                    if (gather.handle(bmp, fix.pos, rawFeat, headingRadNow, liveSession.observedMs, fix.ncc)) {
+                                    val handled = gather.handle(bmp, fix.pos, rawFeat, headingRadNow, liveSession.observedMs, fix.ncc)
+                                    gather.profiler.recordStageUs("CaptureToHandle", (System.nanoTime() - tCap0) / 1000L)
+                                    if (handled) {
                                         replayLogger.discardPending()
                                         if (gather.route.climb.stopped) {
                                             finishWorkflow("采集下撤未确认安全落地，停止输入", MissionOutcome.BLOCKED)
@@ -1649,24 +1657,34 @@ class AgentWorkflowBrain(
         if (tick >= maxTicks && gathering && lastObservedClimbing && cachedForeground && leaseManager.isValid(lease)) {
             runCatching {
                 var settled = false
-                for (attempt in 1..4) {
-                    liveSession.beginFrame()
-                    if (!executor.gamepadSetState(ly = 1f)) break
-                    try { delay(420L) } finally { executor.gamepadReset() }
-                    delay(180L)
+                // A stale climbing flag must not move a grounded player or a different app.
+                // Read one final fresh frame after pulse four before declaring a landing.
+                for (attempt in 0..4) {
+                    if (!leaseManager.isValid(lease) || !isPackageForeground(pkg)) break
                     val fb = captureJpegBytes() ?: break
+                    liveSession.beginFrame()
                     val checkBmp = BitmapFactory.decodeByteArray(fb, 0, fb.size) ?: break
-                    val stillClimbing = try {
-                        val feat = featureExtractor.extract(checkBmp)
-                        feat.isClimbing && !feat.isAirborne && !feat.isGliding
+                    val posture = try {
+                        val screen = stateClassifier.classify(checkBmp, isGenshinForeground = true)
+                        if (!screen.isGamepadReady || screen.combatEngaged) break
+                        PlayerPosture.fromFeatures(featureExtractor.extract(checkBmp))
                     } finally {
                         checkBmp.recycle()
                     }
-                    if (!stillClimbing) {
-                        settled = true
-                        lastObservedClimbing = false
-                        break
+                    when (posture) {
+                        PlayerPosture.GROUNDED -> {
+                            settled = true
+                            lastObservedClimbing = false
+                            break
+                        }
+                        PlayerPosture.CLIMBING -> {
+                            if (attempt == 4 || !leaseManager.isValid(lease) || !isPackageForeground(pkg)) break
+                            if (!executor.gamepadSetState(ly = 1f)) break
+                            try { delay(420L) } finally { executor.gamepadReset() }
+                        }
+                        else -> Unit // Wait without input. Airborne/swimming is not a landing.
                     }
+                    delay(180L)
                 }
                 logLine("gather_timeout_descend settled=$settled")
             }
@@ -1987,6 +2005,7 @@ class AgentWorkflowBrain(
             else "实时监测画面并清理开屏/空月/重连弹窗")
         var entryReadySnap: ScreenStateSnapshot? = null
         var entryAttempts = 0
+        var mapExits = 0
         var cancelledFood = false
         while (scope.isActive && activeJob?.isActive == true && entryAttempts < 24) {
             entryAttempts++
@@ -2010,6 +2029,16 @@ class AgentWorkflowBrain(
                 statusLine = "处理「${snap.state.labelZh}」(#$entryAttempts)"
             )
             if (movementOnly) break
+            if (snap.state == GenshinScreenState.WORLD_MAP) mapExits++
+            if (mapExits > 3 || (mapExits > 0 && snap.state == GenshinScreenState.TITLE_OR_DOOR)) {
+                executor.gamepadReset()
+                if (mapExits <= 3 && entryAttempts < 6) {
+                    delay(600L)
+                    continue
+                }
+                finishWorkflow("退出大地图后未确认派蒙菜单或大世界，停止输入", MissionOutcome.BLOCKED)
+                return null
+            }
             if (mission == AgentMissionType.WORLD_GATHER && !GatherEvidence.canWaitAtEntry(snap.state)) {
                 if (gamepadOk && entryAttempts <= 2 &&
                     snap.state in setOf(GenshinScreenState.TITLE_OR_DOOR, GenshinScreenState.UNKNOWN) &&
@@ -2045,12 +2074,19 @@ class AgentWorkflowBrain(
                 cancelledFood = true
                 kotlin.coroutines.coroutineContext[InputSession]?.snapshot = snap
             }
-            val entry = if (mission == AgentMissionType.SWITCH_TO_GAMEPAD &&
-                snap.state == GenshinScreenState.UNKNOWN && entryAttempts % 3 == 1 &&
-                DailyHandbook(executor,stateClassifier,{ isPackageForeground(pkg) },::logLine,
-                    null,emptyList(),featureExtractor).use { it.hasWelkinPrompt() } && isPackageForeground(pkg))
-                snap.copy(state=GenshinScreenState.WELKIN_MOON, controlMode=GenshinControlMode.TOUCH_SCREEN)
-            else snap
+            // Dark blue cutscenes can match the gold Welkin color template.
+            val entry = if (snap.state == GenshinScreenState.WELKIN_MOON ||
+                (mission == AgentMissionType.SWITCH_TO_GAMEPAD && snap.state == GenshinScreenState.UNKNOWN &&
+                    entryAttempts % 3 == 1)) {
+                val confirmed = DailyHandbook(executor, stateClassifier, { isPackageForeground(pkg) }, ::logLine,
+                    null, emptyList(), featureExtractor).use { it.hasWelkinPrompt() }
+                if (!confirmed || !isPackageForeground(pkg)) {
+                    delay(450L)
+                    continue
+                }
+                snap.copy(state = GenshinScreenState.WELKIN_MOON, controlMode = GenshinControlMode.TOUCH_SCREEN)
+                    .also { kotlin.coroutines.coroutineContext[InputSession]?.snapshot = it }
+            } else snap
             val actionDesc = uiSpecialist.handleBlockingState(entry, gamepadOk)
             incrementUiRecovery(actionDesc)
         }

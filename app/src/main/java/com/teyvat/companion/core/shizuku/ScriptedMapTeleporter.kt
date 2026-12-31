@@ -259,14 +259,20 @@ class ScriptedMapTeleporter(
             } finally {
                 bmp.recycle()
             }
-            if (fix == null) {
+            // A direct pan from western Natlan to Mondstadt crosses an uncharted
+            // section with no atlas texture. Use the existing region selector once,
+            // only from a measured far-away origin. Re-register before further input.
+            val distantMondstadt = tick == 1 && fix != null && fix.score >= .68f &&
+                fix.center.distanceTo(goal) > 6000f && goal.distanceTo(NavPoint(250f,150f)) < 1200f &&
+                allowRegionJump && landmarks.isEmpty()
+            if (fix == null || distantMondstadt) {
                 aligned = 0
                 executor.gamepadReset()
                 if (allowRegionJump && !jumpedToMondstadt && tick <= 2) {
                     // Opened on a region outside the surface atlas (e.g. Snezhnaya / Nod-Krai / Fontaine / Natlan):
                     // press Y (Region Selector), clamp Left Stick to top-left cell (6x UP, 2x LEFT = 蒙德), then press B!
                     jumpedToMondstadt = true
-                    onStatus("当前地图不在地表图集内，按 Y→左上→B 切换至蒙德区域...")
+                    onStatus("跨区定位，尝试切换至蒙德后重新匹配地图...")
                     tapButton(UhidVirtualGamepad.BTN_Y, 140L)
                     delay(750L)
                     val toTopLeft = listOf(

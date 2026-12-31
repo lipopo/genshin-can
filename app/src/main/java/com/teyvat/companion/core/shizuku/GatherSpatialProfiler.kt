@@ -166,10 +166,11 @@ internal class GatherSpatialProfiler(
     fun summaryLine(mode: GatherControlMode): String {
         val infP50Ms = percentileUs("SpatialInfer", 0.50) / 1000.0
         val infP95Ms = percentileUs("SpatialInfer", 0.95) / 1000.0
+        val e2eP50Ms = percentileUs("GatherTick", 0.50) / 1000.0
         val e2eP95Ms = percentileUs("GatherTick", 0.95) / 1000.0
         return String.format(
             Locale.US,
-            "mode=%s nodes=%d vis=%d rc=%d infer=%d(skip=%.0f%%,%.1f/pt) turns=%d spin=%d wrongClimb=%d drop=%d falseX=%d infP50=%.2fms infP95=%.2fms tickP95=%.1fms",
+            "mode=%s nodes=%d vis=%d rc=%d infer=%d(skip=%.0f%%,%.1f/pt) turns=%d spin=%d wrongClimb=%d drop=%d falseX=%d infP50=%.2fms infP95=%.2fms tickP50=%.1fms tickP95=%.1fms captureToHandleP50=%.1fms captureToHandleP95=%.1fms",
             mode.name,
             nodesVisited,
             confirmedVisibleNodes,
@@ -184,7 +185,10 @@ internal class GatherSpatialProfiler(
             falseInteractions,
             infP50Ms,
             infP95Ms,
-            e2eP95Ms
+            e2eP50Ms,
+            e2eP95Ms,
+            percentileUs("CaptureToHandle", .50) / 1000.0,
+            percentileUs("CaptureToHandle", .95) / 1000.0
         )
     }
 }
