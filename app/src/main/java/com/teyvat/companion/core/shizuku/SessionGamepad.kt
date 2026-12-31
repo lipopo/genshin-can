@@ -25,6 +25,8 @@ internal class InputSession(val lease: ControlLease, val pkg: String) : Abstract
     var snapshot: ScreenStateSnapshot? = null
     var navigation = false
     var awaitingSwapFrame = false
+    var lastForegroundVerifiedMs = -10_000L
+    var lastForegroundOk = false
     val classifier = GenshinScreenStateClassifier()
 
     fun beginFrame() {
@@ -102,10 +104,19 @@ internal class SessionGamepad(
             }
         }
         val now = System.nanoTime() / 1_000_000L
-        val activity = delegate.execShell(
-            "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'", 1500L
-        )
-        val foreground = activity.isSuccess && activity.stdout.split(' ', '\n', '\t').any { it.startsWith(run.pkg + "/") }
+        val foreground = if (run.navigation && run.lastForegroundOk &&
+            now - run.lastForegroundVerifiedMs in 0L..180L
+        ) {
+            true
+        } else {
+            val activity = delegate.execShell(
+                "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'", 1500L
+            )
+            val fg = activity.isSuccess && activity.stdout.split(' ', '\n', '\t').any { it.startsWith(run.pkg + "/") }
+            run.lastForegroundVerifiedMs = now
+            run.lastForegroundOk = fg
+            fg
+        }
         val connected = delegate.gamepadIsConnected()
         coroutineContext.ensureActive()
         checkOwner()
