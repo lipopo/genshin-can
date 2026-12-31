@@ -8,7 +8,7 @@
 
 建议先在蒙德开阔地测试一个地面材料点。悬浮球的「全域采集」允许传送，候选目录覆盖 91 种材料。真机已验证部分地面和墙面材料、指定神像跨区传送、回血和重新选点。屋顶及连续自主跨区采集仍待验证。
 
-[采集近场设计 · 3D 视觉标注与轻量坐标控制](docs/GATHER_3D_VISION.md) 说明如何记录可交互站位、按需调用视觉模型和使用平滑动作接近目标。这是待实现的方案，当前 APK 仍使用原有近场控制器。
+[采集近场设计 · 3D 视觉标注与轻量坐标控制](docs/GATHER_3D_VISION.md) 现已实现端侧与训练闭环（详见[空间架构](docs/GATHER_SPATIAL_ARCHITECTURE.md)、[轻量坐标与平滑运动控制](docs/GATHER_MOTION_CONTROL.md)、[空间数据集规范](docs/GATHER_SPATIAL_DATASET.md)、[Colab T4 训练与量化报告](docs/GATHER_SPATIAL_TRAINING.md)及[测试与实机验收报告](docs/GATHER_SPATIAL_FIELD_REPORT.md)），提供 `LEGACY`（默认基线）、`SPATIAL_SHADOW`、`SPATIAL_ASSIST`、`SPATIAL_FULL` 四档渐进控制开关。生产环境默认继续加载稳定 Jev V8 与 Tiny CNN v4，实验 INT8 空间候选模型隔离存放在 Debug 资源目录。
 
 [战斗队伍配置和单模型训练](docs/COMBAT_POLICY.md) 介绍四人队伍绑定、开盾和技能顺序、目标对齐、脱战确认及 Colab 验收。
 

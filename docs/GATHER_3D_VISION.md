@@ -1,6 +1,13 @@
 # 采集近场设计 · 3D 视觉标注与轻量坐标控制
 
-版本 1.0，设计提案，基线提交 `31380e2`。两部分尚未接入 APK。当前可用功能、启动命令和真机证据见[全域采集说明](WORLD_GATHER.md)。
+版本 1.1，架构与端侧一期实现已接入 APK（`LEGACY / SPATIAL_SHADOW / SPATIAL_ASSIST / SPATIAL_FULL` 四档开关，默认 `LEGACY` 保持零回归）。代码模块、运动控制、训练消融与验收状态详见：
+- [空间采集系统架构](GATHER_SPATIAL_ARCHITECTURE.md)
+- [轻量坐标预测与平滑运动控制](GATHER_MOTION_CONTROL.md)
+- [三维空间数据集与脱敏规范](GATHER_SPATIAL_DATASET.md)
+- [Spatial Gather V1 Colab 训练与量化报告](GATHER_SPATIAL_TRAINING.md)
+- [空间采集测试与实机验收指南](GATHER_SPATIAL_FIELD_REPORT.md)
+
+当前可用功能、启动命令和真机证据见[全域采集说明](WORLD_GATHER.md)。
 
 **决策原则**　视觉负责确认材料和可交互的站位，坐标控制器负责在可信范围内平滑接近。两者通过带有效期、坐标系和误差范围的目标记录交接。第一版只开放地面短段，保留原有全域选点、战斗抢占、攀爬保护、文字核验和账本。
 

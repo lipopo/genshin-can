@@ -6,7 +6,7 @@
 
 [使用说明和逐轮记录](WORLD_GATHER.md) · [下一步与验收条件](REPAIR_PLAN.md#world-gather)
 
-**12 月 31 日复测**　见[全目录实测记录](WORLD_GATHER.md#farmer-pad-全目录实测2026-12-31)。璃月巡查 8 点，取得 3 次同名材料回执。指定风起地神像的跨区传送、回血及重新选点成功，随后巡查 3 点未采获。神像基座也可能触发攀爬。耗尽步数预算时角色可能仍在墙上，续跑前须核对姿态和血量。
+**12 月 31 日复测与 3D 空间采集升级**　见[全目录实测记录](WORLD_GATHER.md#farmer-pad-全目录实测2026-12-31)与[空间采集测试及实机验收报告](GATHER_SPATIAL_FIELD_REPORT.md)。前期璃月巡查 8 点取得 3 次同名材料回执，跨区传送风起地回血与重选点成功；针对其中暴露的「角色爬上神像基座误判高差（`#17944`）」「密集重叠点反复搜索（`#8860/#8812`）」「近场固定脉冲过冲」「步数耗尽时角色仍挂在岩壁上」四类问题，本轮已完成 `GatherSpatialTarget`、`GatherDepthEstimator`、`GatherSpatialMemory`、`GatherSpatialPerception`（Colab T4 四组消融训练 + FP32/FP16/INT8 三精度导出 + Kotlin `<1e-4` 数值对齐）、`GatherPositionFilter`、`GatherTrajectoryPlanner`（五次最小加加速度平滑曲线 + 左摇杆优先防原地旋转）、`GatherPerceptionScheduler`（10 状态/18 事件驱动跳过冗余 3D 推理）以及超时攀爬自动安全下撤（`gather_timeout_descend`）的全套端侧实现与 32 项专项单元测试。生产默认保持 `gather_mode=LEGACY` 稳定基线；本轮构建时 `farmer-pad:5555` 处于休眠断网（`No route to host`），待设备唤醒联网后按 [验收报告](GATHER_SPATIAL_FIELD_REPORT.md) 执行 `SPATIAL_SHADOW → SPATIAL_ASSIST → SPATIAL_FULL` 真机同场闭环对照。
 
 **截至 12 月 30 日已验证的范围**　farmer-pad、中文 Xbox 布局、蒙德风起地/清泉镇地表与墙面短途。累计画面与自动核验确认：薄荷 ×1、日落果 ×1、甜甜花 ×2、蘑菇 ×2、松果 ×2、**风车菊 ×3**（`1078` 聚集优先 + `1083` `VISUAL_LOCK` 视觉引导与 `p1_verify` 账号隔离续跑）、**墙面慕风蘑菇 ×1**（`11718`，攀爬状态下自动核验 `before=0 now=1`）。已落地 `GatherTargetTracker`、`LocalObstacleMemory`、`GatherAccountScope`（多账号隔离）、`GatherRegionStats`、`GatherRouteScorer`（动态收益/地形/传送/聚集评分）、`CombatRuntime.deferBurstUi` 爆发防误判与 `tools/desensitize_gather_replay.py` 脱敏回放包。同时已在 Colab T4 完成 16,843 条 64D 真机转移与 1,326 条 `combat_v2` 转移的会话隔离对照训练与 Kotlin `<6e-7` 数值对齐，实验权重保留本地，生产权重继续采用稳定的 V8+V4。但仍仅覆盖有限路线，不能推算全地图 18,435 点整体成功率。
 

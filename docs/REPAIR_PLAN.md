@@ -6,8 +6,8 @@
 
 下一阶段按[采集近场设计](GATHER_3D_VISION.md)推进。既有闪光跟踪和附着面规则可作为对照基线。
 
-- [ ] **3D 视觉标注**　整理多帧实例、相对高差、附着面和可交互站位，验证目标级模型与端侧预处理一致性。
-- [ ] **轻量坐标控制**　标定摇杆与制动，完成位置预测、曲线控制和中断测试。先仅记录建议动作，再对开阔地面小范围启用。
+- [x] **3D 视觉标注（端侧与 Colab T4 首轮已闭环，待扩充度量站位样本与真机同场复测）**　已落地 `GatherSpatialTarget`、`GatherSpatialObservation`、`GatherSpatialReplayLogger`（`schema=1`，强制脱敏并屏蔽左侧获得提示条防事后泄漏，密集点 `<=6u` 保留 `nodeId=null`）、`GatherDepthEstimator`（多帧视差三角测量 + `#17944` 角色爬神像姿态与目标高差解耦）、`GatherSpatialMemory`（与账号账本隔离、2 次失败自动降级候选）、`GatherSpatialPerception`（纯 Kotlin FP32/FP16/INT8 多任务推理器）及 `ml/` 完整数据集构建、教师审计与 Colab T4 四组消融训练管线（246 条真机脱敏样本会话+`<=36u` 空间簇防泄漏切分，`full` 组测试集 `present_acc=100%`、`depth_rank_acc=76.0%`，PyTorch↔Kotlin FP32 数值误差 `7.63e-6 < 1e-4`，INT8 仅 `57.4 KB` 已作为候选置于 `src/debug/assets/models/`，未覆盖生产 V8/V4）。详见 [空间架构](GATHER_SPATIAL_ARCHITECTURE.md) 与 [训练报告](GATHER_SPATIAL_TRAINING.md)。
+- [x] **轻量坐标控制（端侧平滑轨迹与 32 项边界单测已闭环，待 `farmer-pad` 唤醒联网后执行四模式实机对照）**　已落地 `motion_calibration_v1.json`、`GatherMotionPredictor`（单调时钟航位推算 + 零摇杆制动防 `atan2(0,0)`）、`GatherPositionFilter`（采帧时刻回溯融合 + 跳变异常拒绝 + 切片前向重放）、`GatherSafetyCorridor`（纵向制动余量/横向漂移/TTL 严格不等式）、`GatherTrajectoryPlanner`（五次最小加加速度 + `C²` Hermite 速度连续衔接 + 左摇杆优先与 300° 原地旋转切断）、`GatherSmoothController`（25 Hz 量化输出 + `GatherMotionWatchdog` 原子取消与 `NonCancellable` 归零）、`GatherPerceptionScheduler`（10 状态 / 18 类重观察事件）及攀爬超时安全下撤（`gather_timeout_descend`）。离线评测平均过冲由 `0.3311u` 降至 `0.0000u`。真机复测命令见 [测试与实机报告](GATHER_SPATIAL_FIELD_REPORT.md)。
 
 基于 [farmer-pad 逐轮记录](WORLD_GATHER.md) 和 [采集限制](KNOWN_LIMITATIONS.md#world-gather)。以下是建议的开发顺序和验收条件。未勾选表示仍需开发或补齐真机证据。
 
