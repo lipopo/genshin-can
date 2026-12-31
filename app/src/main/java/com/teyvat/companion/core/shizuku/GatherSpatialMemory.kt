@@ -1,7 +1,17 @@
 package com.teyvat.companion.core.shizuku
 
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
@@ -58,7 +68,7 @@ internal class GatherSpatialMemory(
             mapVersion != expectedMapVersion ||
                 calibrationVersion != expectedCalibVersion ||
                 consecutiveFailures >= 2 ||
-                confidence < 0.55f ||
+                confidence < 0.45f ||
                 standSamples.isEmpty()
 
         /** Picks the verified stand sample best aligned with approaching from `playerPos` toward `nodePos`, avoiding failed angles. */
@@ -272,48 +282,48 @@ internal class GatherSpatialMemory(
         runCatching {
             f.forEachLine { line ->
                 if (line.isBlank() || line.startsWith("#")) return@forEachLine
-                val o = JSONObject(line)
-                val mapId = o.optInt("mapId", 2)
-                val layerId = o.optInt("layerId", 0)
-                val nodeId = o.getInt("nodeId")
-                val standsArr = o.optJSONArray("stands") ?: JSONArray()
+                val o = Json.parseToJsonElement(line).jsonObject
+                val mapId = o["mapId"]?.jsonPrimitive?.intOrNull ?: 2
+                val layerId = o["layerId"]?.jsonPrimitive?.intOrNull ?: 0
+                val nodeId = o["nodeId"]?.jsonPrimitive?.intOrNull ?: return@forEachLine
+                val standsArr = o["stands"]?.jsonArray
                 val stands = buildList {
-                    for (i in 0 until standsArr.length()) {
-                        val s = standsArr.getJSONObject(i)
+                    standsArr?.forEach { el ->
+                        val s = el.jsonObject
                         add(
                             VerifiedStandSample(
-                                offsetFromNodeX = s.getDouble("dx").toFloat(),
-                                offsetFromNodeY = s.getDouble("dy").toFloat(),
-                                approachBearingRad = s.getDouble("bearing"),
-                                verifiedAtWallMs = s.optLong("ts", 0L)
+                                offsetFromNodeX = (s["dx"]?.jsonPrimitive?.doubleOrNull ?: 0.0).toFloat(),
+                                offsetFromNodeY = (s["dy"]?.jsonPrimitive?.doubleOrNull ?: 0.0).toFloat(),
+                                approachBearingRad = s["bearing"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                                verifiedAtWallMs = s["ts"]?.jsonPrimitive?.longOrNull ?: 0L
                             )
                         )
                     }
                 }
-                val failArr = o.optJSONArray("failedAngles") ?: JSONArray()
-                val fails = List(failArr.length()) { i -> failArr.getDouble(i) }
-                val detArr = o.optJSONArray("detours") ?: JSONArray()
-                val dets = List(detArr.length()) { i -> detArr.getDouble(i) }
+                val fails = o["failedAngles"]?.jsonArray?.mapNotNull { it.jsonPrimitive.doubleOrNull }.orEmpty()
+                val dets = o["detours"]?.jsonArray?.mapNotNull { it.jsonPrimitive.doubleOrNull }.orEmpty()
+                val srfName = o["surface"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
+                val hgtName = o["height"]?.jsonPrimitive?.contentOrNull ?: "UNKNOWN"
                 val rec = SpatialNodeRecord(
-                    mapVersion = o.optString("mapVersion", DEFAULT_MAP_VERSION),
-                    calibrationVersion = o.optString("calibVersion", GatherMotionCalibration.DEFAULT_VERSION),
+                    mapVersion = o["mapVersion"]?.jsonPrimitive?.contentOrNull ?: DEFAULT_MAP_VERSION,
+                    calibrationVersion = o["calibVersion"]?.jsonPrimitive?.contentOrNull ?: GatherMotionCalibration.DEFAULT_VERSION,
                     mapId = mapId,
                     layerId = layerId,
                     nodeId = nodeId,
-                    materialName = o.getString("material"),
-                    attachmentType = runCatching { GatherAttachmentType.valueOf(o.optString("surface", "UNKNOWN")) }
+                    materialName = o["material"]?.jsonPrimitive?.contentOrNull ?: "",
+                    attachmentType = runCatching { GatherAttachmentType.valueOf(srfName) }
                         .getOrDefault(GatherAttachmentType.UNKNOWN),
-                    heightRelation = runCatching { GatherHeightRelation.valueOf(o.optString("height", "UNKNOWN")) }
+                    heightRelation = runCatching { GatherHeightRelation.valueOf(hgtName) }
                         .getOrDefault(GatherHeightRelation.UNKNOWN),
                     standSamples = stands,
                     failedApproachBearingsRad = fails,
                     detourBearingsRad = dets,
-                    hitCount = o.optInt("hits", 0),
-                    failCount = o.optInt("fails", 0),
-                    consecutiveFailures = o.optInt("consecFails", 0),
-                    error95Units = o.optDouble("error95", 1.5).toFloat(),
-                    confidence = o.optDouble("confidence", 0.5).toFloat(),
-                    lastVerifiedWallMs = o.optLong("updatedMs", 0L)
+                    hitCount = o["hits"]?.jsonPrimitive?.intOrNull ?: 0,
+                    failCount = o["fails"]?.jsonPrimitive?.intOrNull ?: 0,
+                    consecutiveFailures = o["consecFails"]?.jsonPrimitive?.intOrNull ?: 0,
+                    error95Units = (o["error95"]?.jsonPrimitive?.doubleOrNull ?: 1.5).toFloat(),
+                    confidence = (o["confidence"]?.jsonPrimitive?.doubleOrNull ?: 0.5).toFloat(),
+                    lastVerifiedWallMs = o["updatedMs"]?.jsonPrimitive?.longOrNull ?: 0L
                 )
                 putBounded(NodeKey(mapId, layerId, nodeId), rec)
             }
@@ -326,38 +336,38 @@ internal class GatherSpatialMemory(
             f.parentFile?.mkdirs()
             val text = buildString {
                 for (r in records.values) {
-                    val stands = JSONArray()
-                    for (s in r.standSamples) {
-                        stands.put(
-                            JSONObject()
-                                .put("dx", round3(s.offsetFromNodeX))
-                                .put("dy", round3(s.offsetFromNodeY))
-                                .put("bearing", round3(s.approachBearingRad.toFloat()))
-                                .put("ts", s.verifiedAtWallMs)
-                        )
+                    val obj = buildJsonObject {
+                        put("mapVersion", r.mapVersion)
+                        put("calibVersion", r.calibrationVersion)
+                        put("mapId", r.mapId)
+                        put("layerId", r.layerId)
+                        put("nodeId", r.nodeId)
+                        put("material", r.materialName)
+                        put("surface", r.attachmentType.name)
+                        put("height", r.heightRelation.name)
+                        put("stands", buildJsonArray {
+                            for (s in r.standSamples) {
+                                add(buildJsonObject {
+                                    put("dx", round3(s.offsetFromNodeX))
+                                    put("dy", round3(s.offsetFromNodeY))
+                                    put("bearing", round3(s.approachBearingRad.toFloat()))
+                                    put("ts", s.verifiedAtWallMs)
+                                })
+                            }
+                        })
+                        put("failedAngles", buildJsonArray {
+                            r.failedApproachBearingsRad.forEach { add(JsonPrimitive(round3(it.toFloat()))) }
+                        })
+                        put("detours", buildJsonArray {
+                            r.detourBearingsRad.forEach { add(JsonPrimitive(round3(it.toFloat()))) }
+                        })
+                        put("hits", r.hitCount)
+                        put("fails", r.failCount)
+                        put("consecFails", r.consecutiveFailures)
+                        put("error95", round3(r.error95Units))
+                        put("confidence", round3(r.confidence))
+                        put("updatedMs", r.lastVerifiedWallMs)
                     }
-                    val failed = JSONArray()
-                    r.failedApproachBearingsRad.forEach { failed.put(round3(it.toFloat())) }
-                    val detours = JSONArray()
-                    r.detourBearingsRad.forEach { detours.put(round3(it.toFloat())) }
-                    val obj = JSONObject()
-                        .put("mapVersion", r.mapVersion)
-                        .put("calibVersion", r.calibrationVersion)
-                        .put("mapId", r.mapId)
-                        .put("layerId", r.layerId)
-                        .put("nodeId", r.nodeId)
-                        .put("material", r.materialName)
-                        .put("surface", r.attachmentType.name)
-                        .put("height", r.heightRelation.name)
-                        .put("stands", stands)
-                        .put("failedAngles", failed)
-                        .put("detours", detours)
-                        .put("hits", r.hitCount)
-                        .put("fails", r.failCount)
-                        .put("consecFails", r.consecutiveFailures)
-                        .put("error95", round3(r.error95Units))
-                        .put("confidence", round3(r.confidence))
-                        .put("updatedMs", r.lastVerifiedWallMs)
                     append(obj.toString()).append('\n')
                 }
             }

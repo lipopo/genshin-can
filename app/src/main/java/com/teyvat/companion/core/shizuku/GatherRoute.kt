@@ -162,9 +162,15 @@ internal class GatherRoute(
 ) {
     private val names = request.split(',', '，').map { it.trim() }.filter { it.isNotBlank() }.toSet()
     val requestedNames: Set<String> get() = names
-    private val pending = nodes.filter { it.pos.mapId == 2 && it.pos.layer == 0 &&
-        (names.isEmpty() || "*" in names || it.material in names) }.toMutableList()
+    private val allSurfaceNodes = nodes.filter { it.pos.mapId == 2 && it.pos.layer == 0 }
+    private val pending = allSurfaceNodes.filter {
+        names.isEmpty() || "*" in names || it.material in names
+    }.toMutableList()
     val total = pending.size
+
+    /** Counts catalog nodes of the same material within [radiusUnits] (including [node] itself). */
+    fun sameMaterialNeighborsCount(node: GatherNode, radiusUnits: Float = 6.0f): Int =
+        allSurfaceNodes.count { it.material == node.material && it.pos.distanceTo(node.pos) <= radiusUnits }
     val tracker = VisualTargetTracker()
     private val localMisses = mutableMapOf<String, ArrayDeque<NavPoint>>()
 

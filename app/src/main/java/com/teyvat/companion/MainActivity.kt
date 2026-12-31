@@ -90,6 +90,12 @@ class MainActivity : ComponentActivity() {
                     val targetY = intent.getFloatExtra("target_y", 2331.8f)
                     val allowTeleport = intent.getBooleanExtra("allow_teleport", false)
                     val maxTicks = intent.getIntExtra("max_ticks", 15_000)
+                    val gatherModeExtra = intent.getStringExtra("gather_mode")?.let {
+                        com.teyvat.companion.core.shizuku.GatherControlMode.fromString(it)
+                    }
+                    val spatialDebugExtra = if (intent.hasExtra("spatial_debug")) {
+                        intent.getBooleanExtra("spatial_debug", false)
+                    } else null
                     brain.startMission(
                         mission = mission,
                         targetName = targetName,
@@ -100,7 +106,9 @@ class MainActivity : ComponentActivity() {
                         startStatueId = intent.getIntExtra("start_statue_id", -1).takeIf { it > 0 },
                         gatherMaterial = intent.getStringExtra("gather_material") ?: "*",
                         gatherStops = intent.getIntExtra("gather_stops", 0).coerceAtLeast(0),
-                        gatherAccount = intent.getStringExtra("gather_account") ?: "default"
+                        gatherAccount = intent.getStringExtra("gather_account") ?: "default",
+                        gatherMode = gatherModeExtra,
+                        spatialDebug = spatialDebugExtra
                     )
                 }
             }

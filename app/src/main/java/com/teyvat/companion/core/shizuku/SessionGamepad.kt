@@ -25,6 +25,7 @@ internal class InputSession(val lease: ControlLease, val pkg: String) : Abstract
     var snapshot: ScreenStateSnapshot? = null
     var navigation = false
     var awaitingSwapFrame = false
+    var smoothTrajectoryBurst = false
     var lastForegroundVerifiedMs = -10_000L
     var lastForegroundOk = false
     val classifier = GenshinScreenStateClassifier()
@@ -104,7 +105,7 @@ internal class SessionGamepad(
             }
         }
         val now = System.nanoTime() / 1_000_000L
-        val foreground = if (run.navigation && run.lastForegroundOk &&
+        val foreground = if (run.navigation && run.smoothTrajectoryBurst && run.lastForegroundOk &&
             now - run.lastForegroundVerifiedMs in 0L..180L
         ) {
             true

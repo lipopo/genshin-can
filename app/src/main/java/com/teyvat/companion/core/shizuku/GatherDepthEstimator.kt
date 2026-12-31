@@ -193,21 +193,6 @@ internal class GatherDepthEstimator(
         if (rayHistory.size >= 12) rayHistory.removeFirst()
         rayHistory.addLast(curRay)
 
-        // Fallback metric confirmation ONLY when unambiguous high-NCC minimap catalog position
-        // corroborates a grounded same-level visual contact point (never from monocular depth alone!).
-        if (triangulatedDist == null && !ambiguousCluster && minimapNcc >= 0.72f &&
-            resolvedHeight == GatherHeightRelation.SAME_LEVEL &&
-            resolvedAttachment == GatherAttachmentType.GROUND &&
-            anchorV in 0.50f..0.88f && catalogDist in 1.2f..15.5f
-        ) {
-            val bearingDiscrepancy = abs(GatherMotionState.shortestAngleDiffRad(visualBearing, catalogBearing))
-            if (bearingDiscrepancy <= Math.toRadians(22.0)) {
-                triangulatedDist = catalogDist
-                triangulatedSource = GatherScaleSource.MINIMAP_PARALLAX
-                triangulatedErr95 = (1.10f + 0.08f * catalogDist).coerceIn(1.15f, 2.25f)
-            }
-        }
-
         val monoDepth = modelRelDepth01 ?: (1f - anchorV.coerceIn(0.15f, 0.92f)).coerceIn(0.05f, 0.95f)
         if (triangulatedDist == null || ambiguousCluster) {
             return SpatialEstimate(

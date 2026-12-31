@@ -15,6 +15,8 @@ import com.teyvat.companion.data.repository.AuthRepository
 import com.teyvat.companion.data.repository.CharacterRepository
 import com.teyvat.companion.data.repository.GachaRepository
 import com.teyvat.companion.core.shizuku.AgentWorkflowBrain
+import com.teyvat.companion.core.shizuku.GatherMotionCalibration
+import com.teyvat.companion.core.shizuku.GatherSpatialPerception
 import com.teyvat.companion.core.shizuku.GenshinFrameFeatureExtractor
 import com.teyvat.companion.core.shizuku.ShizukuManager
 import com.teyvat.companion.data.repository.Model3DRepository
@@ -87,7 +89,17 @@ class AppContainer(app: Application) {
         visual3dNetProvider = { shizukuRepository.getOrLoadVisual3dNet() },
         navPlannerProvider = { shizukuRepository.getOrLoadNavigationPlanner() },
         minimapLocalizerProvider = { shizukuRepository.getOrLoadMinimapLocalizer() },
-        stallModel = app.assets.open(StallModel.ASSET).bufferedReader().use { StallModel.load(it.readText()) }
+        stallModel = app.assets.open(StallModel.ASSET).bufferedReader().use { StallModel.load(it.readText()) },
+        motionCalibrationProvider = {
+            runCatching {
+                app.assets.open(GatherMotionCalibration.ASSET_PATH).bufferedReader().use {
+                    GatherMotionCalibration.fromJson(it.readText())
+                }
+            }.getOrDefault(GatherMotionCalibration())
+        },
+        spatialPerceptionProvider = {
+            GatherSpatialPerception.loadFromAssetsOrNull(app)
+        }
     )
 }
 

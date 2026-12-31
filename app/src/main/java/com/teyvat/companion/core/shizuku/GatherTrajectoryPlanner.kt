@@ -119,6 +119,7 @@ internal class GatherTrajectoryPlanner(
     private var cameraTurnLatched: Boolean = false
     private var cumulativeSpinRad: Double = 0.0
     private var spinAnchorPos: NavPoint? = null
+    private var lastSpinYawRad: Double? = null
 
     fun resetSteeringState() {
         lastCameraTurnMonoMs = -10_000L
@@ -126,6 +127,7 @@ internal class GatherTrajectoryPlanner(
         cameraTurnLatched = false
         cumulativeSpinRad = 0.0
         spinAnchorPos = null
+        lastSpinYawRad = null
     }
 
     /**
@@ -232,6 +234,13 @@ internal class GatherTrajectoryPlanner(
         if (anchor == null || anchor.distanceTo(currentPos) > 2.5f) {
             spinAnchorPos = currentPos
             cumulativeSpinRad = 0.0
+            lastSpinYawRad = cameraYawRad
+        } else {
+            val prevYaw = lastSpinYawRad
+            if (prevYaw != null) {
+                cumulativeSpinRad += abs(GatherMotionState.shortestAngleDiffRad(prevYaw, cameraYawRad))
+            }
+            lastSpinYawRad = cameraYawRad
         }
 
         val angleErr = GatherMotionState.shortestAngleDiffRad(cameraYawRad, desiredWorldBearingRad)

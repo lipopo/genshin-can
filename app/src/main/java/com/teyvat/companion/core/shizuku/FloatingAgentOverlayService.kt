@@ -58,6 +58,8 @@ class FloatingAgentOverlayService : Service() {
     private lateinit var tvLogs: TextView
     private lateinit var btnToggleCombat: TextView
     private lateinit var btnToggleLoot: TextView
+    private lateinit var btnSpatialMode: TextView
+    private lateinit var btnSpatialDebug: TextView
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var expanded = false
@@ -289,7 +291,7 @@ class FloatingAgentOverlayService : Service() {
             setTextColor(Color.parseColor("#9FB4D6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.MONOSPACE
-            maxLines = 2
+            maxLines = 3
         }
         tvStats = TextView(this).apply {
             text = "步数:0 | 战斗:0 | 拾取:0 | 自愈:0"
@@ -387,6 +389,23 @@ class FloatingAgentOverlayService : Service() {
         panel.addView(toggleRow)
         panel.addView(vSpace(dp(6)))
 
+        val spatialRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnSpatialMode = makeToggleChip("采集模式: LEGACY") {
+            brain().cycleSpatialGatherMode()
+        }
+        btnSpatialDebug = makeToggleChip("空间调试: 关") {
+            val cur = brain().snapshot.value.spatialDebugEnabled
+            brain().setSpatialDebugEnabled(!cur)
+        }
+        spatialRow.addView(btnSpatialMode, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f))
+        spatialRow.addView(hSpace(dp(6)))
+        spatialRow.addView(btnSpatialDebug, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f))
+        panel.addView(spatialRow)
+        panel.addView(vSpace(dp(6)))
+
         // 5. Compact Live Log Box
         val logScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76))
@@ -427,9 +446,25 @@ class FloatingAgentOverlayService : Service() {
             append("GPS: ").append(snap.gpsText)
             if (snap.vision3dText != "--") append("\n3D: ").append(snap.vision3dText)
             if (snap.jevTelemetry != "--") append("\n策略: ").append(snap.jevTelemetry)
+            if (snap.spatialDebugEnabled && snap.spatialDebugText != "--") append("\n空间: ").append(snap.spatialDebugText)
         }
         tvTelemetry.text = tele
         tvStats.text = "步:${snap.ticksExecuted} | 战:${snap.combatEncounters} | 拾:${snap.lootInteractions} | 愈:${snap.uiRecoveries} | 手柄:${if (snap.gamepadConnected) "连" else "未"}"
+
+        btnSpatialMode.text = "采集控制: ${snap.spatialGatherMode.name.removePrefix("SPATIAL_")}"
+        btnSpatialMode.background = roundRectDrawable(
+            if (snap.spatialGatherMode == GatherControlMode.LEGACY) "#2A2E3B" else "#1F4258",
+            if (snap.spatialGatherMode == GatherControlMode.LEGACY) "#4C556A" else "#5EC2FF",
+            dp(1),
+            dp(8)
+        )
+        btnSpatialDebug.text = if (snap.spatialDebugEnabled) "✓ 空间调试" else "空间调试:关"
+        btnSpatialDebug.background = roundRectDrawable(
+            if (snap.spatialDebugEnabled) "#24473A" else "#2A2E3B",
+            if (snap.spatialDebugEnabled) "#4BD6A0" else "#4C556A",
+            dp(1),
+            dp(8)
+        )
 
         btnToggleCombat.text = if (snap.autoCombatEnabled) "✓ 遇怪自动战" else "✕ 仅避怪不打"
         btnToggleCombat.background = roundRectDrawable(

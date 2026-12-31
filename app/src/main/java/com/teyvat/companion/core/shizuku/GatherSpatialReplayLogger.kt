@@ -1,11 +1,15 @@
 package com.teyvat.companion.core.shizuku
 
 import android.graphics.Bitmap
-import android.util.Base64
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.Closeable
 import java.io.File
+import java.util.Base64
 import java.util.Locale
 
 /**
@@ -66,78 +70,83 @@ internal class GatherSpatialReplayLogger(
             target.nodeId
         }
 
-        val row = JSONObject()
-            .put("schema", SCHEMA_VERSION)
-            .put("session", session)
-            .put("frame", obs.frameSeq)
-            .put("tMs", obs.observedAtMonoMs)
-            .put("mapId", target.mapId)
-            .put("layer", target.layerId)
-            .put("originXY", jsonFloatPair(target.originX, target.originY))
-            .put("playerXY", jsonFloatPair(obs.playerPos.x, obs.playerPos.y))
-            .put("ncc", round4(obs.minimapNcc))
-            .put("yawRad", round4(obs.cameraYawRad.toFloat()))
-            .put("headingRad", round4(obs.playerHeadingRad.toFloat()))
-            .put("posture", obs.posture.name)
-            .put("track", target.trackId)
-            .put("nodeId", resolvedNodeId ?: JSONObject.NULL)
-            .put("ambiguous", target.ambiguousIdentity || obs.nearbySameMaterialCount > 1)
-            .put("material", target.materialName)
-            .put("anchorUV", if (target.anchorU != null && target.anchorV != null) {
-                jsonFloatPair(target.anchorU, target.anchorV)
-            } else JSONObject.NULL)
-            .put("screenUV", if (target.screenX != null && target.screenY != null) {
-                jsonFloatPair(target.screenX, target.screenY)
-            } else JSONObject.NULL)
-            .put("visibility", target.visibility.name)
-            .put("occlusion", round4(target.occlusionRatio))
-            .put("surface", target.attachmentType.name)
-            .put("height", target.heightRelation.name)
-            .put("heightUnits", target.relativeZ?.let { round4(it) } ?: JSONObject.NULL)
-            .put("relDepth", target.relativeDepth?.let { round4(it) } ?: JSONObject.NULL)
-            .put("accessibility", target.accessibility.name)
-            .put("scaleSource", target.scaleSource.name)
-            .put("targetXY", if (target.targetOffsetX != null && target.targetOffsetY != null && target.scaleSource.isMetricReliable) {
-                jsonFloatPair(target.targetOffsetX, target.targetOffsetY)
-            } else JSONObject.NULL)
-            .put("standXY", if (target.standOffsetX != null && target.standOffsetY != null && target.scaleSource.isMetricReliable) {
-                jsonFloatPair(target.standOffsetX, target.standOffsetY)
-            } else JSONObject.NULL)
-            .put("clearLength", round4(target.safeCorridorLength))
-            .put("halfWidth", round4(target.safeCorridorHalfWidth))
-            .put("confidence", round4(target.confidence))
-            .put("error95", if (target.positionUncertainty.isFinite() && target.positionUncertainty < 1e6f) {
-                round4(target.positionUncertainty)
-            } else JSONObject.NULL)
-            .put("yawErrorRad", round4(target.yawErrorRad))
-            .put("observedAtMs", target.observationTimestampMs)
-            .put("validUntilMs", target.validUntilTimestampMs)
-            .put("prompt", action.promptAppeared)
-            .put("pressedX", action.pressedInteract)
-            .put("receiptDelta", action.receiptDelta ?: JSONObject.NULL)
-            .put("action", JSONObject()
-                .put("lx", round4(action.lx))
-                .put("ly", round4(action.ly))
-                .put("rx", round4(action.rx))
-                .put("dtMs", action.durationMs)
-                .put("mode", action.controlMode.name)
-                .put("sched", action.schedulerState))
-            .put("postXY", action.postPos?.let { jsonFloatPair(it.x, it.y) } ?: JSONObject.NULL)
-            .put("flags", JSONObject()
-                .put("collision", action.collision)
-                .put("climb", action.enteredClimb)
-                .put("hpDrop", action.hpDropped)
-                .put("retreat", action.triggeredRetreat)
-                .put("success", action.completedGather))
-
-        if (saveMaskedThumbnails && frameBitmap != null && !frameBitmap.isRecycled) {
-            val masked = maskContext48x28WithoutToast(frameBitmap)
-            row.put("rgb48x28", Base64.encodeToString(masked, Base64.NO_WRAP))
-            val cropCenterU = target.anchorU ?: target.screenX
-            val cropCenterV = target.anchorV ?: target.screenY
-            if (cropCenterU != null && cropCenterV != null) {
-                val roi = extractDesensitizedRoi24x24(frameBitmap, cropCenterU, cropCenterV)
-                row.put("roi24x24", Base64.encodeToString(roi, Base64.NO_WRAP))
+        val row = buildJsonObject {
+            put("schema", SCHEMA_VERSION)
+            put("session", session)
+            put("frame", obs.frameSeq)
+            put("tMs", obs.observedAtMonoMs)
+            put("mapId", target.mapId)
+            put("layer", target.layerId)
+            put("originXY", jsonFloatPair(target.originX, target.originY))
+            put("playerXY", jsonFloatPair(obs.playerPos.x, obs.playerPos.y))
+            put("ncc", round4(obs.minimapNcc))
+            put("yawRad", round4(obs.cameraYawRad.toFloat()))
+            put("headingRad", round4(obs.playerHeadingRad.toFloat()))
+            put("posture", obs.posture.name)
+            put("track", target.trackId)
+            if (resolvedNodeId != null) put("nodeId", resolvedNodeId) else put("nodeId", JsonNull)
+            put("ambiguous", target.ambiguousIdentity || obs.nearbySameMaterialCount > 1)
+            put("material", target.materialName)
+            put("catalogOffsetXY", jsonFloatPair(target.worldX - obs.playerPos.x, target.worldY - obs.playerPos.y))
+            if (target.anchorU != null && target.anchorV != null) {
+                put("anchorUV", jsonFloatPair(target.anchorU, target.anchorV))
+            } else put("anchorUV", JsonNull)
+            if (target.screenX != null && target.screenY != null) {
+                put("screenUV", jsonFloatPair(target.screenX, target.screenY))
+            } else put("screenUV", JsonNull)
+            put("visibility", target.visibility.name)
+            put("occlusion", round4(target.occlusionRatio))
+            put("surface", target.attachmentType.name)
+            put("height", target.heightRelation.name)
+            if (target.relativeZ != null) put("heightUnits", round4(target.relativeZ)) else put("heightUnits", JsonNull)
+            if (target.relativeDepth != null) put("relDepth", round4(target.relativeDepth)) else put("relDepth", JsonNull)
+            put("accessibility", target.accessibility.name)
+            put("scaleSource", target.scaleSource.name)
+            if (target.targetOffsetX != null && target.targetOffsetY != null && target.scaleSource.isMetricReliable) {
+                put("targetXY", jsonFloatPair(target.targetOffsetX, target.targetOffsetY))
+            } else put("targetXY", JsonNull)
+            if (target.standOffsetX != null && target.standOffsetY != null && target.scaleSource.isMetricReliable) {
+                put("standXY", jsonFloatPair(target.standOffsetX, target.standOffsetY))
+            } else put("standXY", JsonNull)
+            put("clearLength", round4(target.safeCorridorLength))
+            put("halfWidth", round4(target.safeCorridorHalfWidth))
+            put("confidence", round4(target.confidence))
+            if (target.positionUncertainty.isFinite() && target.positionUncertainty < 1e6f) {
+                put("error95", round4(target.positionUncertainty))
+            } else put("error95", JsonNull)
+            put("yawErrorRad", round4(target.yawErrorRad))
+            put("observedAtMs", target.observationTimestampMs)
+            put("validUntilMs", target.validUntilTimestampMs)
+            put("prompt", action.promptAppeared)
+            put("pressedX", action.pressedInteract)
+            if (action.receiptDelta != null) put("receiptDelta", action.receiptDelta) else put("receiptDelta", JsonNull)
+            put("action", buildJsonObject {
+                put("lx", round4(action.lx))
+                put("ly", round4(action.ly))
+                put("rx", round4(action.rx))
+                put("dtMs", action.durationMs)
+                put("mode", action.controlMode.name)
+                put("sched", action.schedulerState)
+            })
+            if (action.postPos != null) put("postXY", jsonFloatPair(action.postPos.x, action.postPos.y))
+            else put("postXY", JsonNull)
+            put("flags", buildJsonObject {
+                put("collision", action.collision)
+                put("climb", action.enteredClimb)
+                put("hpDrop", action.hpDropped)
+                put("retreat", action.triggeredRetreat)
+                put("success", action.completedGather)
+            })
+            if (saveMaskedThumbnails && frameBitmap != null && !frameBitmap.isRecycled) {
+                val enc = Base64.getEncoder()
+                val masked = maskContext48x28WithoutToast(frameBitmap)
+                put("rgb48x28", enc.encodeToString(masked))
+                val cropCenterU = target.anchorU ?: target.screenX
+                val cropCenterV = target.anchorV ?: target.screenY
+                if (cropCenterU != null && cropCenterV != null) {
+                    val roi = extractDesensitizedRoi24x24(frameBitmap, cropCenterU, cropCenterV)
+                    put("roi24x24", enc.encodeToString(roi))
+                }
             }
         }
 
@@ -161,8 +170,11 @@ internal class GatherSpatialReplayLogger(
         private fun round4(v: Float): Double =
             if (!v.isFinite()) 0.0 else String.format(Locale.US, "%.4f", v).toDouble()
 
-        private fun jsonFloatPair(a: Float, b: Float): JSONArray =
-            JSONArray().put(round4(a)).put(round4(b))
+        private fun jsonFloatPair(a: Float, b: Float): JsonArray =
+            buildJsonArray {
+                add(JsonPrimitive(round4(a)))
+                add(JsonPrimitive(round4(b)))
+            }
 
         /**
          * Produces a privacy-safe 48x28 RGB byte tensor that zeroes out:

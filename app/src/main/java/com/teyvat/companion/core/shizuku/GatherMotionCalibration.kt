@@ -1,6 +1,13 @@
 package com.teyvat.companion.core.shizuku
 
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -19,7 +26,7 @@ enum class GatherMovementMode {
  * Versioned kinematic calibration model (`motion_calibration_v1.json`) mapping stick magnitude
  * and direction to empirical world-unit speed, startup lag, stopping distance, and drift bound.
  */
-internal data class GatherMotionCalibration(
+data class GatherMotionCalibration(
     val version: String = DEFAULT_VERSION,
     val deviceProfile: String = "farmer-pad_TB320FC_16x10_xbox",
     val mapUnitsPerAtlasCell: Float = 4.0f,
@@ -144,37 +151,41 @@ internal data class GatherMotionCalibration(
         const val ASSET_PATH = "models/motion_calibration_v1.json"
 
         fun fromJson(jsonText: String): GatherMotionCalibration {
-            val root = JSONObject(jsonText)
-            val table = root.getJSONObject("speedTable")
-            val dir = root.optJSONObject("directionScale")
-            fun arr(obj: JSONObject, key: String): FloatArray {
-                val a = obj.getJSONArray(key)
-                return FloatArray(a.length()) { idx -> a.getDouble(idx).toFloat() }
+            val root = Json.parseToJsonElement(jsonText).jsonObject
+            val table = root["speedTable"]!!.jsonObject
+            val dir = root["directionScale"]?.jsonObject
+            fun arr(obj: JsonObject, key: String): FloatArray {
+                val a = obj[key]!!.jsonArray
+                return FloatArray(a.size) { idx -> a[idx].jsonPrimitive.doubleOrNull?.toFloat() ?: 0f }
             }
+            fun num(obj: JsonObject?, key: String, default: Double): Double =
+                obj?.get(key)?.jsonPrimitive?.doubleOrNull ?: default
+            fun lng(obj: JsonObject?, key: String, default: Long): Long =
+                obj?.get(key)?.jsonPrimitive?.longOrNull ?: default
             return GatherMotionCalibration(
-                version = root.optString("version", DEFAULT_VERSION),
-                deviceProfile = root.optString("deviceProfile", "unknown"),
-                mapUnitsPerAtlasCell = root.optDouble("mapUnitsPerAtlasCell", 4.0).toFloat(),
-                playerCollisionRadiusUnits = root.optDouble("playerCollisionRadiusUnits", 0.65).toFloat(),
-                stickDeadzone = root.optDouble("stickDeadzone", 0.16).toFloat(),
-                stickQuantizationStep = root.optDouble("stickQuantizationStep", 0.035).toFloat(),
-                keepAliveIntervalMs = root.optLong("keepAliveIntervalMs", 120L),
-                inputResponseDelayMs = root.optLong("inputResponseDelayMs", 55L),
-                startupTauMs = root.optDouble("startupTauMs", 115.0).toFloat(),
-                releaseCoastTimeMs = root.optLong("releaseCoastTimeMs", 140L),
-                releaseDecelUnitsPerSec2 = root.optDouble("releaseDecelUnitsPerSec2", 28.0).toFloat(),
-                turnDelayMs = root.optLong("turnDelayMs", 65L),
-                cameraYawDegPerSecAtFullRx = root.optDouble("cameraYawDegPerSecAtFullRx", 145.0).toFloat(),
-                driftRatePerUnit = root.optDouble("driftRatePerUnit", 0.085).toFloat(),
-                driftRatePerRadTurn = root.optDouble("driftRatePerRadTurn", 0.32).toFloat(),
-                minimapBaseError95Units = root.optDouble("minimapBaseError95Units", 1.45).toFloat(),
+                version = root["version"]?.jsonPrimitive?.contentOrNull ?: DEFAULT_VERSION,
+                deviceProfile = root["deviceProfile"]?.jsonPrimitive?.contentOrNull ?: "unknown",
+                mapUnitsPerAtlasCell = num(root, "mapUnitsPerAtlasCell", 4.0).toFloat(),
+                playerCollisionRadiusUnits = num(root, "playerCollisionRadiusUnits", 0.65).toFloat(),
+                stickDeadzone = num(root, "stickDeadzone", 0.16).toFloat(),
+                stickQuantizationStep = num(root, "stickQuantizationStep", 0.035).toFloat(),
+                keepAliveIntervalMs = lng(root, "keepAliveIntervalMs", 120L),
+                inputResponseDelayMs = lng(root, "inputResponseDelayMs", 55L),
+                startupTauMs = num(root, "startupTauMs", 115.0).toFloat(),
+                releaseCoastTimeMs = lng(root, "releaseCoastTimeMs", 140L),
+                releaseDecelUnitsPerSec2 = num(root, "releaseDecelUnitsPerSec2", 28.0).toFloat(),
+                turnDelayMs = lng(root, "turnDelayMs", 65L),
+                cameraYawDegPerSecAtFullRx = num(root, "cameraYawDegPerSecAtFullRx", 145.0).toFloat(),
+                driftRatePerUnit = num(root, "driftRatePerUnit", 0.085).toFloat(),
+                driftRatePerRadTurn = num(root, "driftRatePerRadTurn", 0.32).toFloat(),
+                minimapBaseError95Units = num(root, "minimapBaseError95Units", 1.45).toFloat(),
                 magnitudes = arr(table, "magnitudes"),
                 walkRunUnitsPerSec = arr(table, "walkRunUnitsPerSec"),
                 sprintUnitsPerSec = arr(table, "sprintUnitsPerSec"),
-                forwardScale = dir?.optDouble("forward", 1.0)?.toFloat() ?: 1.0f,
-                strafeScale = dir?.optDouble("strafe", 0.94)?.toFloat() ?: 0.94f,
-                backwardScale = dir?.optDouble("backward", 0.88)?.toFloat() ?: 0.88f,
-                diagonalScale = dir?.optDouble("diagonal", 0.97)?.toFloat() ?: 0.97f
+                forwardScale = num(dir, "forward", 1.00).toFloat(),
+                strafeScale = num(dir, "strafe", 0.94).toFloat(),
+                backwardScale = num(dir, "backward", 0.88).toFloat(),
+                diagonalScale = num(dir, "diagonal", 0.97).toFloat()
             )
         }
     }

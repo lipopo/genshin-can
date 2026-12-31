@@ -23,6 +23,10 @@ internal class GatherAccountScope(
     val ledgerFile: File get() = File(rootDir, "gather_ledger.csv")
     val obstaclesFile: File get() = File(rootDir, "gather_obstacles.csv")
     val statsFile: File get() = File(rootDir, "gather_stats.csv")
+    /** Shared world-geometry spatial memory, intentionally separated from account respawn ledger. */
+    val spatialMemoryFile: File = File(baseDir, "gather_spatial_memory_v1.jsonl")
+    /** Privacy-desensitized schema-v1 3D spatial observation & action replay log. */
+    val spatialReplayFile: File = File(baseDir, "gather_spatial_replay.jsonl")
 
     companion object {
         const val DEFAULT_ACCOUNT = "default"

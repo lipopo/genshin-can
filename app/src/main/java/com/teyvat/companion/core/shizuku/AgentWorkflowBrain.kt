@@ -77,6 +77,9 @@ data class AgentBrainSnapshot(
     val gpsText: String = "--",
     val jevTelemetry: String = "--",
     val vision3dText: String = "--",
+    val spatialDebugText: String = "--",
+    val spatialGatherMode: GatherControlMode = GatherControlMode.LEGACY,
+    val spatialDebugEnabled: Boolean = false,
     val latencyText: String = "--",
     val steps: List<WorkflowStepState> = emptyList(),
     val recentLogs: List<String> = emptyList(),
@@ -211,7 +214,9 @@ class AgentWorkflowBrain(
     private val movementOnly: Boolean = false,
     private val waypointMode: WaypointMode = WaypointMode.OFF,
     private val waypointModel: TinyVisualTraversabilityV5Net? = null,
-    private val waypointLog: java.io.File? = null
+    private val waypointLog: java.io.File? = null,
+    private val motionCalibrationProvider: () -> GatherMotionCalibration = { GatherMotionCalibration() },
+    private val spatialPerceptionProvider: () -> GatherSpatialPerception? = { null }
 ) {
     private val executor = SessionGamepad(executor, leaseManager)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -245,6 +250,24 @@ class AgentWorkflowBrain(
 
     fun setAutoLootEnabled(enabled: Boolean) {
         _snapshot.value = _snapshot.value.copy(autoLootEnabled = enabled)
+    }
+
+    fun setSpatialGatherMode(mode: GatherControlMode) {
+        _snapshot.value = _snapshot.value.copy(spatialGatherMode = mode)
+    }
+
+    fun setSpatialDebugEnabled(enabled: Boolean) {
+        _snapshot.value = _snapshot.value.copy(
+            spatialDebugEnabled = enabled,
+            spatialDebugText = if (enabled) _snapshot.value.spatialDebugText else "--"
+        )
+    }
+
+    fun cycleSpatialGatherMode(): GatherControlMode {
+        val all = GatherControlMode.entries
+        val next = all[(_snapshot.value.spatialGatherMode.ordinal + 1) % all.size]
+        setSpatialGatherMode(next)
+        return next
     }
 
     /**
@@ -282,9 +305,15 @@ class AgentWorkflowBrain(
         startStatueId: Int? = null,
         gatherMaterial: String = "*",
         gatherStops: Int = 0,
-        gatherAccount: String = GatherAccountScope.DEFAULT_ACCOUNT
+        gatherAccount: String = GatherAccountScope.DEFAULT_ACCOUNT,
+        gatherMode: GatherControlMode? = null,
+        spatialDebug: Boolean? = null
     ) {
         activeJob?.cancel()
+        if (gatherMode != null) setSpatialGatherMode(gatherMode)
+        if (spatialDebug != null) setSpatialDebugEnabled(spatialDebug)
+        val effectiveGatherMode = _snapshot.value.spatialGatherMode
+        val effectiveSpatialDebug = _snapshot.value.spatialDebugEnabled
         val lease = leaseManager.acquire("AgentWorkflowBrain", "${mission.name}@${System.currentTimeMillis()}")
         currentLease = lease
         stateClassifier.reset()
@@ -316,6 +345,8 @@ class AgentWorkflowBrain(
                     initialY = targetY,
                     gatherStops = gatherStops,
                     gatherAccount = gatherAccount,
+                    gatherMode = effectiveGatherMode,
+                    spatialDebug = effectiveSpatialDebug,
                     noTeleportOverland = noTeleportOverland,
                     maxTicks = maxTicks,
                     startStatueId = startStatueId
@@ -440,6 +471,8 @@ class AgentWorkflowBrain(
         initialY: Float,
         gatherStops: Int,
         gatherAccount: String,
+        gatherMode: GatherControlMode,
+        spatialDebug: Boolean,
         noTeleportOverland: Boolean,
         maxTicks: Int,
         startStatueId: Int?
@@ -464,11 +497,11 @@ class AgentWorkflowBrain(
             logLine("daily_destination=$goal landing=$landing")
             markStep("daily_claim", WorkflowStepStatus.DONE, "委托目标和传送落点已确认")
             MissionLoop(lease, AgentMissionType.CLEAR_CAMP, "每日委托·${day.commissionName}", goal.x, goal.y,
-                0, gatherAccount, true, maxTicks.coerceAtMost(320), null, gamepadOk, session, landing).run()
+                0, gatherAccount, gatherMode, spatialDebug, true, maxTicks.coerceAtMost(320), null, gamepadOk, session, landing).run()
             return
         }
-        MissionLoop(lease, mission, initialName, initialX, initialY, gatherStops, gatherAccount, noTeleportOverland,
-            maxTicks, startStatueId, gamepadOk, session).run()
+        MissionLoop(lease, mission, initialName, initialX, initialY, gatherStops, gatherAccount, gatherMode,
+            spatialDebug, noTeleportOverland, maxTicks, startStatueId, gamepadOk, session).run()
     }
 
     // Per-lease state. Avoid spilling dozens of fields at every suspend point (JVM 64K method limit).
@@ -476,6 +509,8 @@ class AgentWorkflowBrain(
         private val lease: ControlLease, private val mission: AgentMissionType,
         private val initialName: String, initialX: Float, initialY: Float, private val gatherStops: Int,
         private val gatherAccount: String,
+        private val gatherMode: GatherControlMode,
+        private val spatialDebug: Boolean,
         private val noTeleportOverland: Boolean, private val maxTicks: Int, private val startStatueId: Int?,
         gamepadOk: Boolean, private val liveSession: InputSession, private val dailyLanding: NavPoint? = null
     ) {
@@ -561,6 +596,8 @@ class AgentWorkflowBrain(
         private var lastForegroundCheckTick = 0
         private var consecutiveGateRejects = 0
         private var swapDeathGrace = 0
+        private var lastObservedClimbing = false
+        private var lastTraversabilityPred: VisualTraversabilityPrediction? = null
         private var tick = 0
         private var finalOutcome = MissionOutcome.TIMEOUT
         private val liveMapId = savedPrior?.mapId ?: 2
@@ -599,8 +636,34 @@ class AgentWorkflowBrain(
                 stats = regionStats,
                 scorer = routeScorer
             )
-            logLine("gather_start account=${accountScope.accountId} items=$initialName total=${route.total} limit=$gatherStops obstacles=${obstacleMem.snapshot().size} ${regionStats.summaryLine()}")
-            GatherRuntime(route, executor, ::logLine)
+            val motionCalib = motionCalibrationProvider()
+            val spModel = if (gatherMode != GatherControlMode.LEGACY) spatialPerceptionProvider() else null
+            val spMemory = GatherSpatialMemory(
+                file = accountScope.spatialMemoryFile,
+                calibrationVersion = motionCalib.version
+            )
+            val spReplay = if (gatherMode != GatherControlMode.LEGACY) {
+                GatherSpatialReplayLogger(accountScope.spatialReplayFile)
+            } else null
+            logLine("gather_start account=${accountScope.accountId} mode=${gatherMode.name} spModel=${spModel?.quantization ?: "none"} spMem=${spMemory.size()} items=$initialName total=${route.total} limit=$gatherStops obstacles=${obstacleMem.snapshot().size} ${regionStats.summaryLine()}")
+            GatherRuntime(
+                route = route,
+                pad = executor,
+                log = ::logLine,
+                controlMode = gatherMode,
+                spatialDebug = spatialDebug,
+                lease = lease,
+                leaseManager = leaseManager,
+                sessionKey = lease.leaseId,
+                calibration = motionCalib,
+                spatialModel = spModel,
+                spatialMemory = spMemory,
+                spatialReplayLogger = spReplay,
+                traversabilityProvider = { lastTraversabilityPred },
+                onSpatialDebug = { dbg ->
+                    _snapshot.value = _snapshot.value.copy(spatialDebugText = dbg)
+                }
+            )
         } else null
         val replayLogger = JevRlReplayLogger(replayPath).also { it.open() }
         val battle = CombatRuntime(replayPath, lease.leaseId, targetName) { logLine(it) }
@@ -759,6 +822,7 @@ class AgentWorkflowBrain(
                     WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
                     WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT -> {
                         if (enteredCombat) {
+                            gather?.onCombatPreempted()
                             _snapshot.value = _snapshot.value.copy(combatEncounters = combat.encounters)
                             logLine("⚔ 遇怪切入「战斗专家」(#${combat.encounters}, score=${snap.combatScore})")
                         }
@@ -784,6 +848,10 @@ class AgentWorkflowBrain(
                             prevLy = prevLy,
                             prevRx = prevRx
                         )
+                        lastObservedClimbing = rawFeat.isClimbing && !rawFeat.isSwimming && !rawFeat.isAirborne && !rawFeat.isGliding
+                        lastTraversabilityPred = if (gathering && gatherMode != GatherControlMode.LEGACY) {
+                            visual3d?.predict(bmp)
+                        } else null
                         if (!rawFeat.isOpenWorld || !snap.isGamepadReady || snap.confidence < 0.45f) {
                             executor.gamepadReset()
                             replayLogger.discardPending()
@@ -972,6 +1040,7 @@ class AgentWorkflowBrain(
                                             liveX = result.landedPos.x
                                             liveY = result.landedPos.y
                                             lastVerifiedPos = result.landedPos
+                                            gather.onTeleportReset(result.landedPos, liveSession.observedMs)
                                             hasGps = false
                                             forceNextGlobalSnap = false
                                             waypoints = emptyList()
@@ -988,6 +1057,7 @@ class AgentWorkflowBrain(
                                         logLine("gather_plan ms=${(System.nanoTime()-started)/1_000_000} pos=($liveX,$liveY) ncc=${fix.ncc}")
                                         if (dest == null) {
                                             executor.gamepadReset()
+                                            logLine("gather_profile ${gather.profiler.summaryLine(gatherMode)}")
                                             val summary = gather.route.summary()
                                             val outcome = when {
                                                 gather.route.visited == 0 -> MissionOutcome.BLOCKED
@@ -1117,6 +1187,7 @@ class AgentWorkflowBrain(
                                             liveX = tpRes.landedPos.x
                                             liveY = tpRes.landedPos.y
                                             lastVerifiedPos = tpRes.landedPos
+                                            gather?.onTeleportReset(tpRes.landedPos, liveSession.observedMs)
                                             if (tpAnchor.kind == "statue" && !gathering) {
                                                 recovery = StatueRecovery(tpAnchor.point)
                                                 logLine("神像落地，先核验全队血量")
@@ -1574,6 +1645,34 @@ class AgentWorkflowBrain(
                 bmp.recycle()
             }
         }
+        // Safe wall-descent settle before mission timeout if WORLD_GATHER ran out of ticks while climbing (Section 5.3)
+        if (tick >= maxTicks && gathering && lastObservedClimbing && cachedForeground && leaseManager.isValid(lease)) {
+            runCatching {
+                var settled = false
+                for (attempt in 1..4) {
+                    liveSession.beginFrame()
+                    if (!executor.gamepadSetState(ly = 1f)) break
+                    try { delay(420L) } finally { executor.gamepadReset() }
+                    delay(180L)
+                    val fb = captureJpegBytes() ?: break
+                    val checkBmp = BitmapFactory.decodeByteArray(fb, 0, fb.size) ?: break
+                    val stillClimbing = try {
+                        val feat = featureExtractor.extract(checkBmp)
+                        feat.isClimbing && !feat.isAirborne && !feat.isGliding
+                    } finally {
+                        checkBmp.recycle()
+                    }
+                    if (!stillClimbing) {
+                        settled = true
+                        lastObservedClimbing = false
+                        break
+                    }
+                }
+                logLine("gather_timeout_descend settled=$settled")
+            }
+            runCatching { executor.gamepadReset() }
+        }
+        gather?.let { logLine("gather_profile ${it.profiler.summaryLine(gatherMode)}") }
         } finally {
             // No next observation on interruption. Never fabricate a terminal self-loop.
             replayLogger.close()

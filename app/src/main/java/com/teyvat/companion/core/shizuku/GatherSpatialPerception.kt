@@ -2,8 +2,15 @@ package com.teyvat.companion.core.shizuku
 
 import android.content.Context
 import android.graphics.Bitmap
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
@@ -28,7 +35,7 @@ import kotlin.math.tanh
  * Safe fallback: if weights are missing, version-mismatched, or malformed, [loadOrNull] returns
  * `null` and `GatherRuntime` transparently retains heuristic/glint + geometry estimation without crashing.
  */
-internal class GatherSpatialPerception private constructor(
+class GatherSpatialPerception private constructor(
     val version: String,
     val quantization: String,
     val ablation: String,
@@ -318,85 +325,87 @@ internal class GatherSpatialPerception private constructor(
         }
 
         fun loadFromJsonOrNull(jsonText: String): GatherSpatialPerception? = runCatching {
-            val root = JSONObject(jsonText)
-            val version = root.optString("version", "")
+            val root = Json.parseToJsonElement(jsonText).jsonObject
+            val version = root["version"]?.jsonPrimitive?.contentOrNull ?: ""
             if (version != EXPECTED_VERSION) return null
-            if (root.optInt("ctxW", 0) != CTX_W || root.optInt("ctxH", 0) != CTX_H ||
-                root.optInt("roiSize", 0) != ROI_SIZE || root.optInt("kinematicDim", 0) != KIN_DIM
+            if ((root["ctxW"]?.jsonPrimitive?.intOrNull ?: 0) != CTX_W ||
+                (root["ctxH"]?.jsonPrimitive?.intOrNull ?: 0) != CTX_H ||
+                (root["roiSize"]?.jsonPrimitive?.intOrNull ?: 0) != ROI_SIZE ||
+                (root["kinematicDim"]?.jsonPrimitive?.intOrNull ?: 0) != KIN_DIM
             ) {
                 return null
             }
-            val convs = root.getJSONObject("convs")
-            val linears = root.getJSONObject("linears")
+            val convs = root["convs"]!!.jsonObject
+            val linears = root["linears"]!!.jsonObject
             GatherSpatialPerception(
                 version = version,
-                quantization = root.optString("quantization", "fp32"),
-                ablation = root.optString("ablation", "full"),
-                temperature = root.optDouble("temperature", 1.0).toFloat(),
-                ctxConv1 = parseConv(convs.getJSONObject("ctx_conv1"), 6, 16),
-                ctxConv2 = parseConv(convs.getJSONObject("ctx_conv2"), 16, 32),
-                ctxConv3 = parseConv(convs.getJSONObject("ctx_conv3"), 32, 48),
-                roiConv1 = parseConv(convs.getJSONObject("roi_conv1"), 3, 16),
-                roiConv2 = parseConv(convs.getJSONObject("roi_conv2"), 16, 32),
-                kinFc = parseLinear(linears.getJSONObject("kin_fc"), 8, 16),
-                trunkFc = parseLinear(linears.getJSONObject("trunk_fc"), 144, 96),
-                headDetect = parseLinear(linears.getJSONObject("head_detect"), 96, 3),
-                headDepth = parseLinear(linears.getJSONObject("head_depth"), 96, 2),
-                headHeight = parseLinear(linears.getJSONObject("head_height"), 96, 4),
-                headSurface = parseLinear(linears.getJSONObject("head_surface"), 96, 7),
-                headStand = parseLinear(linears.getJSONObject("head_stand"), 96, 4),
-                headConf = parseLinear(linears.getJSONObject("head_conf"), 96, 1)
+                quantization = root["quantization"]?.jsonPrimitive?.contentOrNull ?: "fp32",
+                ablation = root["ablation"]?.jsonPrimitive?.contentOrNull ?: "full",
+                temperature = (root["temperature"]?.jsonPrimitive?.doubleOrNull ?: 1.0).toFloat(),
+                ctxConv1 = parseConv(convs["ctx_conv1"]!!.jsonObject, 6, 16),
+                ctxConv2 = parseConv(convs["ctx_conv2"]!!.jsonObject, 16, 32),
+                ctxConv3 = parseConv(convs["ctx_conv3"]!!.jsonObject, 32, 48),
+                roiConv1 = parseConv(convs["roi_conv1"]!!.jsonObject, 3, 16),
+                roiConv2 = parseConv(convs["roi_conv2"]!!.jsonObject, 16, 32),
+                kinFc = parseLinear(linears["kin_fc"]!!.jsonObject, 8, 16),
+                trunkFc = parseLinear(linears["trunk_fc"]!!.jsonObject, 144, 96),
+                headDetect = parseLinear(linears["head_detect"]!!.jsonObject, 96, 3),
+                headDepth = parseLinear(linears["head_depth"]!!.jsonObject, 96, 2),
+                headHeight = parseLinear(linears["head_height"]!!.jsonObject, 96, 4),
+                headSurface = parseLinear(linears["head_surface"]!!.jsonObject, 96, 7),
+                headStand = parseLinear(linears["head_stand"]!!.jsonObject, 96, 4),
+                headConf = parseLinear(linears["head_conf"]!!.jsonObject, 96, 1)
             )
         }.getOrNull()
 
-        private fun parseConv(obj: JSONObject, expectedInC: Int, expectedOutC: Int): ConvLayer {
-            val wSpec = obj.getJSONObject("w")
-            val shape = jsonIntArray(wSpec.getJSONArray("shape"))
+        private fun parseConv(obj: JsonObject, expectedInC: Int, expectedOutC: Int): ConvLayer {
+            val wSpec = obj["w"]!!.jsonObject
+            val shape = jsonIntArray(wSpec["shape"]!!.jsonArray)
             require(shape.size == 4 && shape[0] == expectedOutC && shape[1] == expectedInC) {
                 "Unexpected conv shape ${shape.toList()}"
             }
             val w = decodeTensor(wSpec)
-            val b = decodeTensor(obj.getJSONObject("b"))
+            val b = decodeTensor(obj["b"]!!.jsonObject)
             require(b.size == expectedOutC)
             return ConvLayer(
                 outC = shape[0],
                 inC = shape[1],
                 kH = shape[2],
                 kW = shape[3],
-                stride = obj.getInt("stride"),
-                pad = obj.getInt("pad"),
+                stride = obj["stride"]!!.jsonPrimitive.intOrNull!!,
+                pad = obj["pad"]!!.jsonPrimitive.intOrNull!!,
                 weights = w,
                 bias = b
             )
         }
 
-        private fun parseLinear(obj: JSONObject, expectedIn: Int, expectedOut: Int): LinearLayer {
-            val wSpec = obj.getJSONObject("w")
-            val shape = jsonIntArray(wSpec.getJSONArray("shape"))
+        private fun parseLinear(obj: JsonObject, expectedIn: Int, expectedOut: Int): LinearLayer {
+            val wSpec = obj["w"]!!.jsonObject
+            val shape = jsonIntArray(wSpec["shape"]!!.jsonArray)
             require(shape.size == 2 && shape[0] == expectedOut && shape[1] == expectedIn) {
                 "Unexpected linear shape ${shape.toList()}"
             }
             val w = decodeTensor(wSpec)
-            val b = decodeTensor(obj.getJSONObject("b"))
+            val b = decodeTensor(obj["b"]!!.jsonObject)
             require(b.size == expectedOut)
             return LinearLayer(expectedOut, expectedIn, w, b)
         }
 
-        private fun jsonIntArray(arr: JSONArray): IntArray =
-            IntArray(arr.length()) { arr.getInt(it) }
+        private fun jsonIntArray(arr: JsonArray): IntArray =
+            IntArray(arr.size) { arr[it].jsonPrimitive.intOrNull!! }
 
-        private fun decodeTensor(spec: JSONObject): FloatArray {
-            val shape = jsonIntArray(spec.getJSONArray("shape"))
+        private fun decodeTensor(spec: JsonObject): FloatArray {
+            val shape = jsonIntArray(spec["shape"]!!.jsonArray)
             var total = 1
             for (d in shape) total *= d
-            return when (val dtype = spec.getString("dtype")) {
+            return when (val dtype = spec["dtype"]!!.jsonPrimitive.content) {
                 "fp32" -> {
-                    val data = spec.getJSONArray("data")
-                    require(data.length() == total)
-                    FloatArray(total) { data.getDouble(it).toFloat() }
+                    val data = spec["data"]!!.jsonArray
+                    require(data.size == total)
+                    FloatArray(total) { data[it].jsonPrimitive.doubleOrNull!!.toFloat() }
                 }
                 "fp16" -> {
-                    val raw = java.util.Base64.getDecoder().decode(spec.getString("b64"))
+                    val raw = java.util.Base64.getDecoder().decode(spec["b64"]!!.jsonPrimitive.content)
                     require(raw.size == total * 2)
                     FloatArray(total) { i ->
                         val lo = raw[2 * i].toInt() and 0xFF
@@ -405,8 +414,8 @@ internal class GatherSpatialPerception private constructor(
                     }
                 }
                 "int8" -> {
-                    val scale = spec.getDouble("scale").toFloat()
-                    val raw = java.util.Base64.getDecoder().decode(spec.getString("b64"))
+                    val scale = spec["scale"]!!.jsonPrimitive.doubleOrNull!!.toFloat()
+                    val raw = java.util.Base64.getDecoder().decode(spec["b64"]!!.jsonPrimitive.content)
                     require(raw.size == total)
                     FloatArray(total) { i -> raw[i].toFloat() * scale }
                 }

@@ -32,4 +32,5 @@ ml/**/*.pt
 ml/**/*.ts
 ml/**/*.jsonl
 app/src/debug/assets/models/jev_waypoint_v5.json
+app/src/debug/assets/models/jev_spatial_gather_v1*.json
 *.pyc
