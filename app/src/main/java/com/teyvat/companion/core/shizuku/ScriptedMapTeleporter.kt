@@ -34,28 +34,40 @@ class ScriptedMapTeleporter(
         if (!openWorldMap()) {
             return MapTeleportResult(false, currentPos, "未能通过手柄打开提瓦特大地图")
         }
+        return teleportFromMap(currentPos, targetAnchor, onStatus, true)
+    }
 
-        if (!moveCursor(currentPos, targetAnchor.point, onStatus, smallWaypoint = targetAnchor.kind == "waypoint")) {
-            closeMapToOpenWorld()
+    internal suspend fun teleportFromMap(
+        currentPos: NavPoint, targetAnchor: TeyvatNavAnchor, onStatus: (String) -> Unit, allowRegionJump: Boolean = false,
+        landmarks: List<TeyvatNavAnchor> = emptyList(),
+        confirmWaypoint: ((Bitmap) -> Boolean)? = null,
+        waypointFirst: ((Bitmap) -> Boolean)? = null
+    ): MapTeleportResult {
+        val localizer = requireNotNull(localizer)
+        if (!moveCursor(currentPos, targetAnchor.point, onStatus, smallWaypoint = targetAnchor.kind == "waypoint",
+                allowRegionJump = allowRegionJump, landmarks = landmarks)) {
+            if (allowRegionJump) closeMapToOpenWorld()
             return MapTeleportResult(false, currentPos, "地图定位或准星对齐未通过")
         }
         tapButton(UhidVirtualGamepad.BTN_B, 130L)
         delay(700L)
         val selected = captureBitmap() ?: return MapTeleportResult(false, currentPos, "无法复核选择")
-        val list = targetAnchor.kind == "statue" && isStatueFirstChoice(selected)
+        val list = (targetAnchor.kind == "statue" && isStatueFirstChoice(selected)) ||
+            (targetAnchor.kind == "waypoint" && !isTeleportDrawerVisible(selected) && waypointFirst?.invoke(selected) == true)
         val drawer = if (list) {
             selected.recycle()
-            onStatus("已核验候选列表首行神像，选择后检查传送详情")
+            onStatus("已核验候选列表首行${targetAnchor.kindLabel}，选择后检查传送详情")
             tapButton(UhidVirtualGamepad.BTN_B, 130L)
             delay(750)
             captureBitmap()
         } else selected
         val drawerOpened = drawer != null && try {
-            isTeleportDrawerVisible(drawer) && isTeleportHeaderIconPresent(drawer)
+            isTeleportDrawerVisible(drawer) && (isTeleportHeaderIconPresent(drawer) || confirmWaypoint?.invoke(drawer) == true)
         } finally {
             drawer.recycle()
         }
         if (!drawerOpened) {
+            if (landmarks.isNotEmpty()) return MapTeleportResult(false,currentPos,"委托锚点详情未核实，暂停输入")
             // Safely close map back to open world
             closeMapToOpenWorld()
             return MapTeleportResult(false, currentPos, "地图准星附近未吸附到已解锁传送锚点，已安全退出地图")
@@ -226,7 +238,8 @@ class ScriptedMapTeleporter(
     }
 
     private suspend fun moveCursor(start: NavPoint, goal: NavPoint, onStatus: (String) -> Unit,
-                                   smallWaypoint: Boolean = false): Boolean {
+                                   smallWaypoint: Boolean = false, allowRegionJump: Boolean = true,
+                                   landmarks: List<TeyvatNavAnchor> = emptyList()): Boolean {
         val atlas = localizer ?: return false
         if (start.mapId != 2 || goal.mapId != 2 || start.layer != 0 || goal.layer != 0) return false
         val controller = WorldMapController(goal, smallWaypoint)
@@ -241,14 +254,15 @@ class ScriptedMapTeleporter(
             val fix = try {
                 val pixels = IntArray(bmp.width * bmp.height)
                 bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-                atlas.region(prior).worldMap.locate(pixels, bmp.width, bmp.height, prior, scale, radius)
+                if (landmarks.isEmpty()) atlas.region(prior).worldMap.locate(pixels, bmp.width, bmp.height, prior, scale, radius)
+                else CommissionMap.locate(bmp,landmarks,prior)
             } finally {
                 bmp.recycle()
             }
             if (fix == null) {
                 aligned = 0
                 executor.gamepadReset()
-                if (!jumpedToMondstadt && tick <= 2) {
+                if (allowRegionJump && !jumpedToMondstadt && tick <= 2) {
                     // Opened on a region outside the surface atlas (e.g. Snezhnaya / Nod-Krai / Fontaine / Natlan):
                     // press Y (Region Selector), clamp Left Stick to top-left cell (6x UP, 2x LEFT = 蒙德), then press B!
                     jumpedToMondstadt = true

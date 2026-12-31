@@ -11,6 +11,105 @@ class GatherRouteTest {
     private val nodes = GatherNode.parse("1,风车菊,500.5,390\n2,风车菊,503.75,390.5\n3,苹果,505,391")
     private fun temp() = Files.createTempFile("gather", ".csv").toFile().also { it.deleteOnExit() }
 
+    @Test fun gridScoreMatchesReferenceAcrossNegativeCellsAndMaterialBoundaries() {
+        val samples = listOf(-56.1f, -56f, -28f, -27.9f, -.1f, 0f, 28f, 28.01f, 56f).mapIndexed { i, x ->
+            GatherNode(i, if (i%2==0) "薄荷" else "甜甜花", NavPoint(x,-28f))
+        }
+        val scorer = GatherRouteScorer(teleportAnchors = listOf(NavPoint(-160f,-28f)), allowTeleport = true)
+        val buckets = GatherGrid(GatherRouteScorer.CLUSTER_RADIUS_UNITS, samples) { it.pos }
+        for (n in samples) {
+            fun score(index: GatherGrid<GatherNode>?) = scorer.score(NavPoint(1000f,0f),n,samples,
+                LocalObstacleMemory(),GatherRegionStats(),emptySet(),null,null,5000L,index)
+            val indexed = score(buckets)
+            assertEquals(score(null).totalCost, indexed.totalCost, .001f)
+            assertEquals(n.pos.x <= 0f, indexed.teleportAdjusted)
+        }
+    }
+
+    @Test fun overlappingVerticalMissesDeferButDoNotDeleteNearbyNodes() {
+        val cluster = GatherNode.parse("1,鸟蛋,0,0\n2,蘑菇,1,0\n3,薄荷,2,0\n4,甜甜花,35,0")
+        val r = GatherRoute(cluster,"*",temp(),0)
+        val pos = NavPoint(0f,0f)
+        assertEquals(1,r.next(pos)?.id)
+        r.finish(GatherResult.BLOCKED)
+        assertEquals(2,r.next(pos)?.id)
+        r.finish(GatherResult.EMPTY)
+        assertEquals(4,r.next(pos)?.id)
+        r.finish(GatherResult.RECEIPT)
+        assertEquals(3,r.next(pos)?.id)
+    }
+
+    @Test fun fallDamageRequiresRepeatReadingAndHonorsDisabledTeleportAndSingleRestoreLimit() {
+        val h = GatherHealth()
+        assertEquals(GatherHealth.Step.WAIT,h.observe(.026f,true,true))
+        assertEquals(GatherHealth.Step.WALK,h.observe(1f,true,true))
+        assertEquals(GatherHealth.Step.WAIT,h.observe(.026f,false,true))
+        assertEquals(GatherHealth.Step.WAIT,h.observe(.026f,true,true))
+        assertEquals(GatherHealth.Step.RESTORE,h.observe(.026f,true,true))
+        assertEquals(GatherHealth.Step.WALK,h.observe(1f,true,true))
+        assertEquals(GatherHealth.Step.WAIT,h.observe(.15f,true,true))
+        assertEquals(GatherHealth.Step.STOP,h.observe(.15f,true,true))
+        val localOnly = GatherHealth()
+        assertEquals(GatherHealth.Step.WAIT,localOnly.observe(.026f,true,false))
+        assertEquals(GatherHealth.Step.STOP,localOnly.observe(.026f,true,false))
+    }
+
+    @Test fun pilotStallRequestsControlledDescentAndRequiresTwoGroundFrames() {
+        val c = GatherClimbRecovery()
+        c.requestRetreat()
+        assertEquals(Action.DESCEND,c.step(start,4f,true,false,1f,.60f))
+        assertEquals(Action.WAIT,c.step(start,4f,false,false,1f,.60f))
+        assertEquals(Action.SKIP,c.step(start,4f,false,false,1f,.60f))
+        val exhausted = GatherClimbRecovery()
+        exhausted.requestRetreat()
+        assertEquals(Action.STOP,exhausted.step(start,4f,true,false,0f,.10f))
+    }
+
+    @Test fun aCloseMinimapFixCannotEstablishAnEmptyCliff() {
+        fun result(name: String, frames: Int): GatherResult {
+            val route = GatherRoute(listOf(GatherNode(61,name,start)), "*", temp(), 0)
+            route.next(start)
+            route.closeFrames = frames
+            return route.searchOutcome()
+        }
+        assertEquals(GatherResult.BLOCKED,result("琉璃袋",12))
+        assertEquals(GatherResult.BLOCKED,result("鸟蛋",5))
+        assertEquals(GatherResult.BLOCKED,result("薄荷",1))
+        assertEquals(GatherResult.EMPTY,result("薄荷",4))
+    }
+
+    @Test fun incidentalPickupsRespectRequestDistanceAndLedgerAndKeepOriginalGoal() {
+        val file = temp()
+        val r = GatherRoute(nodes,"*",file,0)
+        val original = requireNotNull(r.next(start))
+        assertEquals("风车菊",original.material)
+        assertNull(r.nearbyPickup("调查",start))
+        assertNull(r.nearbyPickup("苹果",NavPoint(600f,390f)))
+        val observed = requireNotNull(r.nearbyPickup("苹果",start))
+        r.redirectPickup(observed)
+        r.finish(GatherResult.RECEIPT)
+        assertEquals(1,r.receipts)
+        assertEquals(original,r.next(start))
+        assertNull(r.nearbyPickup("苹果",start))
+        assertTrue(file.readText().startsWith("3,"))
+        val filtered = GatherRoute(nodes,"风车菊",temp(),0)
+        filtered.next(start)
+        assertNull(filtered.nearbyPickup("苹果",start))
+    }
+
+    @Test fun wholeCatalogChoosesAgainAfterSettlingAndKeepsNearbyNodesDistinct() {
+        val all = GatherNode.parse(File("src/main/assets/map/gather_surface.csv").readText())
+        val route = GatherRoute(all,"*",temp(),0)
+        assertTrue(route.total > 18000)
+        val p = NavPoint(-8323f,-5451f)
+        val first = requireNotNull(route.next(p))
+        assertTrue(first.pos.distanceTo(p) < 240f)
+        route.finish(GatherResult.RECEIPT)
+        val next = requireNotNull(route.next(first.pos))
+        assertNotEquals(first.id,next.id)
+        assertTrue(first.pos.distanceTo(next.pos) < 40f)
+    }
+
     @Test fun onlyDescendAfterStationaryNearClimbAndVerifyLanding() {
         val r = GatherRoute(nodes, "*", temp(), 2)
         r.next(start)

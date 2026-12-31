@@ -271,7 +271,7 @@ class GenshinScreenStateClassifier {
         }
 
         // The single primogem receipt still expects touch even if a controller is attached.
-        if (!minimapPresent && cream(.278f,.306f) > .021f &&
+        if (!minimapPresent && cream(.278f,.306f) > .015f &&
             fracPixels(pixels,w,h,.458f,.542f,.36f,.482f,2) { r,g,b ->
                 r > 180 && r-b > 52 && g > 100
             } > .32f &&
@@ -282,8 +282,9 @@ class GenshinScreenStateClassifier {
                 minOf(r,g,b) > 190
             } > .50f &&
             fracPixels(pixels,w,h,.44f,.56f,.874f,.901f,2) { r,g,b ->
-                r > 164 && g > 155 && b > 136 && r >= b
-            } > .045f) {
+                // Night mode attenuates the "点击空白区域继续" prompt to pale grey.
+                r > 128 && g > 125 && b > 116 && r+9 >= b
+            } > .04f) {
             return ScreenStateSnapshot(GenshinScreenState.REWARD_POPUP, .94f,
                 GenshinControlMode.TOUCH_SCREEN, detail = "原石获得回执，点击空白区域继续")
         }
@@ -489,6 +490,23 @@ class GenshinScreenStateClassifier {
             (g > r + 8 && g > b + 15 && g in 90..195) ||
                 (b > r + 25 && g > r + 10 && b in 115..215) ||
                 (r in 165..225 && g in 148..208 && b in 105..165)
+        }
+        // On 16:10 the login sky and columns can match map terrain. Verify the five
+        // monochrome action icons and the bottom-center prompt before considering a map.
+        if (w.toFloat()/h in 1.57f..1.63f && mapBottomXboxBRed < .01f && mapBottomXboxAGreen < .01f) {
+            val icons = listOf(324,377,430,483,536).count { y ->
+                val top = (y-14)/600f
+                val bottom = (y+14)/600f
+                val light = fracPixels(pixels,w,h,.923f,.952f,top,bottom,2) { r,g,b -> minOf(r,g,b)>224 }
+                val dark = fracPixels(pixels,w,h,.923f,.952f,top,bottom,2) { r,g,b -> maxOf(r,g,b)<95 }
+                light > .38f && dark > .08f
+            }
+            val prompt = fracPixels(pixels,w,h,.469f,.531f,.925f,.951f,2) { r,g,b -> minOf(r,g,b)>215 }
+            if (icons >= 4 && prompt in .05f.. .65f) {
+                return ScreenStateSnapshot(state=GenshinScreenState.TITLE_OR_DOOR, confidence=.95f,
+                    controlMode=GenshinControlMode.UNKNOWN, detail="登录界面右侧图标及进入提示",
+                    classifyMs=(System.currentTimeMillis()-startMs).coerceAtLeast(0L))
+            }
         }
         if ((mapPalette > 0.24f && topRightResinBar > 0.24f) ||
             (mapPalette > 0.24f && mapBottomXboxBRed > 0.010f && mapBottomXboxAGreen > 0.010f) ||

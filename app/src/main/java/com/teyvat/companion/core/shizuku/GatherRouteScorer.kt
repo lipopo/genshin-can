@@ -15,6 +15,25 @@ internal data class RouteScoreBreakdown(
     val teleportAdjusted: Boolean
 )
 
+/** Buckets are as wide as the search radius. Always apply the exact distance test too. */
+internal class GatherGrid<T>(private val width: Float, items: List<T>, position: (T) -> NavPoint) {
+    private val cells = items.groupBy {
+        val p = position(it)
+        key(cell(p.x), cell(p.y))
+    }
+    private fun cell(x: Float) = kotlin.math.floor(x / width).toInt()
+    private fun key(x: Int, y: Int) = (x.toLong() shl 32) or (y.toLong() and 0xffffffffL)
+
+    inline fun nearby(p: NavPoint, visit: (T) -> Unit) {
+        val x = cell(p.x)
+        val y = cell(p.y)
+        for (i in x-1..x+1) for (j in y-1..y+1) {
+            val list = cells[key(i,j)] ?: continue
+            for (item in list) visit(item)
+        }
+    }
+}
+
 /**
  * P1-B dynamic value/cost global route scorer for [GatherRoute].
  *
@@ -31,6 +50,9 @@ internal class GatherRouteScorer(
     private val teleportAnchors: List<NavPoint> = emptyList(),
     private val allowTeleport: Boolean = false
 ) {
+    private val anchorGrid = if (allowTeleport && teleportAnchors.isNotEmpty())
+        GatherGrid(TELEPORT_ANCHOR_MAX_WALK, teleportAnchors) { it } else null
+
     fun score(
         pos: NavPoint,
         candidate: GatherNode,
@@ -40,16 +62,18 @@ internal class GatherRouteScorer(
         deferredMaterials: Set<String>,
         lastReceiptMaterial: String?,
         lastReceiptPos: NavPoint?,
-        nowMs: Long
+        nowMs: Long,
+        grid: GatherGrid<GatherNode>? = null,
+        deferArea: Boolean = false
     ): RouteScoreBreakdown {
         val directDist = pos.distanceTo(candidate.pos)
         var travelCost = directDist
         var teleportAdjusted = false
 
-        if (allowTeleport && teleportAnchors.isNotEmpty() && directDist > TELEPORT_CONSIDER_MIN_DIST) {
+        if (anchorGrid != null && directDist > TELEPORT_CONSIDER_MIN_DIST) {
             var bestAnchorDist = Float.MAX_VALUE
-            for (anchor in teleportAnchors) {
-                if (anchor.mapId != candidate.pos.mapId || anchor.layer != candidate.pos.layer) continue
+            anchorGrid.nearby(candidate.pos) { anchor ->
+                if (anchor.mapId != candidate.pos.mapId || anchor.layer != candidate.pos.layer) return@nearby
                 val d = anchor.distanceTo(candidate.pos)
                 if (d < bestAnchorDist) bestAnchorDist = d
             }
@@ -73,22 +97,20 @@ internal class GatherRouteScorer(
             clusterBonus -= 12f
         }
         var siblingWeight = 0f
-        for (other in pending) {
-            if (other.id == candidate.id) continue
-            val d = candidate.pos.distanceTo(other.pos)
-            if (d <= CLUSTER_RADIUS_UNITS) {
-                siblingWeight += if (other.material == candidate.material) 1.0f else 0.6f
-                if (siblingWeight >= MAX_CLUSTER_WEIGHT) {
-                    siblingWeight = MAX_CLUSTER_WEIGHT
-                    break
-                }
+        fun add(other: GatherNode) {
+            if (other.id != candidate.id && siblingWeight < MAX_CLUSTER_WEIGHT &&
+                candidate.pos.distanceTo(other.pos) <= CLUSTER_RADIUS_UNITS) {
+                siblingWeight = minOf(MAX_CLUSTER_WEIGHT,
+                    siblingWeight + if (other.material == candidate.material) 1f else .6f)
             }
         }
+        if (grid == null) pending.forEach(::add)
+        else grid.nearby(candidate.pos) { add(it) }
         clusterBonus -= siblingWeight * CLUSTER_BONUS_PER_SIBLING
 
         val obstaclePenalty = obstacles.routePenalty(pos, candidate.pos, nowMs)
         val statsAdjustment = stats.costAdjustment(candidate.pos, candidate.material)
-        val missPenalty = if (candidate.material in deferredMaterials) 75f else 0f
+        val missPenalty = if (deferArea || candidate.material in deferredMaterials) 75f else 0f
 
         val total = travelCost + terrainCost + clusterBonus + obstaclePenalty + statsAdjustment + missPenalty
         return RouteScoreBreakdown(
@@ -127,8 +149,8 @@ internal class GatherRouteScorer(
         const val CLUSTER_RADIUS_UNITS = 28f
         const val MAX_CLUSTER_WEIGHT = 4.0f
         const val CLUSTER_BONUS_PER_SIBLING = 5.5f
-        const val TELEPORT_CONSIDER_MIN_DIST = 220f
+        const val TELEPORT_CONSIDER_MIN_DIST = TeyvatNavigationPlanner.DEFAULT_TELEPORT_THRESHOLD_UNITS
         const val TELEPORT_ANCHOR_MAX_WALK = 160f
-        const val TELEPORT_EQUIVALENT_COST = 145f
+        const val TELEPORT_EQUIVALENT_COST = TeyvatNavigationPlanner.DEFAULT_TELEPORT_EQUIV_COST_UNITS
     }
 }

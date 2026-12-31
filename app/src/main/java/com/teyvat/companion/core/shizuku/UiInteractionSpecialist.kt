@@ -10,7 +10,6 @@ import kotlinx.coroutines.delay
  * - Death revive (`[B] 复苏`) & accidental menu/popup dismissal
  * - Automatic Touch -> Xbox Controller mode switching (`派蒙菜单 → 设置 → 控制 → 手柄`)
  * - Opportunistic `[X]` Auto-Loot / Chest / Statue / NPC interaction
- * - Adventurer Handbook daily reward check (`冒险之证`)
  *
  * Calibrated for Genshin Impact CN Android Xbox Controller layout:
  * - In UI dialogs: `BTN_B` = Confirm / Claim, `BTN_A` = Cancel / Back
@@ -325,48 +324,6 @@ class UiInteractionSpecialist(
             delay(160L)
         }
         return "触发自动拾取 / 交互 [X] ×$burstCount"
-    }
-
-    /**
-     * Opens the Adventurer Handbook (`冒险之证`), attempts to claim available Daily Commission /
-     * Encounter Points rewards, then cleanly returns to Open World.
-     */
-    suspend fun tryClaimAdventurerHandbookDaily(
-        gamepadConnected: Boolean,
-        onProgress: (String) -> Unit = {}
-    ): String {
-        onProgress("打开「冒险之证」检查每日委托与历练点奖励")
-        if (gamepadConnected) {
-            // Hold LB + D-pad UP opens Adventurer Handbook shortcut wheel in Xbox controller mode
-            executor.gamepadSetState(
-                dpad = UhidVirtualGamepad.DPAD_UP,
-                buttonsMask = UhidVirtualGamepad.BTN_LB
-            )
-            delay(260L)
-            executor.gamepadReset()
-        } else {
-            // Top-right book icon
-            tapScreenRatio(0.855f, 0.055f)
-        }
-        delay(1200L)
-        // Switch to Commission (`委托`) tab via RB/R-bumper or tap
-        if (gamepadConnected) {
-            tapGamepadButton(UhidVirtualGamepad.BTN_RB, holdMs = 120L)
-            delay(650L)
-            // Attempt to claim encounter point / commission reward via X / B
-            tapGamepadButton(UhidVirtualGamepad.BTN_X, holdMs = 140L)
-            delay(500L)
-            tapGamepadButton(UhidVirtualGamepad.BTN_B, holdMs = 140L)
-            delay(500L)
-            // Exit Handbook back to Open World
-            tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
-            delay(550L)
-            tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
-        } else {
-            tapScreenRatio(0.945f, 0.065f)
-        }
-        delay(700L)
-        return "完成「冒险之证」每日历练点巡检"
     }
 
     suspend fun tapGamepadButton(buttonMask: Int, holdMs: Long = 120L) {

@@ -276,17 +276,28 @@ class ShizukuManager(private val context: Context) : ShizukuExecutor {
             if (recheck != null && runCatching { recheck.asBinder().pingBinder() }.getOrDefault(false)) {
                 return@withLock recheck
             }
-            val deferred = CompletableDeferred<IShizukuShellService?>()
-            pendingConnection = deferred
-            val bindOk = runCatching {
-                Shizuku.bindUserService(userServiceArgs, serviceConnection)
-                true
-            }.getOrDefault(false)
-            if (!bindOk) {
-                pendingConnection = null
-                return@withLock null
+            // A package update can leave a service record with no live binder. Recreate only
+            // our own non-daemon service, once, without restarting the device-wide server.
+            repeat(2) { attempt ->
+                val deferred = CompletableDeferred<IShizukuShellService?>()
+                pendingConnection = deferred
+                val service = try {
+                    if (runCatching { Shizuku.bindUserService(userServiceArgs, serviceConnection) }.isFailure)
+                        return@withLock null
+                    withTimeoutOrNull(4_000L) { deferred.await() }
+                } finally {
+                    if (pendingConnection === deferred) pendingConnection = null
+                }
+                val live = service ?: boundService
+                if (live != null && runCatching { live.asBinder().pingBinder() }.getOrDefault(false))
+                    return@withLock live
+                if (attempt == 0) {
+                    android.util.Log.w("TeyvatBrain", "shizuku_rebind: 服务绑定超时，重建本应用连接")
+                    runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+                    kotlinx.coroutines.delay(300)
+                }
             }
-            withTimeoutOrNull(8_000L) { deferred.await() }
+            null
         }
     }
 

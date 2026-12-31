@@ -221,7 +221,7 @@ fun ShizukuAutomationDialog(
                     AutomationSectionCard(
                         icon = Icons.Default.Layers,
                         title = "0. 游戏悬浮球 · 分层决策大脑 & 权限申请",
-                        subtitle = "无需切出原神！在游戏画面上方直接展开悬浮球，一键启动「全自动日常流（领空月/切手柄/巡检/跑图/遇怪自动战斗/自动拾取）」或随时急停。所需权限：悬浮窗（SYSTEM_ALERT_WINDOW）+ 前台通知。"
+                        subtitle = "进入原神中文手柄界面后，展开悬浮球，点「一键日常」核对每日委托和奖励。跑图、战斗和采集可分别启动。可随时急停。请开启悬浮窗与前台通知权限。"
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -320,7 +320,7 @@ fun ShizukuAutomationDialog(
                                 enabled = shizukuStatus.isReady && !brainSnap.running,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("一键日常流")
+                                Text("一键日常")
                             }
                             OutlinedButton(
                                 onClick = { brain.startMission(AgentMissionType.SWITCH_TO_GAMEPAD) },

@@ -22,6 +22,8 @@ internal class GatherClimbRecovery {
     private var still = 0
     private var xyStill = 0
     private var pulses = 0
+    private var pilotStalled = false
+    fun requestRetreat() { pilotStalled = true }
     private var settleFrames = 0
     private var grounded = 0
     var stopped = false
@@ -34,14 +36,14 @@ internal class GatherClimbRecovery {
             anchor = null
             still = 0
             xyStill = 0
-            if (otherPosture || pulses == 0) {
+            if (otherPosture || (pulses == 0 && !pilotStalled)) {
                 grounded = 0
                 return Action.PASS
             }
             return if (++grounded >= 2) Action.SKIP else Action.WAIT
         }
         grounded = 0
-        if (pulses == 0) {
+        if (pulses == 0 && !pilotStalled) {
             // Early safe descent: if climbing stamina drops into [0.16, 0.28], descend onto safe
             // ground BEFORE OverlandPilot hits its hard low-stamina cutoff and aborts the whole run.
             if (stamina in .16f.. .28f) {
@@ -124,6 +126,32 @@ internal class GatherThreat {
     }
 }
 
+/** Only out-of-combat traversal can arm this. A hidden party HUD never authorizes a teleport. */
+internal class GatherHealth {
+    enum class Step { WALK, WAIT, RESTORE, STOP }
+    private var consecutive = 0
+    private var restored = false
+    private var uncertain = 0
+
+    fun observe(hp: Float, reliable: Boolean, allowTeleport: Boolean): Step {
+        if (!hp.isFinite() || hp !in 0f..1f || !reliable) {
+            consecutive = 0
+            if (hp in .30f..1f) { uncertain = 0; return Step.WALK }
+            return if (++uncertain >= 5) Step.STOP else Step.WAIT
+        }
+        uncertain = 0
+        if (hp >= .30f) {
+            consecutive = 0
+            return Step.WALK
+        }
+        if (++consecutive < 2) return Step.WAIT
+        if (!allowTeleport || restored || hp <= 0f) return Step.STOP
+        restored = true
+        consecutive = 0
+        return Step.RESTORE
+    }
+}
+
 /** Each node has its own identity. Nearby plants can share both a minimap pixel and a label. */
 internal class GatherRoute(
     nodes: List<GatherNode>, request: String, private val ledger: File,
@@ -167,6 +195,8 @@ internal class GatherRoute(
     var flankAttempts = 0
     var lastScoreBreakdown: RouteScoreBreakdown? = null
         private set
+    private var lastMiss: NavPoint? = null
+    private var deferredArea: NavPoint? = null
     private var lastReceiptMaterial: String? = null
     private var lastReceiptPos: NavPoint? = null
     var climb = GatherClimbRecovery()
@@ -256,6 +286,8 @@ internal class GatherRoute(
         current?.let { return it }
         if (maxStops > 0 && visited >= maxStops) return null
         val penalty = localMisses.filterValues { misses -> misses.count { pos.distanceTo(it) <= 100f } >= 2 }.keys
+        val area = deferredArea
+        val grid = GatherGrid(GatherRouteScorer.CLUSTER_RADIUS_UNITS, pending) { it.pos }
         var bestIdx = -1
         var bestScore: RouteScoreBreakdown? = null
         for (i in pending.indices) {
@@ -269,7 +301,9 @@ internal class GatherRoute(
                 deferredMaterials = penalty,
                 lastReceiptMaterial = lastReceiptMaterial,
                 lastReceiptPos = lastReceiptPos,
-                nowMs = nowMs
+                nowMs = nowMs,
+                grid = grid,
+                deferArea = area != null && candidate.pos.distanceTo(area) < 18f
             )
             if (bestScore == null || score.totalCost < bestScore.totalCost) {
                 bestScore = score
@@ -301,12 +335,39 @@ internal class GatherRoute(
         return chosen
     }
 
+    // Opportunistic pickups are limited to requested, unvisited plants inside the GPS error
+    // circle. Never turn fuzzy OCR or an interaction outside the catalogue into an X press.
+    fun nearbyPickup(label: String, pos: NavPoint): GatherNode? {
+        val text = GatherEvidence.normalize(label)
+        if (text.length < 2 || GatherEvidence.isForbiddenPrompt(text) || current == null ||
+            pendingAt >= 0 || current?.material == text) return null
+        return pending.asSequence().filter { it.material == text && it.pos.distanceTo(pos) <= 9f }
+            .minByOrNull { it.pos.distanceTo(pos) }
+    }
+
+    fun redirectPickup(node: GatherNode) {
+        val planned = checkNotNull(current)
+        check(pendingAt < 0 && pending.remove(node))
+        pending.add(planned)
+        current = node
+        tracker.reset(node)
+        flankGoal = null
+    }
+
     fun finish(result: GatherResult, now: Long = System.currentTimeMillis()) {
         val node = checkNotNull(current)
         tracker.recordInteractionResult(result)
         ledger.parentFile?.mkdirs()
         ledger.appendText("${node.id},$now,$result\n")
         stats.record(node.pos, node.material, result, now)
+        if (result == GatherResult.BLOCKED || result == GatherResult.EMPTY) {
+            // Different materials can share a minimap pixel but sit on different levels.
+            if ((lastMiss?.distanceTo(node.pos) ?: Float.MAX_VALUE) <= 10f) deferredArea = node.pos
+            lastMiss = node.pos
+        } else {
+            lastMiss = null
+            deferredArea = null
+        }
         if (result == GatherResult.RECEIPT) {
             receipts++
             localMisses.remove(node.material)
@@ -316,6 +377,14 @@ internal class GatherRoute(
         visited++
         current = null
         flankGoal = null
+    }
+
+    /** A map coordinate supplies no evidence of height or which side of a cliff was searched. */
+    fun searchOutcome(): GatherResult {
+        val node = checkNotNull(current)
+        if (closeFrames < 2 || VisualTargetTracker.isWallCapableMaterial(node.material) ||
+            node.material == "鸟蛋") return GatherResult.BLOCKED
+        return GatherResult.EMPTY
     }
 
     fun summary() = "本轮巡查 ${visited} 点，获得提示 ${receipts} 次，待巡 ${pending.size} 点"

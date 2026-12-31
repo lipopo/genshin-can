@@ -93,10 +93,13 @@ internal class OverlandPilot(private val model: StallModel?) {
     private var rejectScanEpisodes = 0
     private var rejectScanAnchor: NavPoint? = null
     private var rejectScanSide = -1f
+    var climbStalled = false
+        private set
     var stopReason = "自主徒步已停止"
         private set
 
     fun resetAfterTeleport() {
+        climbStalled = false
         watch.reset()
         escapeSteps = 0
         dryPos = null
@@ -202,6 +205,7 @@ internal class OverlandPilot(private val model: StallModel?) {
             // Never order a blind drop from height.
             if (f.staminaRatio < .16f) return stop("攀爬体力过低，停止继续爬升")
             if (watch.attempts >= 2 || climbStagnantTicks >= 30) {
+                climbStalled = true
                 return stop("攀爬受阻无进展，停止继续消耗体力")
             }
             return if (state == ProgressWatch.State.ESCAPE)

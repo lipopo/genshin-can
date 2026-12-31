@@ -48,6 +48,9 @@ internal class GatherRuntime(
     val route: GatherRoute, private val pad: ShizukuExecutor, private val log: (String) -> Unit
 ) : AutoCloseable {
     private val reader = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    private var incidental: GatherNode? = null
+    private var incidentalFrame = -1
+    private var crestFrames = 0
     private var glintPixels = IntArray(0)
     private val background = ClimbBackground()
     override fun close() = reader.close()
@@ -110,7 +113,24 @@ internal class GatherRuntime(
             finish(GatherResult.BLOCKED)
             return true
         }
+        if (route.routeTicks == 1) incidental = null
         val otherPosture = f.isSwimming || f.isDiving || f.isAirborne || f.isGliding
+        // Do not carry a long uphill pulse across a narrow cliff edge.
+        if (f.isClimbing && !otherPosture) crestFrames = 2
+        if (crestFrames > 0 && !otherPosture && !f.isClimbing) {
+            pad.gamepadReset()
+            route.lastSeen = 0
+            if (f.lowerDropoffRisk >= .30f || f.v8.cnnDropoffRisk >= .40f) {
+                log("gather_crest unsafe id=${node.id} d=$distance")
+                route.obstacles.recordObstacle(pos,node.pos,"CREST_DROPOFF",wasClimbing=true)
+                finish(GatherResult.BLOCKED)
+                crestFrames = 0
+                return true
+            }
+            crestFrames--
+            delay(300L)
+            return true
+        }
         if (route.routeTicks == 1 || !f.isClimbing || otherPosture) background.reset()
         val changed = if (f.isClimbing && !otherPosture)
             background.changedFraction(b) else 1f
@@ -141,7 +161,7 @@ internal class GatherRuntime(
             return true
         }
         // Safe wall-climbing pickup: wall-attached materials (e.g., 慕风蘑菇) can only be picked while climbing.
-        // Strictly require verified selected-row OCR match for 2 frames, safe stamina >= 22%, and close distance <= 13u.
+        // Short names require two matching frames. All climbing pickups need stamina >= 22% and range <= 13u.
         if (f.isClimbing && !otherPosture && distance <= 13f && f.staminaRatio >= .22f) {
             val climbRow = GatherPrompt.selectedRow(b)
             if (climbRow != null) {
@@ -171,13 +191,50 @@ internal class GatherRuntime(
             route.lastSeen = 0
             return false
         }
+        val row = if (!f.isClimbing && !otherPosture && ncc >= .44f) GatherPrompt.selectedRow(b) else null
+        var label = ""
+        if (row != null) {
+            val left = .5f + .186f*b.height/b.width
+            label = read(b, left, row-.027f, .239f*b.height/b.width, .056f).joinToString("")
+            if (label.isBlank()) {
+                // Short rows can get lost against foliage. Retry with more vertical padding.
+                label = read(b, left, row-.036f, .182f*b.height/b.width, .072f).joinToString("")
+            }
+            if (label.isNotBlank()) log("gather_prompt=$label want=$item d=${distance.toInt()} y=$row")
+            val extra = if (ncc >= .60f) route.nearbyPickup(label,pos) else null
+            if (extra != null) {
+                pad.gamepadReset()
+                route.lastSeen = 0
+                val repeated = incidental == extra && incidentalFrame + 1 == route.routeTicks
+                incidental = extra
+                incidentalFrame = route.routeTicks
+                if (!repeated) {
+                    route.beforeCount = GatherEvidence.pickedCount(obtained(b),extra.material)
+                    delay(100L)
+                    return true
+                }
+                if (System.nanoTime()/1_000_000L-now > 750L) return true
+                check(pad.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_X))
+                try {
+                    route.redirectPickup(extra)
+                    route.pendingAt = System.nanoTime()/1_000_000L
+                    route.presses++
+                    log("gather_press id=${extra.id} item=${extra.material} enroute=${node.id}")
+                    delay(100L)
+                } finally { pad.gamepadReset() }
+                delay(300L)
+                return true
+            }
+        }
+        incidental = null
         if (distance > 19f || f.isClimbing || otherPosture) {
             route.lastSeen = 0
             route.tracker.updatePhase(distance, f.isClimbing, false, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
             return false
         }
         // Check detour BEFORE consuming near-search ticks so obstacle detours don't starve close search.
-        if (route.needDetour(distance)) {
+        val selectedTarget = row != null && distance <= 13f && GatherEvidence.selected(label,item)
+        if (!selectedTarget && route.needDetour(distance)) {
             if (route.flankGoal == null) {
                 val wallNow = System.currentTimeMillis()
                 route.obstacles.recordObstacle(pos, node.pos, "DETOUR_STALL", wasClimbing = false, nowMs = wallNow)
@@ -187,38 +244,31 @@ internal class GatherRuntime(
             return false
         }
         pad.gamepadReset()
-        if (++route.searchTicks > 28) {
-            finish(if (route.closeFrames > 0) GatherResult.EMPTY else GatherResult.BLOCKED)
+        if (++route.searchTicks > 28 && !selectedTarget) {
+            finish(route.searchOutcome())
             return true
         }
         if (route.searchTicks % 4 == 1) {
             val st = route.tracker.currentState
             log("gather_probe d=$distance ncc=$ncc heading=${f.headingObserved} phase=${st?.phase ?: "NEAR"} att=${st?.attachmentType ?: "UNKNOWN"} risk=${f.lowerDropoffRisk}/${f.v7.cnnWaterAheadRisk}/${f.v8.cnnDropoffRisk} age=${System.nanoTime()/1_000_000L-now}")
         }
-        val row = GatherPrompt.selectedRow(b)
-        if (row != null && distance <= 13f) {
-            // farmer-pad at 960x600: the mint icon extends to x=586, text starts at x=598.
-            val left = .5f + .186f*b.height/b.width
-            val label = read(b, left, row-.027f, .239f*b.height/b.width, .056f).joinToString("")
-            log("gather_prompt=$label want=$item d=${distance.toInt()}")
-            if (GatherEvidence.selected(label, item)) {
-                route.tracker.updatePhase(distance, false, true, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
-                val requiredReads = if (item.length >= 3) 1 else 2
-                if (++route.lastSeen < requiredReads) {
-                    route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
-                    delay(100L)
-                    return true
-                }
-                if (requiredReads == 1) route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
-                if (System.nanoTime()/1_000_000L - now > 750L) return true
-                check(pad.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_X))
-                route.pendingAt = System.nanoTime()/1_000_000L
-                route.presses++
-                log("gather_press id=${node.id} item=$item")
-                try { delay(100L) } finally { pad.gamepadReset() }
-                delay(300L)
+        if (selectedTarget) {
+            route.tracker.updatePhase(distance, false, true, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
+            val requiredReads = if (item.length >= 3) 1 else 2
+            if (++route.lastSeen < requiredReads) {
+                route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
+                delay(100L)
                 return true
             }
+            if (requiredReads == 1) route.beforeCount = GatherEvidence.pickedCount(obtained(b), item)
+            if (System.nanoTime()/1_000_000L - now > 750L) return true
+            check(pad.gamepadSetState(buttonsMask = UhidVirtualGamepad.BTN_X))
+            route.pendingAt = System.nanoTime()/1_000_000L
+            route.presses++
+            log("gather_press id=${node.id} item=$item")
+            try { delay(100L) } finally { pad.gamepadReset() }
+            delay(300L)
+            return true
         }
         // Overshoot recovery: if we JUST read a matching target prompt on the previous frame
         // (lastSeen == 1) and deceleration momentum carried us half a step past it (row == null),
@@ -273,11 +323,12 @@ internal class GatherRuntime(
         val goal = route.flankGoal ?: route.searchGoal(distance)
         val step = goal.distanceTo(pos)
         val rel = atan2((goal.y-pos.y).toDouble(), (goal.x-pos.x).toDouble()) - heading
-        val speed = if (step < 7f) .72f else .92f
+        val cautious = f.lowerDropoffRisk >= .10f || f.v8.cnnDropoffRisk >= .20f
+        val speed = if (cautious) .50f else if (step < 7f) .72f else .92f
         if (System.nanoTime()/1_000_000L - now < 750L) {
             check(pad.gamepadSetState(lx = speed*sin(rel).toFloat(), ly = -speed*cos(rel).toFloat()))
             try {
-                delay((step*36).toLong().coerceIn(175L,460L))
+                delay(if (cautious) 150L else (step*36).toLong().coerceIn(175L,460L))
             } finally { pad.gamepadReset() }
         }
         delay(190L)
