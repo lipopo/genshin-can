@@ -24,6 +24,11 @@ SOURCES = (
     "train_waypoint.py",
     "train_combat_policy.py",
     "combat_schema.py",
+    "validate_gather_spatial_dataset.py",
+    "build_gather_temporal_dataset.py",
+    "export_gather_spatial_android.py",
+    "train_gather_spatial_model.py",
+    "evaluate_gather_spatial_model.py",
 )
 
 
@@ -225,6 +230,22 @@ def package(args, path: Path) -> None:
                 raise ValueError("Combat dataset needs >= 8 valid rows across >= 2 sessions")
             archive.write(combat_path, "combat.jsonl")
             print(json.dumps({"combat_bundle": {"rows": valid, "sessions": len(sessions)}}, ensure_ascii=False))
+        if getattr(args, "spatial_gather", None):
+            from validate_gather_spatial_dataset import validate_spatial_jsonl
+            rep = validate_spatial_jsonl(args.spatial_gather)
+            if not rep["is_clean"]:
+                raise ValueError(f"Spatial gather dataset failed validation: {rep['errors_preview']}")
+            sessions = {str(r["session"]) for r in rep["rows"]}
+            if len(rep["rows"]) < 8 or len(sessions) < 2:
+                raise ValueError("Spatial gather dataset needs >= 8 valid rows across >= 2 sessions")
+            archive.write(args.spatial_gather, "spatial_gather.jsonl")
+            print(json.dumps({
+                "spatial_gather_bundle": {
+                    "rows": rep["valid_rows"],
+                    "sessions": len(sessions),
+                    "metric_stand_eligible": rep["metric_stand_eligible"],
+                }
+            }, ensure_ascii=False))
         if args.backbone:
             archive.write(args.backbone, "backbone.pt")
         if args.resume:
@@ -236,6 +257,30 @@ def command(args):
         folder = f"touch_hud_{args.seed}"
         return (["train_hud_probe.py", "--data", "hud.npz", "--out-dir", f"out/{folder}",
                  "--epochs", str(args.epochs), "--seed", str(args.seed)], folder, ["latest.pt", "metrics.json"])
+    if getattr(args, "spatial_gather", None):
+        sp_abl = getattr(args, "spatial_ablation", "full")
+        folder = f"spatial_v1_{sp_abl}_{args.seed}"
+        params = [
+            "train_gather_spatial_model.py",
+            "--data", "spatial_gather.jsonl",
+            "--out-dir", f"out/{folder}",
+            "--ablation", sp_abl,
+            "--epochs", str(args.epochs),
+            "--batch-size", str(args.batch_size or 32),
+            "--seed", str(args.seed),
+        ]
+        if args.resume:
+            params += ["--resume", "resume.pt"]
+        files = [
+            "latest.pt",
+            "best.pt",
+            "metrics.json",
+            "jev_spatial_gather_v1.json",
+            "jev_spatial_gather_v1_fp16.json",
+            "jev_spatial_gather_v1_int8.json",
+            "spatial_gather_parity.json",
+        ]
+        return params, folder, files
     is_combat = bool(getattr(args, "combat_data", None))
     is_waypoint = bool(args.waypoint_labels or args.demo == "waypoint")
     is_vision = bool(args.manifest or args.demo == "vision")
@@ -341,7 +386,9 @@ def main():
     inputs.add_argument("--manifest", type=Path, help="V5 12D visual traversability manifest JSONL")
     inputs.add_argument("--waypoint-labels", type=Path, help="V5 2D visual waypoint labels JSONL")
     inputs.add_argument("--combat-data", type=Path, help="combat_v1 (20D) or combat_v2 (64D) replay JSONL for JevCombatPolicy")
+    inputs.add_argument("--spatial-gather", type=Path, help="Schema v1 3D spatial gather JSONL for JevSpatialGatherV1Net")
     inputs.add_argument("--demo", choices=("policy", "vision", "waypoint"))
+    parser.add_argument("--spatial-ablation", choices=("full", "single_frame", "no_roi", "no_kinematic"), default="full")
     parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
     parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")
     parser.add_argument("--group-by", choices=("session", "route"), default="session")
