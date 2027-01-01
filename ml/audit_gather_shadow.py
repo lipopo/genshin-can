@@ -50,6 +50,25 @@ def audit_logs(lines):
     return report
 
 
+def ground_corridor_evidence(rows, radius):
+    """Necessary, not sufficient, conditions. Motion covariance may further reduce clearance."""
+    if not math.isfinite(radius) or radius <= 0:
+        raise ValueError("invalid player collision radius")
+    ground = [r for r in rows if not r.get("prompt") and not r.get("pressedX")
+              and r.get("neighbors") == 1 and r.get("nodeId") is not None
+              and r.get("surface") == "GROUND" and r.get("height") == "SAME_LEVEL"
+              and r.get("visibility") in ("VISIBLE", "PARTIAL_OCCLUDED")
+              and r.get("posture") == "GROUNDED"]
+    metric = [r for r in ground if r.get("scaleSource") in METRIC_SCALES
+              and r.get("proposedStandXY") is not None]
+    corridors = [r for r in metric if r.get("clearLength", 0) > .4 and r.get("halfWidth", 0) > .45]
+    measured = [r for r in corridors if r.get("error95") is not None]
+    return dict(visible_ground=len(ground), metric_stand_candidates=len(metric),
+                nonempty_corridors=len(corridors), missing_error=len(corridors) - len(measured),
+                too_narrow_even_before_motion_error=sum(
+                    r["halfWidth"] - radius <= r["error95"] + .10 for r in measured))
+
+
 def audit(rows):
     frames = [r for r in rows if r.get("action", {}).get("mode") == "SPATIAL_SHADOW"]
     runs = set()
@@ -95,9 +114,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("replay", type=Path)
     parser.add_argument("--log", type=Path, action="append", help="One TeyvatBrain log per run")
+    parser.add_argument("--motion-calibration", type=Path, help="Calibration JSON used by the device")
     args = parser.parse_args()
     report = validate_spatial_jsonl(args.replay)
     result = audit(report["rows"])
+    if args.motion_calibration:
+        calibration = json.loads(args.motion_calibration.read_text(encoding="utf-8"))
+        result["corridors"] = ground_corridor_evidence(
+            [r for r in report["rows"] if r.get("action", {}).get("mode") == "SPATIAL_SHADOW"],
+            float(calibration["playerCollisionRadiusUnits"]))
     if args.log:
         result["scheduler"] = audit_logs(line for path in args.log
                                          for line in path.read_text(encoding="utf-8").splitlines())

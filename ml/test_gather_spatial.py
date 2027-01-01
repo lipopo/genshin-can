@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 import annotate_gather_depth
-from audit_gather_shadow import audit, audit_logs
+from audit_gather_shadow import audit, audit_logs, ground_corridor_evidence
 import calibrate_gather_motion
 import colab_job
 from build_gather_temporal_dataset import build_temporal_records, stand_counts, training_splits
@@ -88,6 +88,15 @@ class GatherSpatialPipelineTests(unittest.TestCase):
         self.assertEqual(4, report["refined"]["p95"])
         with self.assertRaises(ValueError):
             audit_logs([lines[0].replace("0.9", "NaN")])
+
+    def test_corridor_evidence_excludes_receipts_and_includes_collision_radius(self):
+        row = _sample_row("a", 1, 1, 10, 20, neighbors=1, proposedStandXY=[4, 1],
+                          halfWidth=1.75, error95=1.35)
+        values = ground_corridor_evidence([row, dict(row, prompt=True), dict(row, halfWidth=2.5),
+                                           dict(row, clearLength=0), dict(row, neighbors=2)], .65)
+        self.assertEqual(3, values["metric_stand_candidates"])
+        self.assertEqual(2, values["nonempty_corridors"])
+        self.assertEqual(1, values["too_narrow_even_before_motion_error"])
 
     def test_shadow_audit_requires_real_proposals_and_exposes_missing_coverage(self):
         self.assertEqual(audit_logs(["gather_shadow frame=2 id=null reason=TTL_EXPIRED dt=0",
