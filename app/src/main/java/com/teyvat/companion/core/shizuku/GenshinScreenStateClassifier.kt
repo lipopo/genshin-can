@@ -252,9 +252,14 @@ class GenshinScreenStateClassifier {
         fun cream(y0: Float, y1: Float) = fracPixels(pixels,w,h,.381f,.619f,y0,y1,2) { r,g,b ->
             r > 202 && g > 195 && b > 167 && r >= b
         }
+        // The right wing shifts from blue to pink, and the day counter can
+        // be much dimmer than the main text. OCR still gates the action.
         val silverMoon = !minimapPresent && welkinMoonBlue > .26f &&
-            moonWing(.405f,.438f) > .35f && moonWing(.562f,.595f) > .35f &&
-            cream(.778f,.815f) > .07f && cream(.828f,.857f) > .014f &&
+            moonWing(.405f,.438f) > .35f && moonWing(.562f,.595f) > .20f &&
+            cream(.778f,.815f) > .055f &&
+            fracPixels(pixels,w,h,.461f,.539f,.828f,.857f,1) { r,g,b ->
+                r > 162 && g > 150 && b > 110 && r >= b
+            } > .035f &&
             fracPixels(pixels,w,h,.448f,.552f,.61f,.69f,3) { r,g,b ->
                 b >= 100 && b-r > 30 && b-g > 18
             } > .22f
@@ -516,7 +521,12 @@ class GenshinScreenStateClassifier {
                     classifyMs=(System.currentTimeMillis()-startMs).coerceAtLeast(0L))
             }
         }
-        if (hasMapReticleAndLayerSelector(pixels, w, h) ||
+        // Luhua's ochre terrain can fall just below the generic palette cutoff.
+        // Require three independent drawer cues before accepting the narrower case.
+        val anchorDrawer = leftMapPalette > .20f && rightDrawerParchment > .65f &&
+            rightDrawerHeaderDark > .65f &&
+            ScriptedMapTeleporter.hasTeleportHeaderIcon(w, h) { x, y -> pixels[y * w + x] }
+        if (anchorDrawer || hasMapReticleAndLayerSelector(pixels, w, h) ||
             (mapPalette > 0.24f && topRightResinBar > 0.24f) ||
             (mapPalette > 0.24f && mapBottomXboxBRed > 0.010f && mapBottomXboxAGreen > 0.010f) ||
             (rightDrawerParchment > 0.26f && leftMapPalette > 0.26f) ||

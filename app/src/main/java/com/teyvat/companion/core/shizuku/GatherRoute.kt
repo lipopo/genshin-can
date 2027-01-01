@@ -408,6 +408,11 @@ internal class GatherRoute(
 
 /** X is allowed only on a read-back of the selected row. Never treat a vanished prompt as loot. */
 internal object GatherEvidence {
+    // After switching back from the overlay, a single bright gameplay frame
+    // can look like the title. Re-read without clicking through a real login.
+    fun retryEntryFrame(state: GenshinScreenState, attempt: Int) =
+        attempt in 1..3 && (state == GenshinScreenState.UNKNOWN || state == GenshinScreenState.TITLE_OR_DOOR)
+
     fun canWaitAtEntry(state: GenshinScreenState) =
         state == GenshinScreenState.LOADING_SCREEN || state == GenshinScreenState.RECONNECTING_SERVER
 

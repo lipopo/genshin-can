@@ -11,6 +11,27 @@ import com.teyvat.companion.core.agent.MissionOutcome
 import kotlinx.coroutines.delay
 import java.util.concurrent.TimeUnit
 
+internal fun matchesWelkinLines(title: String, days: String, moonGraphic: Boolean = false): Boolean {
+    if (listOf("购买", "续费", "支付", "充值", "价格", "￥", "¥").any { it in title || it in days }) return false
+    val dayText = days.replace('I', '1').replace('l', '1').replace('O', '0')
+    if ("领取今日空月祝福奖励" in title && Regex("剩余[0-9]{1,3}天").matches(dayText)) return true
+    // A partial OCR result is usable only with the independently detected
+    // moon, crest and two text bands. Never apply it to a map or a cutscene.
+    if (!moonGraphic || title.length !in 9..15 || dayText.length !in 4..6 ||
+        !dayText.any { it in '0'..'9' } || dayText.count { it in "剩余天" } < 2) return false
+    val expected = "点击领取今日空月祝福奖励"
+    var next = 0
+    var matched = 0
+    for (c in title) {
+        val i = expected.indexOf(c, next)
+        if (i < 0) continue
+        matched++
+        next = i + 1
+    }
+    return matched >= 9 && ("领取" in title || "点击" in title && "奖励" in title) &&
+        ("空月" in title || "祝福" in title)
+}
+
 internal class DailyHandbook(
     private val pad: ShizukuExecutor,
     private val classifier: GenshinScreenStateClassifier,
@@ -34,13 +55,26 @@ internal class DailyHandbook(
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     }
 
-    suspend fun hasWelkinPrompt(): Boolean {
+    suspend fun hasWelkinPrompt(moonGraphic: Boolean = false): Boolean {
         val b = frame() ?: return false
-        val rows = try { labels(b) } finally { b.recycle() }
-        return rows.any { it.x in 410..550 && it.y in 464..492 &&
-            "领取今日空月祝福奖励" in it.name } && rows.any {
-            it.x in 431..529 && it.y in 494..519 && "剩余" in it.name && "天" in it.name
-        }
+        val sameScreen = moonGraphic && classifier.classify(b, true).state == GenshinScreenState.WELKIN_MOON
+        // Only read the two centered lines, never the UID or the chat area.
+        val crop = try {
+            Bitmap.createBitmap(b, b.width * 32 / 100, b.height * 75 / 100,
+                b.width * 36 / 100, b.height * 14 / 100)
+        } finally { b.recycle() }
+        val large = try {
+            Bitmap.createScaledBitmap(crop, crop.width * 2, crop.height * 2, true)
+        } finally { crop.recycle() }
+        val rows = try { labels(large) } finally { large.recycle() }
+        fun line(range: IntRange) = rows.filter { it.y in range && it.x in 45..915 }
+            .sortedBy { it.x }.joinToString("") { it.name }
+        val title = line(92..291)
+        val days = line(312..484)
+        val verified = matchesWelkinLines(title, days, sameScreen)
+        log("welkin_ocr titleHits=${title.count { it in "点击领取今日空月祝福奖励" }} " +
+            "dayHits=${days.count { it in "剩余天" }} graphic=$sameScreen verified=$verified")
+        return verified
     }
 
     private suspend fun push(key: Int = 0, x: Float = 0f, y: Float = 0f) {

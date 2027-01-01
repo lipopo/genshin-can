@@ -15,8 +15,18 @@ data class MinimapFix(
     val pos: NavPoint,
     val ncc: Float,
     val sampleCount: Int,
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    /** Optional shadow measurement. Never replaces the authoritative grid fix. */
+    val shadowPeak: NavPoint? = null
 )
+
+/** Vertex of the parabola through three NCC scores, in atlas pixels. */
+internal fun nccPeakOffset(left: Float, center: Float, right: Float): Float? {
+    if (center !in .75f..1.001f || left !in -.999f..center || right !in -.999f..center) return null
+    val curvature = (center - left) + (center - right)
+    if (curvature < .01f) return null
+    return ((right - left) / (2f * curvature)).coerceIn(-.5f, .5f)
+}
 
 /**
  * Pure-Kotlin real-time top-left Minimap Template / NCC Similarity Localizer.
@@ -64,7 +74,8 @@ class MinimapLocalizer(
         headingRad: Double,
         searchRadiusUnits: Float = 112f,
         forceGlobal: Boolean = false,
-        localOnly: Boolean = false
+        localOnly: Boolean = false,
+        measurePeak: Boolean = false
     ): MinimapFix? {
         val t0 = System.currentTimeMillis()
         val fw = frameBitmap.width
@@ -74,7 +85,7 @@ class MinimapLocalizer(
         // Only surface Teyvat mainland is covered by the surface minimap atlas
         if (priorPos.mapId != 2 || priorPos.layer != 0) return null
         val area = region(priorPos)
-        if (area !== this) return area.localize(frameBitmap, priorPos, headingRad, searchRadiusUnits, forceGlobal, localOnly)
+        if (area !== this) return area.localize(frameBitmap, priorPos, headingRad, searchRadiusUnits, forceGlobal, localOnly, measurePeak)
 
         // Auto-calibrate exact minimap center from the bright cyan player arrow centroid across
         // 16:9 / 16:10 / 20:9 aspect ratios and Touch vs Gamepad HUD offsets!
@@ -121,6 +132,7 @@ class MinimapLocalizer(
                 searchRadiusUnits = searchRadiusUnits,
                 forceGlobal = forceGlobal,
                 localOnly = localOnly,
+                measurePeak = measurePeak,
                 t0 = t0
             )
             if (fix != null && (overallBest == null || fix.ncc > overallBest.ncc)) {
@@ -149,6 +161,7 @@ class MinimapLocalizer(
                     searchRadiusUnits = searchRadiusUnits,
                     forceGlobal = forceGlobal,
                     localOnly = localOnly,
+                    measurePeak = measurePeak,
                     t0 = t0
                 )
                 if (canonFix != null && (overallBest == null || canonFix.ncc > overallBest.ncc)) {
@@ -218,6 +231,7 @@ class MinimapLocalizer(
         searchRadiusUnits: Float,
         forceGlobal: Boolean,
         localOnly: Boolean,
+        measurePeak: Boolean,
         t0: Long
     ): MinimapFix? {
         // 1 atlas pixel (4 map units) = 2.0 * zoomFactor pixels on a 1280px frame
@@ -566,7 +580,6 @@ class MinimapLocalizer(
             }
         }
 
-        val dtMs = System.currentTimeMillis() - t0
         val minAcceptNcc = when {
             isCityZoom -> 0.62f
             !forceGlobal -> 0.38f
@@ -580,7 +593,13 @@ class MinimapLocalizer(
             layer = priorPos.layer,
             z = priorPos.z
         )
-        return MinimapFix(matchedPos, bestNcc, count, dtMs)
+        val peak = if (measurePeak && localOnly && !forceGlobal && bestNcc >= .75f) {
+            val x = nccPeakOffset(evalNcc(bestAx - 1, bestAy), bestNcc, evalNcc(bestAx + 1, bestAy))
+            val y = nccPeakOffset(evalNcc(bestAx, bestAy - 1), bestNcc, evalNcc(bestAx, bestAy + 1))
+            if (x == null || y == null) null else matchedPos.copy(
+                x = matchedPos.x + x * unitsPerAtlasPx, y = matchedPos.y + y * unitsPerAtlasPx)
+        } else null
+        return MinimapFix(matchedPos, bestNcc, count, System.currentTimeMillis() - t0, peak)
     }
 
     companion object {

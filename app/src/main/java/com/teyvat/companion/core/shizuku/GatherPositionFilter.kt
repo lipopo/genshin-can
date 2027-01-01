@@ -27,7 +27,8 @@ internal class GatherPositionFilter(
         val outlierRejected: Boolean,
         val residualUnits: Float,
         val kalmanGain: Float,
-        val reason: String
+        val reason: String,
+        val peakResidual: Float? = null
     )
 
     private data class TimedState(val monoMs: Long, val state: GatherMotionState)
@@ -85,7 +86,8 @@ internal class GatherPositionFilter(
         headingObserved: Boolean,
         measuredYawRad: Double,
         captureMonoMs: Long,
-        nowMonoMs: Long
+        nowMonoMs: Long,
+        shadowPeak: NavPoint? = null
     ): FusionResult {
         if (!measuredPos.x.isFinite() || !measuredPos.y.isFinite() ||
             kotlin.math.abs(measuredPos.x) > MAX_WORLD_COORD || kotlin.math.abs(measuredPos.y) > MAX_WORLD_COORD
@@ -108,6 +110,9 @@ internal class GatherPositionFilter(
         val residualX = measuredPos.x - anchor.predictedX
         val residualY = measuredPos.y - anchor.predictedY
         val residual = hypot(residualX, residualY)
+        // Compare both fixes to the same pre-update state. Never feed the
+        // alternative back into the filter, control policy or training labels.
+        val peakResidual = shadowPeak?.let { hypot(it.x - anchor.predictedX, it.y - anchor.predictedY) }
 
         val mapVar = mapMeasurementVariance(ncc)
         val predVar = anchor.positionVariance.coerceAtLeast(0.15f)
@@ -125,7 +130,8 @@ internal class GatherPositionFilter(
                 outlierRejected = true,
                 residualUnits = residual,
                 kalmanGain = 0f,
-                reason = "jump_outlier(${String.format(java.util.Locale.US, "%.1f>%.1f", residual, gateThreshold)})"
+                reason = "jump_outlier(${String.format(java.util.Locale.US, "%.1f>%.1f", residual, gateThreshold)})",
+                peakResidual = peakResidual
             )
         }
 
@@ -181,7 +187,8 @@ internal class GatherPositionFilter(
             outlierRejected = false,
             residualUnits = residual,
             kalmanGain = gain,
-            reason = "fused"
+            reason = "fused",
+            peakResidual = peakResidual
         )
     }
 

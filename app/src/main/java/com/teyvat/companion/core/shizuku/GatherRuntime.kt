@@ -246,11 +246,12 @@ internal class GatherRuntime(
         f: GenshinFrameFeatures,
         heading: Double,
         now: Long,
-        ncc: Float
+        ncc: Float,
+        shadowPeak: NavPoint? = null
     ): Boolean {
         val tickStartNs = System.nanoTime()
         try {
-            return handleInternal(b, pos, f, heading, now, ncc)
+            return handleInternal(b, pos, f, heading, now, ncc, shadowPeak)
         } finally {
             profiler.recordStageUs("GatherTick", (System.nanoTime() - tickStartNs) / 1000L)
         }
@@ -262,7 +263,8 @@ internal class GatherRuntime(
         f: GenshinFrameFeatures,
         heading: Double,
         now: Long,
-        ncc: Float
+        ncc: Float,
+        shadowPeak: NavPoint?
     ): Boolean {
         val node = checkNotNull(route.current)
         if (trackedNodeId != node.id) {
@@ -511,7 +513,7 @@ internal class GatherRuntime(
 
         // Spatial & Smooth Coordinate Control Branch (SPATIAL_SHADOW / SPATIAL_ASSIST / SPATIAL_FULL)
         if (controlMode != GatherControlMode.LEGACY) {
-            val handledBySpatial = runSpatialNearFieldStep(b, node, pos, distance, f, heading, now, ncc, row, label)
+            val handledBySpatial = runSpatialNearFieldStep(b, node, pos, distance, f, heading, now, ncc, row, label, shadowPeak)
             if (handledBySpatial) return true
         }
 
@@ -588,7 +590,8 @@ internal class GatherRuntime(
         now: Long,
         ncc: Float,
         promptRow: Float?,
-        promptLabel: String
+        promptLabel: String,
+        shadowPeak: NavPoint?
     ): Boolean {
         val nowExecMono = System.nanoTime() / 1_000_000L
         val priorMotion = motionState?.takeIf { now - it.updatedAtMonoMs in 0L..2000L }?.let {
@@ -608,7 +611,8 @@ internal class GatherRuntime(
                 headingObserved = f.headingObserved,
                 measuredYawRad = heading,
                 captureMonoMs = now,
-                nowMonoMs = nowExecMono
+                nowMonoMs = nowExecMono,
+                shadowPeak = shadowPeak
             )
         }
         motionState = fusion.state
@@ -620,6 +624,10 @@ internal class GatherRuntime(
         val neighborsCount = route.sameMaterialNeighborsCount(node)
         val isAmbiguous = neighborsCount > 1
         val seq = ++frameSeq
+        if (controlMode == GatherControlMode.SPATIAL_SHADOW && fusion.peakResidual != null) {
+            log("gather_peak frame=$seq track=$trackSeq grid=${fusion.residualUnits} peak=${fusion.peakResidual} " +
+                "accepted=${fusion.accepted} ncc=$ncc")
+        }
         val baseObs = buildObservation(seq, now, fusion.state.predictedNavPoint(pos.mapId, pos.layer), ncc, heading, f, promptRow, promptLabel, false, neighborsCount, cachedSpatialTarget, 0L, false)
 
         val decision = scheduler.decide(

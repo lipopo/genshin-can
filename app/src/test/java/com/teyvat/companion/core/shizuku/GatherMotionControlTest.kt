@@ -21,6 +21,43 @@ import kotlin.math.hypot
  * and atomic watchdog cancellation (Cases 01–16, 25, 28, 31 of Section 14).
  */
 class GatherMotionControlTest {
+    @Test
+    fun translucentWelkinRequiresBothLines() {
+        assertTrue(matchesWelkinLines("点击领取今日空月祝福奖励", "剩余15天"))
+        assertFalse(matchesWelkinLines("点击领取今日空月祝福奖励", ""))
+        assertFalse(matchesWelkinLines("点击购买空月祝福", "剩余15天"))
+        assertFalse(matchesWelkinLines("领取今日空月祝福奖励", "剩余时间"))
+        assertFalse(matchesWelkinLines("点击领取今曰空月祝福奖励", "剩余15天"))
+        assertTrue(matchesWelkinLines("点击领取今曰空月祝福奖励", "剩余I5天", true))
+        assertFalse(matchesWelkinLines("点击领取今日空月祝福奖励", "剩余天", true))
+        assertFalse(matchesWelkinLines("购买领取今日空月祝福奖励", "剩余15天", true))
+    }
+
+    @Test
+    fun shadowPeakRejectsFlatWeakInvalidAndOffCenterPeaks() {
+        assertNull(nccPeakOffset(.7f, .74f, .6f))
+        assertNull(nccPeakOffset(.899f, .9f, .899f))
+        assertNull(nccPeakOffset(.91f, .9f, .85f))
+        assertNull(nccPeakOffset(-1f, .9f, .85f))
+        assertNull(nccPeakOffset(.7f, Float.NaN, .6f))
+        assertEquals(.25f, nccPeakOffset(.75f, .9f, .85f)!!, 1e-5f)
+        assertEquals(-.25f, nccPeakOffset(.85f, .9f, .75f)!!, 1e-5f)
+    }
+
+    @Test
+    fun shadowResidualUsesPreUpdatePredictionAndLeavesFilterUnchanged() {
+        fun measure(peak: NavPoint?): GatherPositionFilter.FusionResult {
+            val filter = GatherPositionFilter(GatherMotionPredictor(loadAssetCalibration()))
+            val s = filter.reset(NavPoint(100f, 200f), 0.0, 1_000L)
+            return filter.fuseMinimapFix(s, NavPoint(104f, 200f), .9f, true, 0.0, 1_100L, 1_200L, peak)
+        }
+        val baseline = measure(null)
+        val result = measure(NavPoint(103f, 200f))
+        assertEquals(4f, result.residualUnits, .001f)
+        assertEquals(3f, result.peakResidual!!, .001f)
+        assertEquals(baseline, result.copy(peakResidual = null))
+    }
+
 
     private class RecordingGamepad(var acceptWrites: Boolean = true) : ShizukuExecutor {
         data class StickCmd(val lx: Float, val ly: Float, val rx: Float, val buttons: Int)

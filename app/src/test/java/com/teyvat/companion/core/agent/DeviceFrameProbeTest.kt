@@ -17,6 +17,24 @@ import kotlin.math.atan2
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class DeviceFrameProbeTest {
+    @Test fun ochreMapDrawerNeedsHeaderBadgeWhenTerrainAloneIsWeak() {
+        val w = 1280
+        val h = 800
+        val pixels = IntArray(w*h) { i ->
+            val x = i % w
+            when {
+                x >= 870 && i / w < 62 -> 0xff364152.toInt()
+                x >= 870 -> 0xffe0dbc9.toInt()
+                x in 161..338 -> 0xff427b95.toInt()
+                else -> 0xff71632c.toInt()
+            }
+        }
+        val cls = GenshinScreenStateClassifier()
+        assertTrue(cls.classifyPixels(pixels, w, h).state != GenshinScreenState.WORLD_MAP)
+        for (x in 888..902) for (y in 20..36) pixels[y*w+x] = 0xff36cff5.toInt()
+        assertEquals(GenshinScreenState.WORLD_MAP, cls.classifyPixels(pixels, w, h).state)
+    }
+
     @Test fun darkMapEdgeNeedsBothLayerSelectorAndReticle() {
         val cls = GenshinScreenStateClassifier()
         val pixels = IntArray(800*500) { 0xff403953.toInt() }
@@ -29,6 +47,22 @@ class DeviceFrameProbeTest {
         }
         assertTrue(cls.hasMapReticleAndLayerSelector(pixels,800,500))
         System.getProperty("deviceFrames")?.let { dir ->
+            for (name in listOf("lake-drawer.jpg", "lake-drawer960.jpg", "lake-drawer736.jpg")) {
+                val file = File(dir, name)
+                if (!file.isFile) continue
+                val image = load(file, 1280)
+                try {
+                    assertTrue(ScriptedMapTeleporter.isTeleportDrawerVisible(image))
+                    assertTrue(ScriptedMapTeleporter.isTeleportHeaderIconPresent(image))
+                    assertEquals(file.name, GenshinScreenState.WORLD_MAP, cls.classify(image, true).state)
+                } finally { image.recycle() }
+            }
+            File(dir, "welkin-day.jpg").takeIf { it.isFile }?.let { file ->
+                val image = load(file, 1280)
+                try {
+                    assertEquals(file.name, GenshinScreenState.WELKIN_MOON, cls.classify(image, true).state)
+                } finally { image.recycle() }
+            }
             File(dir, "map-exit.jpg").takeIf { it.isFile }?.let { file ->
                 val image = load(file, 1280)
                 try {

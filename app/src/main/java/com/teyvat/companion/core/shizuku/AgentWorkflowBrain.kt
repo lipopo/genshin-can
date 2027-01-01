@@ -881,7 +881,8 @@ class AgentWorkflowBrain(
                                     forceGlobal = false,
                                     // The caller performs one explicit global pass on failure. A weak alternative
                                     // zoom must not burn the entire input freshness budget on a second global scan.
-                                    localOnly = gathering
+                                    localOnly = gathering,
+                                    measurePeak = gathering && gatherMode == GatherControlMode.SPATIAL_SHADOW && spatialDebug
                                 )
                             } else null
                             val usedGlobal = localTry == null || localTry.ncc < 0.38f
@@ -1102,7 +1103,8 @@ class AgentWorkflowBrain(
                                         // Never act on a frame captured before a full-catalog search.
                                         continue
                                     }
-                                    val handled = gather.handle(bmp, fix.pos, rawFeat, headingRadNow, liveSession.observedMs, fix.ncc)
+                                    val handled = gather.handle(bmp, fix.pos, rawFeat, headingRadNow,
+                                        liveSession.observedMs, fix.ncc, fix.shadowPeak)
                                     gather.profiler.recordStageUs("CaptureToHandle", (System.nanoTime() - tCap0) / 1000L)
                                     if (handled) {
                                         replayLogger.discardPending()
@@ -2009,7 +2011,8 @@ class AgentWorkflowBrain(
         var cancelledFood = false
         while (scope.isActive && activeJob?.isActive == true && entryAttempts < 24) {
             entryAttempts++
-            if ((mission == AgentMissionType.CLEAR_CAMP || mission == AgentMissionType.WORLD_GATHER) &&
+            if ((mission == AgentMissionType.CLEAR_CAMP || mission == AgentMissionType.WORLD_GATHER ||
+                    mission == AgentMissionType.SWITCH_TO_GAMEPAD) &&
                 !isPackageForeground(pkg)) {
                 executor.gamepadReset()
                 finishWorkflow("原神不在前台，停止任务", MissionOutcome.BLOCKED)
@@ -2029,7 +2032,17 @@ class AgentWorkflowBrain(
                 statusLine = "处理「${snap.state.labelZh}」(#$entryAttempts)"
             )
             if (movementOnly) break
-            if (snap.state == GenshinScreenState.WORLD_MAP) mapExits++
+            // A daylight sky behind the translucent reward can mimic a map drawer.
+            // Verify both text lines before any attempt to close that "map".
+            val checkMap = mission == AgentMissionType.SWITCH_TO_GAMEPAD &&
+                snap.state == GenshinScreenState.WORLD_MAP && mapExits == 0
+            val rewardOnMap = checkMap && DailyHandbook(executor, stateClassifier, { isPackageForeground(pkg) },
+                ::logLine, null, emptyList(), featureExtractor).use { it.hasWelkinPrompt() }
+            if (checkMap && !isPackageForeground(pkg)) {
+                finishWorkflow("原神已离开前台，停止任务", MissionOutcome.BLOCKED)
+                return null
+            }
+            if (snap.state == GenshinScreenState.WORLD_MAP && !rewardOnMap) mapExits++
             if (mapExits > 3 || (mapExits > 0 && snap.state == GenshinScreenState.TITLE_OR_DOOR)) {
                 executor.gamepadReset()
                 if (mapExits <= 3 && entryAttempts < 6) {
@@ -2048,7 +2061,8 @@ class AgentWorkflowBrain(
                     continue
                 }
                 executor.gamepadReset()
-                if (snap.state == GenshinScreenState.UNKNOWN && entryAttempts < 4) {
+                if (GatherEvidence.retryEntryFrame(snap.state, entryAttempts)) {
+                    logLine("gather_entry 本帧疑似${snap.state.labelZh}，保持中立并重新观测")
                     delay(450)
                     continue
                 }
@@ -2075,11 +2089,13 @@ class AgentWorkflowBrain(
                 kotlin.coroutines.coroutineContext[InputSession]?.snapshot = snap
             }
             // Dark blue cutscenes can match the gold Welkin color template.
-            val entry = if (snap.state == GenshinScreenState.WELKIN_MOON ||
+            val entry = if (rewardOnMap || snap.state == GenshinScreenState.WELKIN_MOON ||
                 (mission == AgentMissionType.SWITCH_TO_GAMEPAD && snap.state == GenshinScreenState.UNKNOWN &&
                     entryAttempts % 3 == 1)) {
-                val confirmed = DailyHandbook(executor, stateClassifier, { isPackageForeground(pkg) }, ::logLine,
-                    null, emptyList(), featureExtractor).use { it.hasWelkinPrompt() }
+                val confirmed = rewardOnMap || DailyHandbook(executor, stateClassifier, { isPackageForeground(pkg) }, ::logLine,
+                    null, emptyList(), featureExtractor).use {
+                    it.hasWelkinPrompt(moonGraphic = snap.state == GenshinScreenState.WELKIN_MOON)
+                }
                 if (!confirmed || !isPackageForeground(pkg)) {
                     delay(450L)
                     continue

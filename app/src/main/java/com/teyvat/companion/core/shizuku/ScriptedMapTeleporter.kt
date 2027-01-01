@@ -556,27 +556,32 @@ class ScriptedMapTeleporter(
          * of the right drawer header `x: 0.68..0.73, y: 0.015..0.065`) from the Custom Pin Picker Drawer
          * (`添加标记`, which has a neutral brown/white header without a glowing cyan anchor icon).
          */
-        internal fun isTeleportHeaderIconPresent(bmp: Bitmap): Boolean {
-            val w = bmp.width
-            val h = bmp.height
+        internal fun isTeleportHeaderIconPresent(bmp: Bitmap): Boolean =
+            hasTeleportHeaderIcon(bmp.width, bmp.height) { x, y -> bmp.getPixel(x, y) }
+
+        internal inline fun hasTeleportHeaderIcon(w: Int, h: Int, pixel: (Int, Int) -> Int): Boolean {
             var cyan = 0
             var y = (h * 0.015f).toInt()
+            val y0 = y
             val y1 = (h * 0.068f).toInt()
             val x0 = (w * 0.68f).toInt()
             val x1 = (w * 0.73f).toInt()
             while (y < y1) {
                 var x = x0
                 while (x < x1) {
-                    val c = bmp.getPixel(x, y)
-                    val r = Color.red(c)
-                    val g = Color.green(c)
-                    val b = Color.blue(c)
+                    val c = pixel(x, y)
+                    val r = c shr 16 and 255
+                    val g = c shr 8 and 255
+                    val b = c and 255
                     if (b > 175 && g > 145 && r < 145 && (b - r) > 45) cyan++
-                    x += 2
+                    x++
                 }
-                y += 2
+                y++
             }
-            return cyan >= 16
+            // The old 16/672 samples at 1280x800 became only 14 hits at
+            // 960x600. Preserve the area ratio and avoid subsampling aliasing.
+            val area = (x1 - x0) * (y1 - y0)
+            return cyan >= 8 && cyan * 42 >= area
         }
 
         /**

@@ -263,6 +263,10 @@ class GatherRouteTest {
     }
 
     @Test fun genericXAndCookingAreNotGatherCommands() {
+        assertTrue(GatherEvidence.retryEntryFrame(GenshinScreenState.TITLE_OR_DOOR, 1))
+        assertFalse(GatherEvidence.retryEntryFrame(GenshinScreenState.TITLE_OR_DOOR, 4))
+        assertFalse(GatherEvidence.retryEntryFrame(GenshinScreenState.DIALOG_NPC, 1))
+        assertFalse(GatherEvidence.retryEntryFrame(GenshinScreenState.WELKIN_MOON, 1))
         assertFalse(GatherEvidence.canWaitAtEntry(GenshinScreenState.WELKIN_MOON))
         assertFalse(GatherEvidence.canWaitAtEntry(GenshinScreenState.DIALOG_NPC))
         assertTrue(GatherEvidence.canWaitAtEntry(GenshinScreenState.LOADING_SCREEN))
