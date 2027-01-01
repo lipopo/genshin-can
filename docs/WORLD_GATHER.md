@@ -58,6 +58,7 @@ adb -s farmer-pad:5555 shell am start -W -n com.teyvat.companion.field/com.teyva
 | `gather_stops` | 本轮巡查点数上限，含空点和受阻点。默认 0，表示没有点数上限。 |
 | `start_statue_id` | 可选起点神像，需启用传送。13 为风起地，19 为晨曦酒庄。无效的正整数 ID 会阻止启动。 |
 | `gather_account` | 可选账号隔离标识，默认 `default`（兼容根目录旧账本）；非默认账号隔离存储于 `gather_profiles/<id>/`（含独立账本、障碍记忆与区域收益统计）。 |
+| `gather_isolated_only` | 可选布尔值，默认关闭。仅在 `SPATIAL_SHADOW` 下筛选独立材料点，按完整目录判断同名邻居，冷却中的邻居仍参与计数。只用于提高无歧义站位数据的采样效率。 |
 | `max_ticks` | 决策帧预算，默认 15,000。即使未设点数上限，到达预算仍会停止；若超时前角色正处于攀爬状态，会自动执行最多 4 拍安全下撤（`gather_timeout_descend`）并强制归零手柄。 |
 | `allow_teleport` | 命令行默认关闭。开启后由路径规划器决定是否值得传送。 |
 | `gather_mode` | 空间与平滑控制灰度档位，默认 `LEGACY`（原有控制器）；可选 `SPATIAL_SHADOW`（旁路记录不控手柄）、`SPATIAL_ASSIST`（仅确认同层地面短段启用五次平滑接近）、`SPATIAL_FULL`（事件驱动 3D + 空间站位记忆复用 + 侧向绕行 + 平滑控制）。也可在悬浮球面板实时切换。 |

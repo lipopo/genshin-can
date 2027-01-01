@@ -26,6 +26,22 @@
 
 ---
 
+### 真机回放合并与监督来源
+
+新版 Android 回放保留实测 `playerXY`、`captureMs`、局部裁剪位置、`neighbors` 和 `proposedStandXY`。端侧产生的候选站位只用于诊断。`standSource=UNVERIFIED` 时不能作为标签。离线标注器只从同一会话、同一轨迹、同一无歧义节点的同名正增量回执回溯。在连续地面高 NCC 接近段内，以实测交互位置减去各帧实测位置得到站位偏移。相同坐标去重，拒绝跨越低置信定位、危险姿态和时间断点。交互位置仍有小地图量化误差。
+
+新回放只为站位 XY 提供监督。未复核的检测、锚点、深度、高差、附着面、通道宽度和置信度不参与损失与评分。无标签帧仍可作为双帧上下文，并参与会话与空间连通性计算，分组完成后再从监督集移除。旧版无裁剪坐标的 ROI 单列 `legacy_roi_without_geometry`，不能由校验器复原屏幕位置。
+
+设备日志按追加方式写入。使用最后一份完整拉取文件，避免将多次快照相加。保持 R1 原文件不变。
+
+```bash
+d=build/spatial-data
+python3 ml/audit_gather_shadow.py "$d/replay.jsonl"  # 未观察到有效运动建议时退出码非零
+python3 ml/annotate_gather_depth.py --input "$d/replay.jsonl" --out "$d/new-annotated.jsonl"
+cat "$d/clean_spatial.jsonl" "$d/new-annotated.jsonl" > "$d/r2-merged.jsonl"
+python3 ml/validate_gather_spatial_dataset.py "$d/r2-merged.jsonl" --clean-out "$d/r2.jsonl"
+```
+
 ## 三、首批真机脱敏数据集统计（`build/spatial-data/clean_spatial.jsonl`）
 
 - **数据来源**：`farmer-pad` 真机历史实测会话（覆盖风起地、清泉镇墙面慕风蘑菇、晨曦酒庄、跨区传送与连采演示）。

@@ -1,11 +1,37 @@
 # JEV 空间采集与平滑控制测试及实机报告（GATHER_SPATIAL_FIELD_REPORT）
 
-**报告日期**：2026-12-31  
-**诚实状态声明**：
-- **端侧架构、事件调度、五次平滑轨迹、超时安全下撤与调试面板**：**已实现 · 已构建 Debug APK · 已通过全部 200+ 项 Android 单元测试（含新增 32 项空间与运动专项边界测试）**。
-- **Colab T4 模型训练与三精度量化导出**：**已在真实 Colab Tesla T4 GPU 完成 4 组消融训练，并通过 PyTorch↔Kotlin `<1e-4` 数值对齐**。
-- **离线四组控制体制（A/B/C/D）回放与运动曲线评测**：**已完成实测日志回放量化对比**。
-- **`farmer-pad:5555` 本轮新 APK 闭环实机跑测**：**待执行（当前 `farmer-pad` 平板处于休眠/离线 `No route to host` 状态，绝不使用离线回放冒充真机闭环成功率）**。下文附设备唤醒连接后的完整四模式同场验收命令。
+实测日期 2026-12-31，离线复核 2027-01-01。
+
+## 本轮实机验收
+
+**M3 已采到回执，空间接管尚未通过。** 以 Android 端原控制器写手柄，R1 INT8 只做旁路推理。核对本机签名与设备 `.field` 一致后用 `-PfarmerPad=true` 构建并原位升级，未卸载或清除数据。普通包签名不同，未改动。用户开启旁路供电并允许低电量测试。各行按任务独立报告，站数仅含已结算点，未完成的最后一站不计入分母。
+
+| 模式与区域 | 同名回执 / 结算点 | 结束 | 回放帧 / 推理次数 | 转镜 / 误爬 / 跌落计数 | 推理 P50/P95 ms | 采集处理 P50/P95 ms | 取帧至处理返回 P50/P95 ms | 电池温度 °C |
+|---|---|---|---|---|---|---|---|---|
+| SHADOW 酒庄 19 | 4/7 | 300 步超时 | 157/132 | 16/1/0 | 8.46/12.42 | 511.6/773.9 | 808.5/1067.5 | 37→38 |
+| SHADOW 风起地 13 | 1/4 | 240 步超时 | 103/67 | 15/0/0 | 8.92/14.64 | 465.8/771.6 | 767.2/1067.8 | 38→38 |
+| SHADOW 清泉镇 | 1/1 | 150 步超时 | 37/18 | 3/0/0 | 8.35/11.19 | 1.9/666.9 | 320.2/983.6 | 结束 40 |
+| SHADOW 明蕴镇 35 | 0/1 | 90 步超时 | 6/6 | 0/5/1 | 8.25/11.54 | 1.9/763.2 | 322.9/1071.9 | 40→39 |
+| SHADOW 酒庄独立点补采 | 0/4 | 200 步超时 | 121/121 | 8/2/0 | 8.76/13.25 | 470.6/776.3 | 803.4/1106.3 | 过程 40 |
+| LEGACY 同场基线 | 未跑 | 待 M3 | — | — | — | — | — | — |
+| SPATIAL_ASSIST | 未跑 | 待 M3 | — | — | — | — | — | — |
+| SPATIAL_FULL 首访及复访 | 未跑 | 待 M3 | — | — | — | — | — | — |
+
+- 酒庄 4 次甜甜花回执，另有 3 次 `EMPTY`。风起地 #17944 在 564 ms 收到风车菊 0→1，邻近同名点保留 `nodeId=null`，该轮无 `ABOVE` 标注。另有 3 次 `BLOCKED`。两类未确认结果都不证明材料缺失。
+- 两区 260 帧中有 199 次推理，调度跳过率均为 0%。旁路没有生成非零运动建议，不能用零违规证明接管有效。历史回放、影子控制和独立 LEGACY 同场基线分开计算。尚无可比较的复访记忆命中率、推理削减、转镜削减、过冲和误按 X 指标。取帧至处理返回包含控制等待，仅统计进入采集处理的帧，未度量游戏渲染到动作生效的时延。
+- 首次从纳塔切换蒙德后定位 NCC 约 0.86。当前样本未复现奔狼领抽屉漏检，保留原阈值。风起地 11 条标定输入仅覆盖高档，禁止用本批估计替换整张稳定表。
+- 清泉镇首次接近期间，前台切换触发 `BLOCKED`，没有继续发游戏输入。该段单列为安全中止，未算作采集结果。
+- 清泉镇复测从约 182u 外抵达 #878，首次读取 591 ms 无增量，1133 ms 同名慕风蘑菇 0→1。原提示帧固定标为地面，导致 4 条错误站位候选。已修正端侧并复跑离线标注，本轮墙面样本贡献 0 条地面标签。第 150 步为腾空，未触发超时下撤。
+- 明蕴镇 #8812 鸟蛋邻居数为 2，回放保留空节点，建议时长为零。后续 #8797 附近出现游泳与攀爬信号，未确认采获。误爬和跌落为端侧计数器事件，未逐次人工确认。没有高 NCC 有效位移对，标定工具正确拒绝拟合。四区均未观察到超时挂墙下撤的成功日志。
+- 修复版独立点补采 121 条的邻居数均为 1，但 4 点均为 `EMPTY`。120 条调度记录中 52 次高残差，50 次过期。该轮 3 条有效位移输入全部落在 1.00 档。独立点筛选改善了归属，仍缺连续可用的接近样本。
+
+### M3 门禁结论
+
+五轮合计结算 17 点、6 次同名回执、7 次 `EMPTY`、4 次 `BLOCKED`。回放共 424 条，其中 418 帧带图像、6 条回执事件。模型调用 344 次，非零运动建议 0 次，违规建议 0 次。**未达到 M4 放行条件**。旁路推理不负责这 6 次采获。
+
+日志中 411 条调度决策包含高残差 154 次、过期 69 次、碰撞或停滞 68 次、歧义 61 次、地形风险 17 次及其他 42 次。前置拦截另计，腾空 39 次、攀爬 33 次、游泳 6 次、无法安全定位 1 次。前置拦截早于回放生成，不能把回放中姿态拦截帧为零解释成未发生攀爬。调度过期与回放按采集时间检查的过期计数口径不同。
+
+离线构建使用 Windows Gradle 8.9 和 `-PfarmerPad=true`。219 项 Android 测试中 215 通过，3 项联网接口冒烟测试与 1 项可选 V9 导出测试跳过，零失败。空间 15 项和运动 19 项全部执行，包含 R1 FP32 对齐测试。Python 空间及 Colab 测试 17 项通过。
 
 ---
 
@@ -38,39 +64,41 @@
 
 ---
 
-## 三、`farmer-pad:5555` 真机唤醒后的分阶段验收命令
+## 三、`farmer-pad:5555` 分阶段复测命令
 
-当 `farmer-pad:5555` 亮屏连入局域网后（先确认 `adb connect farmer-pad:5555` 成功、电量 `>= 25%`、原神位于中文大世界 Xbox 手柄模式，**保留 `com.teyvat.companion.field` 原安装不动，将当前开发包安装至共存包 `com.teyvat.companion`**）：
+先核验供电、温度、游戏前台、无人操作、中文大世界 Xbox、Shizuku 和悬浮窗权限。一般要求电量至少 25%。下例使用普通包。若已确认签名相同并使用 `-PfarmerPad=true` 构建实测包，改用 `pkg=com.teyvat.companion.field`。仅原位安装允许更新的同签名包，签名不符时停止，不卸载、不清数据。
 
 ```bash
-# 1. 安装包含空间采集系统与 debug INT8 候选模型的 APK（不覆盖 .field 包）
+pkg=com.teyvat.companion
 adb connect farmer-pad:5555
 adb -s farmer-pad:5555 install -r app/build/outputs/apk/debug/app-debug.apk
 
-# 2. 阶段 M3：影子模式（SPATIAL_SHADOW）—— 原控制器驱动手柄，旁路记录候选轨迹与脱敏空间样本
-adb -s farmer-pad:5555 shell am start -W -n com.teyvat.companion/com.teyvat.companion.MainActivity \
-  --ez start_overlay true --ez move_to_back true \
-  --es start_mission WORLD_GATHER --es gather_account spatial_m3 \
-  --es gather_mode SPATIAL_SHADOW --ez spatial_debug true \
-  --ei start_statue_id 19 --es gather_material 风车菊 \
-  --ei gather_stops 4 --ei max_ticks 200 --ez allow_teleport true
+# 每次只启动一个任务，完成后检查结果和前台状态。
+run_gather() {
+  adb -s farmer-pad:5555 shell am start -W -n "$pkg/com.teyvat.companion.MainActivity" \
+    --ez start_overlay true --ez move_to_back true --es start_mission WORLD_GATHER \
+    --es gather_account "$1" --es gather_mode "$2" --ez spatial_debug true \
+    --ei start_statue_id "$3" --es gather_material "$4" --ei gather_stops "$5" \
+    --ei max_ticks "$6" --ez allow_teleport true
+}
+run_gather spatial_m3 SPATIAL_SHADOW 19 风车菊,薄荷,甜甜花 8 300
+# run_gather spatial_m3 SPATIAL_SHADOW 13 风车菊,薄荷 6 240
+# run_gather spatial_m3 SPATIAL_SHADOW 35 鸟蛋,蘑菇 3 90
 
-# 3. 阶段 M4：地面平滑辅助（SPATIAL_ASSIST）与完整空间记忆闭环（SPATIAL_FULL）同场交替对照
-adb -s farmer-pad:5555 shell am start -W -n com.teyvat.companion/com.teyvat.companion.MainActivity \
-  --ez start_overlay true --ez move_to_back true \
-  --es start_mission WORLD_GATHER --es gather_account spatial_m4_assist \
-  --es gather_mode SPATIAL_ASSIST --ez spatial_debug true \
-  --ei start_statue_id 19 --es gather_material 风车菊,薄荷,甜甜花 \
-  --ei gather_stops 5 --ei max_ticks 240 --ez allow_teleport true
+# 待 M3 合格后，单独执行各组。复访更换账本但不删除共享记忆。
+# run_gather m4_legacy LEGACY 19 风车菊,薄荷,甜甜花 5 240
+# run_gather m4_shadow SPATIAL_SHADOW 19 风车菊,薄荷,甜甜花 5 240
+# run_gather m4_assist SPATIAL_ASSIST 19 风车菊,薄荷,甜甜花 5 240
+# run_gather m4_full SPATIAL_FULL 19 风车菊,薄荷,甜甜花 5 240
+# run_gather m4_revisit SPATIAL_FULL 19 风车菊,薄荷,甜甜花 5 240
+```
 
-adb -s farmer-pad:5555 shell am start -W -n com.teyvat.companion/com.teyvat.companion.MainActivity \
-  --ez start_overlay true --ez move_to_back true \
-  --es start_mission WORLD_GATHER --es gather_account spatial_m4_full \
-  --es gather_mode SPATIAL_FULL --ez spatial_debug true \
-  --ei start_statue_id 13 --es gather_material 风车菊,薄荷 \
-  --ei gather_stops 5 --ei max_ticks 240 --ez allow_teleport true
+清泉镇从近处启用同一任务，去掉 `start_statue_id`，材料为慕风蘑菇。独立地面点补采可在 SHADOW 任务追加 `--ez gather_isolated_only true`。每轮独立保存本地日志。多轮追加回放只拉取最新完整快照，按会话拆分后做标定。
 
-# 4. 读取端侧阶段耗时画像、空间记忆与脱敏回放
-adb -s farmer-pad:5555 logcat -d -s TeyvatBrain:I | grep -E "gather_start|gather_spatial|gather_profile|gather_receipt|gather_timeout_descend|FINISH"
-adb -s farmer-pad:5555 shell "wc -l /sdcard/Android/data/com.teyvat.companion/files/gather_spatial_memory_v1.jsonl /sdcard/Android/data/com.teyvat.companion/files/gather_spatial_replay.jsonl"
+```bash
+d=build/spatial-data
+mkdir -p "$d"
+adb -s farmer-pad:5555 pull "/sdcard/Android/data/$pkg/files/gather_spatial_replay.jsonl" "$d/replay.jsonl"
+python3 ml/audit_gather_shadow.py "$d/replay.jsonl" --log "$d/run1.log" --log "$d/run2.log"
+python3 ml/calibrate_gather_motion.py --shadow-replay "$d/run1.jsonl" --shadow-log "$d/run1.log" --out "$d/run1-candidate.json"
 ```
