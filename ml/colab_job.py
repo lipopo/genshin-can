@@ -232,15 +232,18 @@ def package(args, path: Path) -> None:
             print(json.dumps({"combat_bundle": {"rows": valid, "sessions": len(sessions)}}, ensure_ascii=False))
         if getattr(args, "spatial_gather", None):
             from validate_gather_spatial_dataset import validate_spatial_jsonl
+            from build_gather_temporal_dataset import stand_counts, training_splits
             rep = validate_spatial_jsonl(args.spatial_gather)
             if not rep["is_clean"]:
                 raise ValueError(f"Spatial gather dataset failed validation: {rep['errors_preview']}")
             sessions = {str(r["session"]) for r in rep["rows"]}
             if len(rep["rows"]) < 8 or len(sessions) < 2:
                 raise ValueError("Spatial gather dataset needs >= 8 valid rows across >= 2 sessions")
+            splits = training_splits(rep["rows"], getattr(args, "min_stand", 0))
             archive.write(args.spatial_gather, "spatial_gather.jsonl")
             print(json.dumps({
                 "spatial_gather_bundle": {
+                    "stand_counts": stand_counts(splits),
                     "rows": rep["valid_rows"],
                     "sessions": len(sessions),
                     "metric_stand_eligible": rep["metric_stand_eligible"],
@@ -271,6 +274,8 @@ def command(args):
         ]
         if args.resume:
             params += ["--resume", "resume.pt"]
+        if getattr(args, "min_stand", 0):
+            params += ["--min-stand", str(args.min_stand)]
         files = [
             "latest.pt",
             "best.pt",
@@ -408,12 +413,15 @@ def main():
     parser.add_argument("--seq-len", type=int, default=8)
     parser.add_argument("--hidden-dim", type=int, default=192)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--min-stand", type=int, default=0, help="Require spatial stand coverage before upload")
     parser.add_argument("--session", help="Use an existing GPU session and leave it running")
     parser.add_argument("--gpu", default="T4")
     parser.add_argument("--auth", choices=("oauth2", "adc"), default="oauth2")
     parser.add_argument("--out-dir", type=Path, default=HERE / "artifacts" / "colab")
     parser.add_argument("--dry-run", action="store_true", help="Check files and commands without network access")
     args = parser.parse_args()
+    if args.min_stand < 0 or (args.min_stand and not args.spatial_gather):
+        parser.error("--min-stand needs a spatial dataset and a nonnegative count")
     if min(args.epochs, args.seq_len, args.hidden_dim, args.in_w, args.in_h,
            args.batch_size if args.batch_size is not None else 1) < 1:
         parser.error("Epoch count, batch size, sequence length, resolution and hidden dimension must be positive")

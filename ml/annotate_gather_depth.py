@@ -17,8 +17,48 @@ import math
 from pathlib import Path
 from typing import Any
 
+from validate_gather_spatial_dataset import GROUND_STAND_MATERIALS
+
 
 TEACHER_ID = "geometry_parallax_perspective_teacher_v1"
+
+
+def _label_verified_approach(seq: list[dict[str, Any]]) -> None:
+    """Measure the displacement to a confirmed interaction, never to a model proposal."""
+    def safe(r):
+        return (r.get("standSource") == "UNVERIFIED" and r.get("nodeId") is not None
+                and r.get("material") in GROUND_STAND_MATERIALS
+                and not r.get("ambiguous") and r.get("neighbors") == 1
+                and r.get("posture") == "GROUNDED" and r.get("ncc", 0) >= .75
+                and r.get("headingObserved") and not r.get("hazard", True)
+                and r.get("playerXY") is not None and r.get("captureMs") is not None)
+
+    for i, end in enumerate(seq):
+        if not (safe(end) and end.get("pressedX") and end.get("prompt")
+                and (end.get("receiptDelta") or 0) > 0 and end.get("flags", {}).get("success")
+                and end.get("surface") == "GROUND" and end.get("height") == "SAME_LEVEL"):
+            continue
+        if not i or not seq[i-1].get("prompt") or seq[i-1].get("captureMs") != end["captureMs"]:
+            continue
+        goal = end["playerXY"]
+        # At most one real frame per distinct measured position in a continuous approach.
+        positions = set()
+        last_ms = end["captureMs"]
+        for r in reversed(seq[:i]):
+            if not safe(r) or any(r.get(k) != end.get(k) for k in ("nodeId","material","mapId","layer")):
+                break
+            if not 0 <= last_ms - r["captureMs"] <= 2000 or end["captureMs"] - r["captureMs"] > 8000:
+                break
+            last_ms = r["captureMs"]
+            x, y = r["playerXY"]
+            if not r.get("rgb48x28") or (x, y) in positions or math.dist(goal, (x, y)) > 12:
+                continue
+            if r.get("surface") not in ("GROUND", "UNKNOWN") or r.get("height") not in ("SAME_LEVEL","UNKNOWN"):
+                break
+            positions.add((x, y))
+            r.update(standXY=[round(goal[0]-x, 4), round(goal[1]-y, 4)],
+                     standSource="VERIFIED_RECEIPT", scaleSource="CALIBRATED_MOTION",
+                     height="SAME_LEVEL", surface="GROUND")
 
 
 def _estimate_vertical_perspective_depth(anchor_v: float, surface: str) -> tuple[float, float]:
@@ -76,6 +116,7 @@ def annotate_dataset(
 
     for (sess, trk), seq in by_track.items():
         seq.sort(key=lambda x: int(x["frame"]))
+        _label_verified_approach(seq)
         for i, r in enumerate(seq):
             reviewed += 1
             img_q = _brightness_contrast_quality(r.get("rgb48x28"))
@@ -115,7 +156,8 @@ def annotate_dataset(
                     trend = max(-1.0, min(1.0, (float(r["relDepth"]) - float(prev_r["relDepth"])) * 4.0))
                 else:
                     # Pure rotation / tiny move: prohibit unverified metric targetXY fabrication!
-                    if r.get("scaleSource") not in ("MINIMAP_PARALLAX", "PRIOR_MEMORY") and not r.get("prompt"):
+                    if (r.get("scaleSource") not in ("MINIMAP_PARALLAX", "PRIOR_MEMORY")
+                            and not r.get("prompt") and r.get("standSource") != "VERIFIED_RECEIPT"):
                         r["targetXY"] = None
                         r["standXY"] = None
                         r["scaleSource"] = "UNSCALED_RELATIVE"

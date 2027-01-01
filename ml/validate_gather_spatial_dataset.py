@@ -14,6 +14,8 @@ Enforces all constraints from `docs/GATHER_3D_VISION.md`:
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -21,9 +23,28 @@ from pathlib import Path
 from typing import Any
 
 VALID_SURFACES = {"GROUND", "WALL", "TREE", "ROOF", "CLIFF", "WATER_EDGE", "UNKNOWN"}
+# Mirror Android VisualTargetTracker.isGroundStandMaterial. Older prompts
+# hardcoded GROUND even when collecting a mushroom attached to a wall.
+GROUND_STAND_MATERIALS = {"甜甜花", "风车菊", "薄荷", "小灯草", "金鱼草", "蘑菇"}
 VALID_HEIGHTS = {"SAME_LEVEL", "ABOVE", "BELOW", "UNKNOWN"}
 VALID_VISIBILITY = {"VISIBLE", "PARTIAL_OCCLUDED", "MEMORY_ONLY", "AMBIGUOUS", "NOT_VISIBLE"}
 METRIC_SCALES = {"CALIBRATED_MOTION", "MINIMAP_PARALLAX", "PRIOR_MEMORY"}
+
+
+def _contains_private_fields(value: Any) -> bool:
+    """Reject identity, credential and unmasked capture fields, including nested metadata."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key = key.lower().replace("_", "").replace("-", "")
+            if key in {"uid", "gameuid", "playeruid", "userid", "accesstoken",
+                       "refreshtoken", "authorization", "clientsecret", "privatekey",
+                       "screenshot", "rawframe", "rawimage", "account", "email"}:
+                return True
+            if _contains_private_fields(item):
+                return True
+    elif isinstance(value, list):
+        return any(_contains_private_fields(item) for item in value)
+    return False
 
 
 def _is_finite_pair(val: Any) -> bool:
@@ -32,6 +53,49 @@ def _is_finite_pair(val: Any) -> bool:
         and len(val) == 2
         and all(isinstance(x, (int, float)) and math.isfinite(float(x)) for x in val)
     )
+
+
+def visual_error(row: dict[str, Any]) -> str | None:
+    """Reject malformed tensors and leaked context pixels before collecting or uploading."""
+    for name, size in (("rgb48x28", 48 * 28), ("roi24x24", 24 * 24)):
+        if name not in row:
+            continue  # receipt-only events do not have a frame
+        try:
+            raw = base64.b64decode(row[name], validate=True)
+        except (TypeError, ValueError, binascii.Error):
+            return f"invalid {name} encoding"
+        if len(raw) != 3 * size:
+            return f"invalid {name} length"
+        if name == "rgb48x28":
+            for y in range(28):
+                start = 48 * y * 3
+                left = 18 if 8 <= y <= 21 else (12 if y < 11 else 4)
+                if y < 4 or y >= 23:
+                    left = 48
+                if any(raw[start:start + 3 * left]) or any(raw[start + 117:start + 144]):
+                    return "unmasked HUD, UID or receipt context"
+        else:
+            uv = row.get("anchorUV") or row.get("screenUV")
+            if not _is_finite_pair(uv) or not all(0 <= k <= 1 for k in uv):
+                return "missing ROI center"
+            # Only verify ROI masking when the logger recorded its exact source geometry.
+            geom = row.get("roiGeometry")
+            if geom is None:
+                if "standSource" in row:
+                    return "missing device ROI geometry"
+                continue
+            if not isinstance(geom, list) or len(geom) != 6 or not all(type(i) is int for i in geom):
+                return "invalid ROI geometry"
+            x0, y0, w, h, fw, fh = geom
+            if min(x0, y0) < 0 or min(w, h) <= 0 or x0 + w > fw or y0 + h > fh:
+                return "invalid ROI bounds"
+            for i in range(size):
+                x = (x0 + (i % 24 + .5) * w / 24) / fw
+                y = (y0 + (i // 24 + .5) * h / 24) / fh
+                if (y < .12 or y > .84 or x > .81 or (x < .24 and y < .36)
+                        or (x < .38 and .28 <= y <= .76)) and any(raw[i*3:i*3+3]):
+                    return "unmasked HUD or receipt ROI"
+    return None
 
 
 def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
@@ -55,6 +119,12 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
             errors.append(f"line {idx}: invalid json ({exc})")
             continue
 
+        if not isinstance(obj, dict):
+            errors.append(f"line {idx}: expected object")
+            continue
+        if _contains_private_fields(obj):
+            errors.append(f"line {idx}: unexpected private metadata")
+            continue
         if obj.get("schema") != 1:
             errors.append(f"line {idx}: unsupported schema={obj.get('schema')}")
             continue
@@ -65,6 +135,9 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
             errors.append(f"line {idx}: missing session/track/frame identity")
             continue
 
+        if problem := visual_error(obj):
+            errors.append(f"line {idx}: {problem}")
+            continue
         key = (session, track, frame)
         if key in dedup_seen:
             duplicate_count += 1
@@ -73,6 +146,14 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
 
         if not _is_finite_pair(obj.get("originXY")):
             errors.append(f"line {idx}: invalid originXY")
+            continue
+        if ("standSource" in obj and (not _is_finite_pair(obj.get("playerXY"))
+                or type(obj.get("neighbors")) is not int or obj["neighbors"] < 1)):
+            errors.append(f"line {idx}: invalid measured position or neighbor count")
+            continue
+        ncc = obj.get("ncc", 0)
+        if type(ncc) not in (float, int) or not 0 <= ncc <= 1:
+            errors.append(f"line {idx}: invalid NCC")
             continue
         surface = obj.get("surface", "UNKNOWN")
         height = obj.get("height", "UNKNOWN")
@@ -89,7 +170,7 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
 
         obs_ms = obj.get("observedAtMs", 0)
         valid_ms = obj.get("validUntilMs", 0)
-        if not isinstance(obs_ms, int) or not isinstance(valid_ms, int) or valid_ms < obs_ms:
+        if not isinstance(obs_ms, int) or not isinstance(valid_ms, int) or obs_ms < 0 or valid_ms < obs_ms:
             errors.append(f"line {idx}: invalid observation validity window [{obs_ms}, {valid_ms}]")
             continue
 
@@ -98,6 +179,9 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
         ambiguous = bool(obj.get("ambiguous", node_id is None))
         if node_id is None:
             ambiguous = True
+        if (ambiguous and node_id is not None) or (obj.get("neighbors", 1) > 1 and node_id is not None):
+            errors.append(f"line {idx}: ambiguous candidate must have null nodeId")
+            continue
         if ambiguous:
             ambiguous_count += 1
         if scale_source not in METRIC_SCALES:
@@ -105,6 +189,9 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
 
         stand_xy = obj.get("standXY")
         if stand_xy is not None:
+            if ambiguous:
+                errors.append(f"line {idx}: ambiguous stand label")
+                continue
             if not _is_finite_pair(stand_xy):
                 errors.append(f"line {idx}: malformed standXY")
                 continue
@@ -114,6 +201,14 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
 
         can_supervise_stand = (
             not ambiguous
+            and bool(obj.get("rgb48x28"))
+            and obj.get("ncc", 0) >= 0.72
+            and obj.get("posture") == "GROUNDED"
+            and not obj.get("hazard", False)
+            and ("standSource" not in obj or (obj["standSource"] == "VERIFIED_RECEIPT"
+                 and obj.get("material") in GROUND_STAND_MATERIALS
+                 and obj.get("headingObserved") is True and obj.get("hazard") is False
+                 and obj.get("neighbors") == 1 and ncc >= .75))
             and scale_source in METRIC_SCALES
             and stand_xy is not None
             and height == "SAME_LEVEL"
@@ -137,6 +232,7 @@ def validate_spatial_jsonl(path: Path) -> dict[str, Any]:
         "ambiguous_rows": ambiguous_count,
         "unscaled_rows": unscaled_count,
         "metric_stand_eligible": metric_stand_eligible,
+        "legacy_roi_without_geometry": sum("roi24x24" in r and "roiGeometry" not in r for r in valid_rows),
         "is_clean": len(errors) == 0 and len(valid_rows) > 0,
         "rows": valid_rows,
     }
@@ -154,17 +250,10 @@ def split_leak_free(
         return {"train": [], "val": [], "test": [], "holdout_region": []}
 
     holdout: list[dict[str, Any]] = []
-    pool: list[dict[str, Any]] = []
-    for r in rows:
-        ox, oy = float(r["originXY"][0]), float(r["originXY"][1])
-        if holdout_bbox is not None and holdout_bbox[0] <= ox <= holdout_bbox[2] and holdout_bbox[1] <= oy <= holdout_bbox[3]:
-            holdout.append(r)
-        else:
-            pool.append(r)
-
-    m = len(pool)
-    if m == 0:
-        return {"train": [], "val": [], "test": [], "holdout_region": holdout}
+    # Form components before isolating a region. A session or nearby point outside
+    # the box can otherwise leak the held-out sequence into the training set.
+    pool = rows
+    m = n
 
     parent = list(range(m))
 
@@ -204,6 +293,23 @@ def split_leak_free(
     for i, r in enumerate(pool):
         groups.setdefault(find(i), []).append(r)
 
+    if holdout_bbox is not None:
+        x0, y0, x1, y1 = holdout_bbox
+        for key, group in list(groups.items()):
+            if any(x0 <= float(r["originXY"][0]) <= x1 and y0 <= float(r["originXY"][1]) <= y1 for r in group):
+                holdout.extend(groups.pop(key))
+        m -= len(holdout)
+
+    # Unlabelled frames still connect tracks and sessions above. Do not let
+    # them fill a split or change the weighting of supervised components.
+    for key, group in list(groups.items()):
+        labelled = [r for r in group if "masks" not in r or any(r["masks"].values())]
+        m -= len(group) - len(labelled)
+        if labelled:
+            groups[key] = labelled
+        else:
+            del groups[key]
+
     # Deterministic size-descending + seeded tie-break over connected components so `train`
     # always receives the primary mass (~70%) while `val` and `test` receive strictly disjoint
     # sessions AND strictly disjoint >=36u geographic clusters.
@@ -216,7 +322,18 @@ def split_leak_free(
     )
 
     if len(ordered_keys) < 3:
-        return {"train": pool, "val": [], "test": [], "holdout_region": holdout}
+        return {"train": [r for g in groups.values() for r in g], "val": [], "test": [], "holdout_region": holdout}
+
+    # Keep whole components intact. When possible, give each partition at least
+    # one independent approach with a non-zero stand offset. Never duplicate rows.
+    def approaches(key):
+        return sum(1 for r in groups[key] if r.get("masks", {}).get("stand")
+                   and any(r["labels"][k] for k in ("stand_dx", "stand_dy")))
+
+    eligible = [k for k in ordered_keys if approaches(k)]
+    if len(eligible) >= 3:
+        first = sorted(eligible, key=approaches, reverse=True)[:3]
+        ordered_keys = first + [k for k in ordered_keys if k not in first]
 
     buckets: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
     targets = {"train": 0.70 * m, "val": 0.15 * m, "test": 0.15 * m}
@@ -245,6 +362,9 @@ def main(argv: list[str] | None = None) -> int:
     report = validate_spatial_jsonl(args.input)
     rows = report.pop("rows")
     if args.clean_out is not None:
+        if not report["is_clean"]:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return 1
         if args.clean_out.resolve() == args.input.resolve():
             raise ValueError("--clean-out must differ from input path")
         args.clean_out.parent.mkdir(parents=True, exist_ok=True)

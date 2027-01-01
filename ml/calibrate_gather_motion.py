@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,7 @@ def fit_calibration_from_samples(
         obs = sorted(mag_buckets[knot])
         bucket_counts[f"{knot:.2f}"] = len(obs)
         raw_v = obs[len(obs) // 2] if obs else defaults[knot]
-        v = round(max(prev_v + 0.35, min(13.5, raw_v)), 3)
+        v = round(min(13.5, max(prev_v + 0.35, raw_v)), 3)
         fitted_walk_run.append(v)
         prev_v = v
 
@@ -174,14 +175,64 @@ def extract_samples_from_replay64(replay_jsonl: Path) -> list[dict[str, Any]]:
     return samples
 
 
+def extract_shadow_sweeps(rows, lines):
+    """Pair one session's confirmed Android pulses with consecutive measured fixes."""
+    if len({r["session"] for r in rows}) != 1:
+        raise ValueError("Provide one shadow session and its corresponding TeyvatBrain log")
+    pulses = {}
+    for line in lines:
+        if "gather_shadow_input " not in line:
+            continue
+        fields = dict(re.findall(r"(\w+)=([^\s]+)", line.split("gather_shadow_input ", 1)[1]))
+        key = int(fields["track"]), int(fields["frame"])
+        if key in pulses:
+            raise ValueError("Duplicate action identity, split the log by run")
+        pulses[key] = fields
+    samples = []
+    for a, b in zip(rows, rows[1:]):
+        pulse = pulses.get((a["track"], a["frame"]))
+        if not pulse or a["track"] != b["track"] or b["frame"] != a["frame"] + 1:
+            continue
+        if not all(r.get("posture") == "GROUNDED" and r.get("ncc", 0) >= .75
+                   and not r.get("hazard", True) and r.get("headingObserved")
+                   and r["action"]["mode"] == "SPATIAL_SHADOW" for r in (a,b)):
+            continue
+        lx, ly, rx, ms = (float(pulse[k]) for k in ("lx", "ly", "rx", "ms"))
+        if abs(rx) > .05 or not (250 <= ms <= 650 and ms < b["tMs"] - a["tMs"] <= 1600):
+            continue
+        dx, dy = (q-p for p,q in zip(a["playerXY"], b["playerXY"]))
+        disp = math.hypot(dx, dy)
+        angle = a["yawRad"] + math.atan2(lx, -ly)
+        if disp < 3.5 or math.cos(math.atan2(dy, dx)-angle) < .8 or math.cos(a["yawRad"]-b["yawRad"]) < .96:
+            continue
+        direction = ("strafe" if abs(lx) > 2*abs(ly) else "diagonal" if abs(lx)*2 >= abs(ly)
+                     else "forward" if ly < 0 else "backward")
+        samples.append(dict(mag=math.hypot(lx, ly), dir=direction, dt_ms=ms, disp_units=disp))
+    return samples
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Calibrate motion_calibration_v1.json")
     parser.add_argument("--sweep-jsonl", type=Path, default=None, help="Explicit calibration sweep JSONL")
     parser.add_argument("--replay64", type=Path, default=None, help="Optional 64D replay JSONL")
+    parser.add_argument("--shadow-replay", type=Path)
+    parser.add_argument("--shadow-log", type=Path)
     parser.add_argument("--out", type=Path, default=Path("app/src/main/assets/models/motion_calibration_v1.json"))
     args = parser.parse_args(argv)
 
     samples: list[dict[str, Any]] = []
+    if args.shadow_replay or args.shadow_log:
+        if not (args.shadow_replay and args.shadow_log):
+            parser.error("--shadow-replay and --shadow-log are a pair")
+        if args.out.resolve() == Path("app/src/main/assets/models/motion_calibration_v1.json").resolve():
+            parser.error("Use a candidate --out for shadow measurements")
+        from validate_gather_spatial_dataset import validate_spatial_jsonl
+        report = validate_spatial_jsonl(args.shadow_replay)
+        if not report["is_clean"]:
+            parser.error("Invalid shadow replay")
+        samples.extend(extract_shadow_sweeps(report["rows"], args.shadow_log.read_text(encoding="utf-8").splitlines()))
+        if not samples:
+            parser.error("No confirmed high-NCC displacement samples")
     if args.sweep_jsonl and args.sweep_jsonl.is_file():
         samples.extend(json.loads(l) for l in args.sweep_jsonl.read_text(encoding="utf-8").splitlines() if l.strip())
     if args.replay64 and args.replay64.is_file():

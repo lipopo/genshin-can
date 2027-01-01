@@ -20,12 +20,16 @@ import numpy as np
 def evaluate_exported_json(model_json: Path, data_jsonl: Path, seed: int = 42) -> dict[str, Any]:
     payload = json.loads(model_json.read_text(encoding="utf-8"))
     val_rep = validate_spatial_jsonl(data_jsonl)
+    if not val_rep["is_clean"]:
+        raise ValueError("Invalid evaluation data")
     temporal = build_temporal_records(val_rep["rows"])
     splits = split_leak_free(temporal, cluster_radius_units=36.0, seed=seed)
-    eval_rows = splits["test"] or splits["val"] or splits["train"]
+    eval_rows = splits["test"]
+    if not eval_rows:
+        raise ValueError("No independent test split")
 
     latencies_ms = []
-    pres_correct = 0
+    pres_correct = pres_total = 0
     height_correct = 0
     height_total = 0
     surface_correct = 0
@@ -45,13 +49,14 @@ def evaluate_exported_json(model_json: Path, data_jsonl: Path, seed: int = 42) -
         latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
         lbl = r["labels"]
-        if (1.0 if out["present_prob"] >= 0.5 else 0.0) == float(lbl["present"]):
-            pres_correct += 1
-        if int(lbl["height_idx"]) != 3:
+        if r["masks"]["detect"]:
+            pres_total += 1
+            pres_correct += int((out["present_prob"] >= .5) == bool(lbl["present"]))
+        if r["masks"]["height"] > .5:
             height_total += 1
             if int(np.argmax(out["height_probs"])) == int(lbl["height_idx"]):
                 height_correct += 1
-        if int(lbl["surface_idx"]) != 6:
+        if r["masks"]["surface"] > .5:
             surface_total += 1
             if int(np.argmax(out["surface_probs"])) == int(lbl["surface_idx"]):
                 surface_correct += 1
@@ -60,12 +65,12 @@ def evaluate_exported_json(model_json: Path, data_jsonl: Path, seed: int = 42) -
             stand_errs.append(math.hypot(sx - float(lbl["stand_dx"]), sy - float(lbl["stand_dy"])))
 
     latencies_ms.sort()
-    n = max(1, len(eval_rows))
     return {
         "model_file": model_json.name,
         "quantization": payload.get("quantization", "fp32"),
         "samples": len(eval_rows),
-        "present_acc": round(pres_correct / n, 4),
+        "stand_n": len(stand_errs),
+        "present_acc": round(pres_correct / pres_total, 4) if pres_total else None,
         "height_acc": round(height_correct / max(1, height_total), 4) if height_total else None,
         "surface_acc": round(surface_correct / max(1, surface_total), 4) if surface_total else None,
         "stand_xy_err_units": round(sum(stand_errs) / len(stand_errs), 4) if stand_errs else None,

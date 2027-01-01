@@ -23,9 +23,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from build_gather_temporal_dataset import build_temporal_records
+from build_gather_temporal_dataset import stand_counts, training_splits
 from export_gather_spatial_android import export_all_precisions
-from validate_gather_spatial_dataset import split_leak_free, validate_spatial_jsonl
+from validate_gather_spatial_dataset import validate_spatial_jsonl
 
 
 def _conv_bn_silu(in_c: int, out_c: int) -> nn.Sequential:
@@ -140,7 +140,7 @@ def tensorize_records(records: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     y_height = np.zeros(n, dtype=np.int64)
     y_surface = np.zeros(n, dtype=np.int64)
     y_stand = np.zeros((n, 4), dtype=np.float32)
-    masks = np.zeros((n, 6), dtype=np.float32)
+    masks = np.zeros((n, 7), dtype=np.float32)
 
     for i, r in enumerate(records):
         ctx[i, :3] = _decode_rgb_chw(r.get("prev_rgb48x28"), 28, 48)
@@ -168,6 +168,7 @@ def tensorize_records(records: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
             float(msk["height"]),
             float(msk["surface"]),
             float(msk["stand"]),
+            float(msk["corridor"]),
         ]
 
     return {
@@ -240,13 +241,15 @@ def compute_multitask_loss(
         ],
         dim=1,
     )
-    l_st_raw = F.smooth_l1_loss(pred_stand, batch["y_stand"], reduction="none").mean(dim=1)
+    components = F.smooth_l1_loss(pred_stand, batch["y_stand"], reduction="none")
+    l_st_raw = (components[:, :2].mean(1) + m[:, 6] * components[:, 2:].mean(1)) / (1 + m[:, 6])
     l_stand = (l_st_raw * m[:, 5]).sum() / m[:, 5].sum().clamp_min(1.0)
 
     # 5. Epistemic/Aleatoric Confidence calibration (heteroscedastic NLL proxy)
-    sample_err = (l_pres.detach() + l_h_raw.detach() * 0.4 + l_uv_raw.detach() * m[:, 1]).clamp(0.0, 4.0)
+    sample_err = (l_pres.detach() + l_h_raw.detach() * m[:, 3] * 0.4 + l_uv_raw.detach() * m[:, 1]).clamp(0.0, 4.0)
     unc = F.softplus(out["conf"][:, 0])
-    l_conf = (sample_err / (unc + 0.15) + 0.25 * torch.log1p(unc)).mean()
+    conf_raw = sample_err / (unc + 0.15) + 0.25 * torch.log1p(unc)
+    l_conf = (conf_raw * m[:, 0]).sum() / m[:, 0].sum().clamp_min(1.0)
 
     total = (
         1.0 * l_detect
@@ -281,7 +284,9 @@ def evaluate_split(model: JevSpatialGatherV1Net, data: dict[str, torch.Tensor], 
     loss, parts = compute_multitask_loss(out, batch)
 
     pres_pred = (torch.sigmoid(out["detect"][:, 0]) >= 0.5).float()
-    pres_acc = float((pres_pred == batch["y_present"]).float().mean().item())
+    def accuracy(pred, target, column):
+        valid = batch["masks"][:, column] > .5
+        return round(float((pred[valid] == target[valid]).float().mean().item()), 4) if valid.any() else None
 
     m_uv = batch["masks"][:, 1] > 0.5
     uv_mae = (
@@ -290,18 +295,6 @@ def evaluate_split(model: JevSpatialGatherV1Net, data: dict[str, torch.Tensor], 
         else None
     )
 
-    h_known = batch["y_height"] != 3
-    height_acc = (
-        float((out["height"][h_known].argmax(dim=1) == batch["y_height"][h_known]).float().mean().item())
-        if bool(h_known.any())
-        else float((out["height"].argmax(dim=1) == batch["y_height"]).float().mean().item())
-    )
-    s_known = batch["y_surface"] != 6
-    surface_acc = (
-        float((out["surface"][s_known].argmax(dim=1) == batch["y_surface"][s_known]).float().mean().item())
-        if bool(s_known.any())
-        else float((out["surface"].argmax(dim=1) == batch["y_surface"]).float().mean().item())
-    )
 
     # Pairwise depth ranking accuracy
     valid_d = torch.nonzero(batch["masks"][:, 2] > 0.5, as_tuple=False).squeeze(-1)
@@ -326,12 +319,13 @@ def evaluate_split(model: JevSpatialGatherV1Net, data: dict[str, torch.Tensor], 
         "n": int(n),
         "loss": round(float(loss.item()), 5),
         "loss_parts": {k: round(v, 5) for k, v in parts.items()},
-        "present_acc": round(pres_acc, 4),
+        "present_acc": accuracy(pres_pred, batch["y_present"], 0),
         "anchor_uv_mae": round(uv_mae, 4) if uv_mae is not None else None,
         "depth_rank_acc": round(rank_acc, 4) if rank_acc is not None else None,
-        "height_acc": round(height_acc, 4),
-        "surface_acc": round(surface_acc, 4),
+        "height_acc": accuracy(out["height"].argmax(1), batch["y_height"], 3),
+        "surface_acc": accuracy(out["surface"].argmax(1), batch["y_surface"], 4),
         "stand_xy_err_units": round(stand_mae_u, 4) if stand_mae_u is not None else None,
+        "stand_n": int(m_st.sum().item()),
     }
 
 
@@ -344,6 +338,7 @@ def train_spatial_model(
     lr: float = 1e-3,
     seed: int = 42,
     resume: Path | None = None,
+    min_stand: int = 0,
 ) -> dict[str, Any]:
     random.seed(seed)
     np.random.seed(seed)
@@ -355,12 +350,9 @@ def train_spatial_model(
     if not report["is_clean"]:
         raise ValueError(f"Spatial dataset failed validation: {report['errors_preview']}")
 
-    temporal = build_temporal_records(report["rows"])
-    splits = split_leak_free(temporal, cluster_radius_units=36.0, seed=seed)
-    if not splits["train"]:
-        raise ValueError("Empty training split after leak-free grouping")
-    val_records = splits["val"] if splits["val"] else splits["train"]
-    test_records = splits["test"] if splits["test"] else val_records
+    splits = training_splits(report["rows"], min_stand)
+    val_records = splits["val"]
+    test_records = splits["test"]
 
     train_t = tensorize_records(splits["train"])
     val_t = tensorize_records(val_records)
@@ -376,13 +368,19 @@ def train_spatial_model(
     best_epoch = 1
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if resume and resume.is_file():
-        ckpt = torch.load(resume, map_location=device)
+    if resume:
+        ckpt = torch.load(resume, map_location=device, weights_only=True)
+        if ckpt.get("data_sha256") != report["sha256"] or ckpt.get("split_seed") != 42:
+            raise ValueError("Resume requires identical verified data and split. Use a fresh run on changed data.")
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         start_epoch = int(ckpt["epoch"]) + 1
-        best_val_loss = float(ckpt.get("best_val_loss", best_val_loss))
-        best_epoch = int(ckpt.get("best_epoch", best_epoch))
+        if start_epoch > epochs:
+            raise ValueError("Resume requires epochs greater than the checkpoint epoch")
+        # A fresh Colab job has no best.pt. Score the loaded model as the initial candidate.
+        best_val_loss = evaluate_split(model, val_t, device)["loss"]
+        best_epoch = start_epoch - 1
+        torch.save(dict(ckpt, best_val_loss=best_val_loss, best_epoch=best_epoch), out_dir / "best.pt")
 
     n_train = train_t["ctx"].shape[0]
     history: list[dict[str, Any]] = []
@@ -407,6 +405,8 @@ def train_spatial_model(
         history.append({"epoch": epoch, "train_loss": round(sum(epoch_losses) / max(1, len(epoch_losses)), 5), "val_loss": val_loss})
 
         latest_payload = {
+            "data_sha256": report["sha256"],
+            "split_seed": 42,
             "epoch": epoch,
             "model": model.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -428,12 +428,13 @@ def train_spatial_model(
     model.eval()
 
     best_temp = 1.0
-    if val_t["ctx"].shape[0] >= 4:
+    known = val_t["masks"][:, 3] > .5
+    if known.sum() >= 4:
         with torch.no_grad():
             v_out = model(val_t["ctx"].to(device), val_t["roi"].to(device), val_t["kin"].to(device))
             best_nll = float("inf")
             for cand_t in (0.75, 0.90, 1.0, 1.15, 1.35, 1.60):
-                nll = float(F.cross_entropy(v_out["height"] / cand_t, val_t["y_height"].to(device)).item())
+                nll = float(F.cross_entropy(v_out["height"][known.to(device)] / cand_t, val_t["y_height"][known].to(device)).item())
                 if nll < best_nll:
                     best_nll = nll
                     best_temp = cand_t
@@ -450,6 +451,8 @@ def train_spatial_model(
 
     metrics = {
         "schema": "jev_spatial_gather_train_v1",
+        "split_seed": 42,
+        "stand_counts": stand_counts(splits),
         "ablation": ablation,
         "seed": seed,
         "epochs": epochs,
@@ -482,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--min-stand", type=int, default=0)
     args = parser.parse_args(argv)
 
     metrics = train_spatial_model(
@@ -493,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         lr=args.lr,
         seed=args.seed,
         resume=args.resume,
+        min_stand=args.min_stand,
     )
     print(json.dumps({k: v for k, v in metrics.items() if k != "history_tail"}, indent=2, ensure_ascii=False))
     return 0

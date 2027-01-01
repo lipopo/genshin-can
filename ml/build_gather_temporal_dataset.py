@@ -38,7 +38,7 @@ def build_temporal_records(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for seq in by_track.values():
         seq.sort(key=lambda x: int(x["frame"]))
         for i, cur in enumerate(seq):
-            prev = seq[i - 1] if i > 0 and (int(cur["tMs"]) - int(seq[i - 1]["tMs"]) <= 3000) else cur
+            prev = seq[i - 1] if i > 0 and 0 < int(cur["tMs"]) - int(seq[i - 1]["tMs"]) <= 3000 else cur
             ctx_cur = cur.get("rgb48x28")
             ctx_prev = prev.get("rgb48x28") or ctx_cur
             if not ctx_cur:
@@ -51,6 +51,10 @@ def build_temporal_records(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             surface_name = cur.get("surface", "UNKNOWN")
             stand_xy = cur.get("standXY")
             can_stand = bool(cur.get("_can_supervise_stand", False)) and stand_xy is not None
+            # On-device estimates are inputs, not independent teacher labels. Keep
+            # every observation for pairing and spatial split isolation, even if
+            # its only use is as the previous frame of a supervised example.
+            replay = "standSource" in cur
 
             cat_xy = cur.get("catalogOffsetXY") or cur.get("targetXY")
             rel_dx = float(cat_xy[0]) if isinstance(cat_xy, list) and len(cat_xy) == 2 else 0.0
@@ -66,7 +70,7 @@ def build_temporal_records(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "session": cur["session"],
                 "track": cur["track"],
                 "frame": cur["frame"],
-                "originXY": cur["originXY"],
+                "originXY": cur["playerXY"] if cur.get("standSource") else cur["originXY"],
                 "material": cur["material"],
                 "prev_rgb48x28": ctx_prev,
                 "cur_rgb48x28": ctx_cur,
@@ -95,16 +99,37 @@ def build_temporal_records(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "half_width": float(cur.get("halfWidth", 1.6)),
                 },
                 "masks": {
-                    "detect": 1.0,
-                    "anchor": 1.0 if present > 0.5 else 0.0,
-                    "depth": 1.0 if cur.get("relDepth") is not None else 0.0,
-                    "height": 1.0 if height_name != "UNKNOWN" else 0.25,
-                    "surface": 1.0 if surface_name != "UNKNOWN" else 0.25,
+                    "detect": float(not replay),
+                    "anchor": float(not replay and present > .5),
+                    "depth": float(not replay and cur.get("relDepth") is not None),
+                    "height": float(not replay) * (1.0 if height_name != "UNKNOWN" else 0.25),
+                    "surface": float(not replay) * (1.0 if surface_name != "UNKNOWN" else 0.25),
                     "stand": 1.0 if can_stand else 0.0,
+                    "corridor": float(can_stand and not replay),
                 },
             }
             temporal.append(rec)
     return temporal
+
+
+def stand_counts(splits):
+    return {name: {
+        "eligible": sum(int(r["masks"]["stand"]) for r in rows),
+        "nonzero": sum(1 for r in rows if r["masks"]["stand"]
+                       and any(r["labels"][k] for k in ("stand_dx", "stand_dy"))),
+    } for name, rows in splits.items() if name in ("train", "val", "test")}
+
+
+def training_splits(rows, min_stand=0):
+    # Optimizer seeds must not change which real-world sessions are held out.
+    splits = split_leak_free(build_temporal_records(rows), cluster_radius_units=36.0, seed=42)
+    counts = stand_counts(splits)
+    if not all(splits[k] for k in counts):
+        raise ValueError("Need three disjoint session/spatial components for train, val and test")
+    if min_stand and (sum(c["eligible"] for c in counts.values()) < min_stand
+                      or not all(c["nonzero"] for c in counts.values())):
+        raise ValueError(f"Need >= {min_stand} stand labels and nonzero approaches in every split: {counts}")
+    return splits
 
 
 def build_splits_to_dir(input_jsonl: Path, out_dir: Path, seed: int = 42) -> dict[str, Any]:
@@ -129,6 +154,7 @@ def build_splits_to_dir(input_jsonl: Path, out_dir: Path, seed: int = 42) -> dic
         "seed": seed,
         "cluster_radius_units": 36.0,
         "counts": counts,
+        "stand_counts": stand_counts(splits),
     }
     (out_dir / "temporal_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

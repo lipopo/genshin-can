@@ -8,15 +8,20 @@ import tempfile
 import unittest
 
 import annotate_gather_depth
+from audit_gather_shadow import audit, audit_logs
 import calibrate_gather_motion
 import colab_job
+from build_gather_temporal_dataset import build_temporal_records, stand_counts, training_splits
 import evaluate_gather_motion
 import replay_gather_spatial
 from validate_gather_spatial_dataset import split_leak_free, validate_spatial_jsonl
 
 
 def _sample_row(session: str, track: int, frame: int, ox: float, oy: float, **overrides):
-    rgb = base64.b64encode(bytes([120, 150, 90]) * (48 * 28)).decode("ascii")
+    rgb = base64.b64encode(bytes(
+        (x * 13 + y * 7 + c) % 256 if 18 <= x < 39 and 4 <= y < 23 else 0
+        for y in range(28) for x in range(48) for c in range(3)
+    )).decode("ascii")
     row = {
         "schema": 1,
         "session": session,
@@ -62,6 +67,92 @@ def _sample_row(session: str, track: int, frame: int, ox: float, oy: float, **ov
 
 
 class GatherSpatialPipelineTests(unittest.TestCase):
+    def test_calibration_uses_confirmed_pulses_and_high_ncc_only(self):
+        rows = [_sample_row("motion", 1, i, x, 0, headingObserved=True, hazard=False,
+                            yawRad=0, action={"mode": "SPATIAL_SHADOW", "lx": 1.0, "dtMs": 999})
+                for i,x in [(1,0), (2,4)]]
+        measured = ["gather_shadow_input track=1 frame=1 lx=0 ly=-0.92 rx=0 ms=460"]
+        extract = calibrate_gather_motion.extract_shadow_sweeps
+        self.assertEqual([], extract(rows, []))
+        self.assertEqual([dict(mag=.92, dt_ms=460, dir="forward", disp_units=4)], extract(rows, measured))
+        rows[1]["ncc"] = .6
+        self.assertEqual([], extract(rows, measured))
+
+    def test_shadow_audit_requires_real_proposals_and_exposes_missing_coverage(self):
+        self.assertEqual(audit_logs(["gather_shadow frame=2 id=null reason=TTL_EXPIRED dt=0",
+                                     "gather_shadow_guard reason=POSTURE posture=CLIMBING",
+                                     "gather_shadow_input track=2 frame=3 lx=0.5"]),
+                         {"decisions": 1, "reasons": {"TTL_EXPIRED": 1}, "early_guards": {"CLIMBING": 1}})
+        self.assertFalse(audit([])["has_positive_control"])
+        action = dict(mode="SPATIAL_SHADOW", proposalOnly=True, sched="PREDICT", dtMs=130, ly=-.4)
+        row = _sample_row("ground", 1, 1, 5, 8, action=action, modelUsed=True,
+                          headingObserved=True, neighbors=1, hazard=False)
+        report = audit([row])
+        self.assertTrue(report["has_positive_control"])
+        self.assertFalse(audit([dict(row, action=dict(action, ly=0))])["has_positive_control"])
+        self.assertFalse(audit([dict(row, action={**action, "ly": 0, "dtMs": 0}),
+                                dict(row, track=2, modelUsed=False)])["has_positive_control"])
+        self.assertEqual(0, report["illegal_proposals"])
+        self.assertEqual(0, report["prohibited_frames"]["posture"])
+        for override in ({"nodeId": None}, {"neighbors": 2}, {"posture": "CLIMBING"},
+                         {"hazard": True}, {"tMs": 5000}, {"headingObserved": False}):
+            self.assertEqual(1, audit([dict(row, **override)])["illegal_proposals"])
+
+    def test_holdout_excludes_transitive_session_and_spatial_neighbors(self):
+        rows = [_sample_row(s, i, i, x, 100) for i, (s, x) in enumerate(
+            [("a", 0), ("a", 500), ("b", 536), ("c", 800)])]
+        parts = split_leak_free(rows, holdout_bbox=(-1, 90, 1, 110))
+        self.assertEqual(rows[:3], parts["holdout_region"])
+        self.assertEqual(rows[3:], parts["train"])
+
+    def test_training_blocks_empty_or_unsupervised_splits_before_upload(self):
+        rows = [_sample_row(str(i), i, 1, i * 100, 0, _can_supervise_stand=i > 1) for i in range(5)]
+        with self.assertRaisesRegex(ValueError, "three disjoint"):
+            training_splits(rows[:2])
+        with self.assertRaisesRegex(ValueError, "nonzero"):
+            training_splits(rows, 100)
+        self.assertEqual([1, 1, 1], [c["nonzero"] for c in stand_counts(training_splits(rows, 3)).values()])
+        rows[-1]["standXY"] = [0, 0]
+        with self.assertRaisesRegex(ValueError, "nonzero"):
+            training_splits(rows, 3)
+
+    def test_hud_leaks_and_ambiguous_metric_targets_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.jsonl"
+            for patch in ({"ambiguous": True}, {"nodeId": None}, {"neighbors": 2},
+                          {"metadata": [{"game_uid": "test"}]}, {"access_token": "test"},
+                          {"rawFrame": "test"},
+                          {"rgb48x28": base64.b64encode(bytes([9]) * 4032).decode()},
+                          {"roi24x24": base64.b64encode(bytes([9]) * 1728).decode(),
+                           "roiGeometry": [0, 0, 120, 120, 960, 600]}):
+                path.write_text(json.dumps(_sample_row("s", 1, 1, 0, 0, **patch)))
+                self.assertFalse(validate_spatial_jsonl(path)["is_clean"], patch)
+
+    def test_only_verified_contiguous_approach_provides_metric_supervision(self):
+        def frame(i, x, **kw):
+            return _sample_row("s", 1, i, x, 0, standXY=None, proposedStandXY=[99, 99],
+                               standSource="UNVERIFIED", captureMs=min(4, i) * 600, neighbors=1,
+                               headingObserved=True, hazard=False, **kw)
+        seq = [frame(1, 0), frame(2, 4), frame(3, 4, prompt=False), frame(4, 8, prompt=True),
+               frame(5, 8, prompt=True, pressedX=True, receiptDelta=1, flags={"success": True})]
+        for field, bad in (("receiptDelta", 0), ("nodeId", None), ("ncc", .3), ("hazard", True),
+                           ("material", "慕风蘑菇"), ("material", "鸟蛋")):
+            invalid = [dict(r) for r in seq]
+            invalid[-1][field] = bad
+            annotate_gather_depth._label_verified_approach(invalid)
+            self.assertTrue(all(r["standXY"] is None for r in invalid))
+        annotate_gather_depth._label_verified_approach(seq)
+        self.assertEqual([[8, 0], None, [4, 0], [0, 0], None], [r["standXY"] for r in seq])
+
+    def test_replay_inference_never_supervises_its_own_predictions(self):
+        raw = _sample_row("a", 1, 1, 0, 0, standSource="UNVERIFIED", standXY=None)
+        verified = _sample_row("a", 1, 2, 4, 0, standSource="VERIFIED_RECEIPT", _can_supervise_stand=True)
+        a, b = build_temporal_records([raw, verified])
+        self.assertFalse(any(a["masks"].values()))
+        self.assertEqual(["stand"], [k for k, v in b["masks"].items() if v])
+        self.assertEqual(raw["rgb48x28"], b["prev_rgb48x28"])
+        self.assertEqual([b], split_leak_free([a, b])["train"])
+
     def test_validator_rejects_unscaled_stand_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "bad.jsonl"
