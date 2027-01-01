@@ -313,6 +313,30 @@ class GatherSpatialSystemTest {
         assertNotNull(e3.targetOffsetFromPlayerX)
     }
 
+    @Test fun triangulationRejectsBehindCameraStaleAndAmbiguousRays() {
+        val estimator = GatherDepthEstimator()
+        val mint = GatherNode(9416, "薄荷", NavPoint(8f, 0f))
+        fun ray(x: Float, y: Float, yaw: Double, time: Long, ambiguous: Boolean = false) =
+            estimator.estimate(1, mint, NavPoint(x,y), yaw, PlayerPosture.GROUNDED, .9f,
+                .5f, .6f, null, GatherHeightRelation.SAME_LEVEL, .9f,
+                GatherAttachmentType.GROUND, .9f, false, .1f, 0f, ambiguous, time)
+        ray(0f, 0f, 0.0, 0)
+        assertNull(ray(-4f, 4f, -Math.PI/2, 500).metricDistanceUnits)
+        estimator.reset()
+        ray(0f, 0f, 0.0, 0)
+        ray(8f, 4f, -Math.PI/2, 3000)
+        assertNull(ray(8f, 4f, -Math.PI/2, 5000).metricDistanceUnits)
+        ray(0f, 0f, 0.0, 5100, ambiguous = true)
+        assertNull(ray(8f, 4f, -Math.PI/2, 5500).metricDistanceUnits)
+        estimator.reset()
+        // All rays point at (8,0). The oldest pair has weak parallax.
+        ray(0f, 1.2f, -kotlin.math.atan2(1.2,8.0), 0)
+        ray(8f, 4f, -Math.PI/2, 500)
+        val best = ray(0f, 0f, 0.0, 1000)
+        assertEquals(8f, requireNotNull(best.metricDistanceUnits), .01f)
+        assertTrue(best.error95Units < 1.1f)
+    }
+
     @Test
     fun test22_cliffDropoffAndWaterRiskImmediatelyRejectMovement() {
         val corridor = GatherSafetyCorridor()

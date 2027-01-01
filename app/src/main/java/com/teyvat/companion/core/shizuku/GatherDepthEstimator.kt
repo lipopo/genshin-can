@@ -81,10 +81,13 @@ internal class GatherDepthEstimator(
         ambiguousCluster: Boolean,
         nowMonoMs: Long
     ): SpatialEstimate {
-        // Clear stale rays or rays from a different track
-        if (rayHistory.isNotEmpty() && (rayHistory.last().trackId != trackId ||
-                nowMonoMs - rayHistory.last().monoMs > 4_500L)) {
+        // An unbroken sequence of frames must not keep its oldest ray alive forever.
+        if (ambiguousCluster || rayHistory.isNotEmpty() && (rayHistory.last().trackId != trackId ||
+                nowMonoMs <= rayHistory.last().monoMs)) {
             rayHistory.clear()
+        }
+        while (rayHistory.isNotEmpty() && nowMonoMs - rayHistory.first().monoMs > 4_500L) {
+            rayHistory.removeFirst()
         }
 
         val catalogDist = playerPos.distanceTo(node.pos)
@@ -161,6 +164,8 @@ internal class GatherDepthEstimator(
         var triangulatedSource = GatherScaleSource.UNSCALED_RELATIVE
         var triangulatedErr95 = Float.MAX_VALUE
 
+        var bestParallax = 0.0
+        var bestPairedFix = false
         for (prior in rayHistory) {
             val baseDx = curRay.playerX - prior.playerX
             val baseDy = curRay.playerY - prior.playerY
@@ -177,21 +182,27 @@ internal class GatherDepthEstimator(
             // d2 = (baseDx * sin(b1) - baseDy * cos(b1)) / sin(b2 - b1)
             val num = baseDx * sin(prior.worldBearingRad) - baseDy * cos(prior.worldBearingRad)
             val d2 = (num / sinParallax).toFloat()
-            if (d2.isFinite() && d2 in 0.6f..24.0f) {
+            val d1 = (baseDx * sin(curRay.worldBearingRad) - baseDy * cos(curRay.worldBearingRad)) / sinParallax
+            // An intersection behind either camera is a line crossing, not a target.
+            if (d1 in 0.6..24.0 && d2 in 0.6f..24.0f) {
+                val pairedFix = curRay.fromMinimapFix && prior.fromMinimapFix
+                if (bestPairedFix && !pairedFix) continue
+                if (bestPairedFix == pairedFix && abs(sinParallax) < bestParallax) continue
+                bestParallax = abs(sinParallax)
+                bestPairedFix = pairedFix
                 triangulatedDist = d2
-                triangulatedSource = if (curRay.fromMinimapFix && prior.fromMinimapFix) {
+                triangulatedSource = if (pairedFix) {
                     GatherScaleSource.MINIMAP_PARALLAX
                 } else {
                     GatherScaleSource.CALIBRATED_MOTION
                 }
                 val parallaxQuality = abs(sinParallax).toFloat().coerceIn(0.10f, 0.75f)
                 triangulatedErr95 = (0.55f + 0.35f / parallaxQuality).coerceIn(0.75f, 2.35f)
-                break
             }
         }
 
         if (rayHistory.size >= 12) rayHistory.removeFirst()
-        rayHistory.addLast(curRay)
+        if (!ambiguousCluster) rayHistory.addLast(curRay)
 
         val monoDepth = modelRelDepth01 ?: (1f - anchorV.coerceIn(0.15f, 0.92f)).coerceIn(0.05f, 0.95f)
         if (triangulatedDist == null || ambiguousCluster) {
