@@ -4,6 +4,39 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WorldMapFeedbackTest {
+    @Test fun regionOverviewAcquiresWideZoomAndRejectsBlankFrames() {
+        val side = 1024
+        val red = FloatArray(side * side) { (60 + (it % side / 19 * 61 + it / side / 31 * 47) % 140).toFloat() }
+        val blue = FloatArray(red.size) { 250f - red[it] }
+        val map = WorldMapRegistration(side, side, red, red, blue, -2048f, -2048f, 4f)
+        val pixels = IntArray(640 * 400) { i ->
+            val x = 512 + Math.round((i % 640 - 320) / .58f)
+            val y = 512 + Math.round((i / 640 - 200) / .58f)
+            if (x !in 0 until side) 0 else {
+                val j = y * side + x
+                red[j].toInt() * 0x10100 + blue[j].toInt()
+            }
+        }
+        val prior = NavPoint(64f, 96f)
+        val fix = requireNotNull(map.locate(pixels, 640, 400, prior, radius = 256f))
+        assertEquals(.145f, fix.pxPerUnit, .004f)
+        assertTrue(fix.center.distanceTo(NavPoint(0f,0f)) <= 8f)
+        pixels.fill(0x708090)
+        assertNull(map.locate(pixels, 640, 400, prior))
+    }
+
+    @Test fun coldGatherStartRequiresGroundedIdleAndExplicitMapRescue() {
+        val goal = NavPoint(516f, 384f)
+        assertTrue(canRecoverGatherStart(goal, true, true, true, true, false))
+        assertFalse(canRecoverGatherStart(goal, false, true, true, true, false))
+        assertFalse(canRecoverGatherStart(goal, true, false, true, true, false))
+        assertFalse(canRecoverGatherStart(goal, true, true, false, true, false))
+        assertFalse(canRecoverGatherStart(goal, true, true, true, false, false))
+        assertFalse(canRecoverGatherStart(goal, true, true, true, true, true))
+        assertFalse(canRecoverGatherStart(goal.copy(layer = 1), true, true, true, true, false))
+        assertFalse(canRecoverGatherStart(NavPoint(-1008f,2336f), true, true, true, true, false))
+    }
+
     private fun fix(x: Float, y: Float) = MapFix(NavPoint(x,y), .65f, .9f)
 
     @Test fun shortensPulseAndReversesAfterOvershoot() {

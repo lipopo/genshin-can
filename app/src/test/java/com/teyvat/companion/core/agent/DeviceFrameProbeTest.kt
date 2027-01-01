@@ -257,6 +257,22 @@ class DeviceFrameProbeTest {
                 bitmap.recycle()
             }
         }
+        // Redacted region-selector frame. Distances between statues 19 and 13
+        // constrain the zoom independently of the registration algorithm.
+        File(directory, "mondstadt-wide.jpg").takeIf { it.isFile }?.let { file ->
+            val bitmap = load(file, 1280)
+            try {
+                val p = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(p, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val fix = requireNotNull(localizer.worldMap.locate(p, bitmap.width, bitmap.height,
+                    NavPoint(250f, 150f), radius = 900f))
+                println("MONDSTADT_WIDE $fix")
+                assertTrue("$fix", fix.center.distanceTo(NavPoint(130f, 45f)) < 75f)
+                assertTrue("$fix", fix.pxPerUnit * 1280f / bitmap.width in .27f.. .31f)
+            } finally {
+                bitmap.recycle()
+            }
+        }
         // Optional map.csv: file,priorX,priorY,expectedX,expectedY,tolerance in map units.
         File(directory, "map.csv").takeIf { it.isFile }?.forEachLine { row ->
             if (row.isNotBlank()) {

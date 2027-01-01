@@ -1,5 +1,6 @@
 package com.teyvat.companion.core.shizuku
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
@@ -968,6 +969,32 @@ class AgentWorkflowBrain(
                                     continue
                                 }
                                 if (missedFixes >= 8) {
+                                    val start = gatherStart
+                                    if (gather != null && start != null && gatherMode == GatherControlMode.SPATIAL_SHADOW &&
+                                        canRecoverGatherStart(start.point, !noTeleportOverland,
+                                            !hasGps && mapPrior == null && mapRescueAt >= 0 && lastTrustedFixTick < 0,
+                                            cachedForeground && snap.isGamepadReady,
+                                            !rawFeat.isClimbing && !rawFeat.isGliding && !rawFeat.isAirborne &&
+                                                !rawFeat.isSwimming && !rawFeat.isDiving,
+                                            combat.active || snap.combatEngaged || classified.combatEngaged)) {
+                                        gatherStart = null
+                                        logLine("gather_cold_start id=${start.id} 起点未知，仅按目标区域搜索地图")
+                                        val result = maybeTeleportToPlanAnchor(liveSession, start.point, start, coldStart = true)
+                                        if (!result.success) {
+                                            finishWorkflow("跨区起点未确认，停止移动", MissionOutcome.BLOCKED)
+                                            return
+                                        }
+                                        liveX = result.landedPos.x
+                                        liveY = result.landedPos.y
+                                        mapPrior = result.landedPos
+                                        lastVerifiedPos = result.landedPos
+                                        missedFixes = 0
+                                        forceNextGlobalSnap = false
+                                        gather.onTeleportReset(result.landedPos, System.nanoTime() / 1_000_000L)
+                                        pilot?.resetAfterTeleport()
+                                        recovery = StatueRecovery(start.point)
+                                        continue
+                                    }
                                     finishWorkflow("无法可靠定位，已停止移动", MissionOutcome.BLOCKED)
                                     return
                                 }
@@ -1212,6 +1239,18 @@ class AgentWorkflowBrain(
                                         recentCells90.clear()
                                         recentGoalDists30.clear()
                                         pilot?.resetAfterTeleport()
+                                        continue
+                                    }
+                                    if (gather != null && recovery == null && !plan.shouldTeleport &&
+                                        !snap.combatEngaged && !rawFeat.isAirborne && !rawFeat.isGliding &&
+                                        !rawFeat.isSwimming && !rawFeat.isDiving && !rawFeat.isClimbing &&
+                                        gather.route.deferSamplingDetour(plan.directDistanceUnits, plan.groundRunDistanceUnits, fix.ncc)) {
+                                        gather.cancelActiveMotion()
+                                        executor.gamepadReset()
+                                        replayLogger.discardPending()
+                                        waypoints = emptyList()
+                                        wpIdx = 0
+                                        logLine("gather_sampling_detour $targetName direct=${plan.directDistanceUnits} walk=${plan.groundRunDistanceUnits}")
                                         continue
                                     }
                                     waypoints = plan.waypoints
@@ -2247,7 +2286,8 @@ class AgentWorkflowBrain(
     private suspend fun maybeTeleportToPlanAnchor(
         liveSession: InputSession,
         currentPos: NavPoint,
-        anchor: TeyvatNavAnchor
+        anchor: TeyvatNavAnchor,
+        coldStart: Boolean = false
     ): MapTeleportResult {
         executor.gamepadReset()
         _snapshot.value = _snapshot.value.copy(
@@ -2257,7 +2297,10 @@ class AgentWorkflowBrain(
         logLine("🌀 距离较远，传送至最近锚点「${anchor.displayName}」(${anchor.x.toInt()}, ${anchor.y.toInt()})")
         liveSession.navigation = false
         val result = try {
-            ScriptedMapTeleporter(executor, featureExtractor, minimapLocalizerProvider()).teleportToAnchor(currentPos, anchor) { msg ->
+            val verify: ((Bitmap) -> Boolean)? = if (!coldStart) null else { frame ->
+                stateClassifier.classify(frame, isGenshinForeground = true).state == GenshinScreenState.WORLD_MAP
+            }
+            ScriptedMapTeleporter(executor, featureExtractor, minimapLocalizerProvider()).teleportToAnchor(currentPos, anchor, verify) { msg ->
                 _snapshot.value = _snapshot.value.copy(statusLine = msg)
                 logLine(msg)
             }

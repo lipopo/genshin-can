@@ -313,6 +313,54 @@ class GatherRouteTest {
         assertTrue(entry.filter(edge.copy(activeHpRatio = .8f), true, awaitingOrigin = true).combatEngaged)
     }
 
+    @Test fun longSamplingRouteIsDeferredWithoutClaimingAnAttempt() {
+        val ledger = temp()
+        val target = GatherNode(11913, "薄荷", NavPoint(691f, 424.7f))
+        val pos = NavPoint(576f, 472f)
+        fun route(isolated: Boolean) = GatherRoute(listOf(target), "*", ledger, 0,
+            isolatedOnly = isolated).also {
+            assertEquals(target, it.next(pos))
+            it.routeTicks = 1
+        }
+        val r = route(true)
+        assertFalse(route(false).deferSamplingDetour(124f, 600f, .91f))
+        assertFalse(r.deferSamplingDetour(124f, 600f, .6f))
+        assertFalse(r.deferSamplingDetour(50f, 240f, .91f))
+        assertFalse(r.deferSamplingDetour(124f, 490f, .91f))
+        r.pendingAt = 123L
+        assertFalse(r.deferSamplingDetour(124f, 600f, .91f))
+        r.pendingAt = -1L
+        r.routeTicks = 2
+        assertFalse(r.deferSamplingDetour(124f, 600f, .91f))
+        r.routeTicks = 1
+        assertTrue(r.deferSamplingDetour(124f, 600f, .91f))
+        assertNull(r.current)
+        assertNull(r.next(pos))
+        assertEquals(0, r.visited)
+        assertEquals("", ledger.readText())
+    }
+
+    @Test fun arrivingAtSamplingFlankClearsStaleDetourBudget() {
+        val target = GatherNode(99, "薄荷", NavPoint(0f, 0f))
+        fun stalled(isolated: Boolean): GatherRoute {
+            val r = GatherRoute(listOf(target), "*", temp(), 0, isolatedOnly = isolated)
+            r.next(NavPoint(20f, 0f))
+            repeat(4) { assertFalse(r.needDetour(15f)) }
+            assertTrue(r.needDetour(15f))
+            r.flankGoal = NavPoint(14f, 0f)
+            return r
+        }
+        val r = stalled(true)
+        assertFalse(r.settleSamplingFlank(NavPoint(14f, 0f), .6f))
+        assertFalse(r.settleSamplingFlank(NavPoint(22f, 0f), .9f))
+        assertTrue(r.settleSamplingFlank(NavPoint(14f, 0f), .9f))
+        assertNull(r.flankGoal)
+        repeat(4) { assertFalse(r.needDetour(14f)) }
+        assertTrue(r.needDetour(14f))
+        assertTrue(stalled(true).settleSamplingFlank(NavPoint(4f, 0f), .9f))
+        assertFalse(stalled(false).settleSamplingFlank(NavPoint(14f, 0f), .9f))
+    }
+
     @Test fun wallStallReturnsToOverlandPilotAndClearsOnApproach() {
         val r = GatherRoute(nodes,"*",temp(),0)
         r.next(start)

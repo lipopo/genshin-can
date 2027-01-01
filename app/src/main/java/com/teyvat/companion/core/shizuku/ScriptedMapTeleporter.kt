@@ -24,6 +24,7 @@ class ScriptedMapTeleporter(
     suspend fun teleportToAnchor(
         currentPos: NavPoint,
         targetAnchor: TeyvatNavAnchor,
+        verifyOpenMap: ((Bitmap) -> Boolean)? = null,
         onStatus: (String) -> Unit = {}
     ): MapTeleportResult {
         if (localizer == null || currentPos.mapId != 2 || currentPos.layer != 0 ||
@@ -33,6 +34,12 @@ class ScriptedMapTeleporter(
         onStatus("打开大地图准备传送至「${targetAnchor.displayName}」...")
         if (!openWorldMap()) {
             return MapTeleportResult(false, currentPos, "未能通过手柄打开提瓦特大地图")
+        }
+        if (verifyOpenMap != null) {
+            val frame = captureBitmap() ?: return MapTeleportResult(false, currentPos, "地图复核无画面")
+            val verified = try { verifyOpenMap(frame) && !isTeleportDrawerVisible(frame) }
+                finally { frame.recycle() }
+            if (!verified) return MapTeleportResult(false, currentPos, "未确认无抽屉大地图，停止跨区输入")
         }
         return teleportFromMap(currentPos, targetAnchor, onStatus, true)
     }

@@ -88,8 +88,10 @@ internal class WorldMapRegistration(
         }
         val cx = ((prior.x-minX)/units).roundToInt()
         val cy = ((prior.y-minY)/units).roundToInt()
-        val scales = if (scaleHint == null) floatArrayOf(.36f,.42f,.49f,.54f,.59f,.65f,.71f,.78f,.86f,.96f,1.06f)
-            .map { it * w / 1280f } else listOf(scaleHint)
+        // The region selector preserves a zoomed-out map (~0.29 px/u at 1280).
+        // Search the extra scales only during acquisition, never while tracking.
+        val scales = if (scaleHint == null) floatArrayOf(.36f,.42f,.49f,.54f,.59f,.65f,.71f,.78f,.86f,.96f,1.06f,
+            .265f,.29f,.315f,.335f).map { it * w / 1280f } else listOf(scaleHint)
         val overview = units >= 32f
         for (scale in scales) scan(scale, cx, cy, (radius/units).roundToInt(),
             if (overview) 2 else 4, if (overview) 14 else 5)
@@ -148,3 +150,10 @@ internal class WorldMapController(private val goal: NavPoint, private val smallW
         return PanPulse(dx/dist*mag,dy/dist*mag,ms).also { pulse = it }
     }
 }
+
+// The region picker is only a recovery path for an explicitly requested surface
+// statue in Mondstadt. A map search hint is never a player position.
+internal fun canRecoverGatherStart(goal: NavPoint, allowTeleport: Boolean, coldAfterMapRescue: Boolean,
+                                   ready: Boolean, grounded: Boolean, combat: Boolean): Boolean =
+    allowTeleport && coldAfterMapRescue && ready && grounded && !combat &&
+        goal.mapId == 2 && goal.layer == 0 && goal.distanceTo(NavPoint(250f, 150f)) < 1200f

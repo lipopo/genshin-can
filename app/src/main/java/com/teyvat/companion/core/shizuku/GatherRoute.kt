@@ -161,7 +161,7 @@ internal class GatherRoute(
     val obstacles: LocalObstacleMemory = LocalObstacleMemory(),
     val stats: GatherRegionStats = GatherRegionStats(),
     val scorer: GatherRouteScorer = GatherRouteScorer(),
-    isolatedOnly: Boolean = false
+    private val isolatedOnly: Boolean = false
 ) {
     private val names = request.split(',', '，').map { it.trim() }.filter { it.isNotBlank() }.toSet()
     val requestedNames: Set<String> get() = names
@@ -238,6 +238,31 @@ internal class GatherRoute(
     private var approachBest = Float.MAX_VALUE
     private var stalled = 0
     private var detourFrames = 0
+
+    // A cheap straight-line candidate can require a very long walk around water.
+    // Drop only an unattempted sample from this run. No visit, ledger or failure memory.
+    fun deferSamplingDetour(direct: Float, walk: Float, ncc: Float): Boolean {
+        if (!isolatedOnly || current == null || routeTicks != 1 || pendingAt >= 0 || presses != 0 ||
+            ncc !in .75f..1f || !direct.isFinite() || !walk.isFinite() || direct <= 0f ||
+            walk <= 240f || walk < 4f * direct) return false
+        current = null
+        flankGoal = null
+        return true
+    }
+
+    // An isolated sampling run must reassess the original target after reaching
+    // a flank. Leftover detour frames used to immediately arm the opposite flank.
+    fun settleSamplingFlank(pos: NavPoint, ncc: Float): Boolean {
+        val flank = flankGoal ?: return false
+        val target = current ?: return false
+        if (!isolatedOnly || ncc !in .75f..1f ||
+            (pos.distanceTo(flank) > 6f && pos.distanceTo(target.pos) > 5.5f)) return false
+        flankGoal = null
+        detourFrames = 0
+        stalled = 0
+        approachBest = Float.MAX_VALUE
+        return true
+    }
 
     fun needDetour(distance: Float): Boolean {
         if (distance < 8f) {

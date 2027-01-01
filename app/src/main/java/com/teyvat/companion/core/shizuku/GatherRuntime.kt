@@ -418,6 +418,9 @@ internal class GatherRuntime(
             }
         }
         incidental = null
+        if (!f.isClimbing && !otherPosture && route.settleSamplingFlank(pos, ncc)) {
+            log("gather_flank_settled id=${node.id} d=$distance ncc=$ncc")
+        }
         if (distance > 19f || f.isClimbing || otherPosture) {
             if (controlMode == GatherControlMode.SPATIAL_SHADOW && (f.isClimbing || otherPosture)) {
                 log("gather_shadow_guard reason=POSTURE posture=${PlayerPosture.fromFeatures(f)}")
