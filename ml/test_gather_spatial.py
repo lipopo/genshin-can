@@ -78,6 +78,17 @@ class GatherSpatialPipelineTests(unittest.TestCase):
         rows[1]["ncc"] = .6
         self.assertEqual([], extract(rows, measured))
 
+    def test_shadow_peak_report_uses_only_paired_accepted_fixes(self):
+        lines = [f"gather_peak frame={i} track=2 grid={g} peak={p} accepted={ok} ncc=0.9"
+                 for i, (g, p, ok) in enumerate([(4, 3.6, "true"), (1, 4, "true"), (25, 23, "false")])]
+        report = audit_logs(lines)["paired_residual_units"]
+        self.assertEqual((2, 1), (report["accepted"], report["rejected"]))
+        self.assertEqual((1, 1), (report["crossed_up"], report["crossed_down"]))
+        self.assertEqual(2.5, report["grid"]["p50"])
+        self.assertEqual(4, report["refined"]["p95"])
+        with self.assertRaises(ValueError):
+            audit_logs([lines[0].replace("0.9", "NaN")])
+
     def test_shadow_audit_requires_real_proposals_and_exposes_missing_coverage(self):
         self.assertEqual(audit_logs(["gather_shadow frame=2 id=null reason=TTL_EXPIRED dt=0",
                                      "gather_shadow_guard reason=POSTURE posture=CLIMBING",

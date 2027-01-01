@@ -2,8 +2,10 @@
 import argparse
 from collections import Counter
 import json
+import math
 from pathlib import Path
 import re
+from statistics import median
 
 from validate_gather_spatial_dataset import METRIC_SCALES, validate_spatial_jsonl
 
@@ -11,14 +13,41 @@ from validate_gather_spatial_dataset import METRIC_SCALES, validate_spatial_json
 def audit_logs(lines):
     """Count scheduler decisions separately from pre-inference rejection events."""
     reasons, guards = Counter(), Counter()
+    pairs = []
+    outliers = 0
     for line in lines:
+        peak = re.search(r"gather_peak frame=\d+ track=\d+ grid=(\S+) peak=(\S+) accepted=(true|false) ncc=(\S+)", line)
+        if peak:
+            grid, refined, ncc = (float(peak[i]) for i in (1, 2, 4))
+            if not all(math.isfinite(v) for v in (grid, refined, ncc)) or min(grid, refined) < 0 or ncc < .75:
+                raise ValueError("invalid shadow peak measurement")
+            if peak[3] == "true":
+                pairs.append((grid, refined))
+            else:
+                outliers += 1
         decision = re.search(r"gather_shadow frame=\d+ .*?reason=(\w+)", line)
         if decision:
             reasons[decision[1]] += 1
         guard = re.search(r"gather_shadow_guard reason=(\w+)(?: posture=(\w+))?", line)
         if guard:
             guards[guard[2] or guard[1]] += 1
-    return dict(decisions=sum(reasons.values()), reasons=dict(reasons), early_guards=dict(guards))
+    report = dict(decisions=sum(reasons.values()), reasons=dict(reasons), early_guards=dict(guards))
+    if pairs or outliers:
+        def stats(values):
+            ordered = sorted(values)
+            return dict(p50=round(median(ordered), 3),
+                        p95=round(ordered[math.ceil(.95 * len(ordered)) - 1], 3),
+                        above_3_6=sum(v > 3.6 for v in ordered))
+
+        # Innovation is measured against a common prior, not external ground truth.
+        result = dict(accepted=len(pairs), rejected=outliers)
+        if pairs:
+            result.update(grid=stats(g for g, _ in pairs), refined=stats(p for _, p in pairs),
+                          improved=sum(p < g for g, p in pairs),
+                          crossed_down=sum(p <= 3.6 < g for g, p in pairs),
+                          crossed_up=sum(g <= 3.6 < p for g, p in pairs))
+        report["paired_residual_units"] = result
+    return report
 
 
 def audit(rows):
