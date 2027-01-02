@@ -16,6 +16,8 @@
 
 [方向引导与视觉航点实验](docs/JEV_VISUAL_WAYPOINTS.md) 包含七扇区对照、旁路采集、V5 二维落点训练、Android 数值校验和主动控制开关。默认关闭。
 
+[JEV-MoE V1 统一稀疏混合专家模型](docs/JEV_UNIFIED_MOE.md) 将大世界导航（64D+8D）、自主战斗（`combat_v2` 64D）和 3D 空间采集视觉（双帧 48×28 RGB + 24×24 ROI + 8D 运动学）统一至单一稀疏 Top-2 MoE 模型（INT8 仅 592 KB，含 Colab T4 同活跃算力 MoE vs Dense 对照与 Android 三域数值一致性验证），默认 `UnifiedMoEMode.OFF`，支持 `--es moe_mode SHADOW` 旁路观测。
+
 第一次使用请从[项目运行与验收指南](docs/PROJECT_GUIDE.md)开始。训练前先读[数据采集、训练和模型验收](docs/MODEL_TRAINING.md)，再进入 [ML 工程](ml/README.md)。默认应用加载仓库自带的 Jev V8 与 Tiny CNN v4，离线实验室无需连接游戏。训练入口使用 [Colab CLI](ml/colab_job.py)，发布前请查看[回归报告](docs/PERFORMANCE_REPORT.md)和[已知限制](docs/KNOWN_LIMITATIONS.md)。
 
 ## 核心功能

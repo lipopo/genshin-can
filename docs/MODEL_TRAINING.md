@@ -205,3 +205,29 @@ cp ml/artifacts/waypoint_real_v5_r2/E_calibrated_s13/jev_waypoint_v5.json app/sr
 ./tools/run_overland.sh --serial farmer-pad:5555 --steps 60 --waypoint-mode SHADOW --heatmap --run
 ./tools/run_overland.sh --serial farmer-pad:5555 --steps 60 --waypoint-mode ACTIVE --heatmap --run
 ```
+
+---
+
+## 8. JEV-MoE V1 统一稀疏混合专家模型训练入口
+
+完整架构、Colab Tesla T4 同活跃参数量 MoE vs Dense 对比结果、三域专家路由矩阵、INT8 量化误差与端侧延迟详见 [JEV_UNIFIED_MOE.md](JEV_UNIFIED_MOE.md)。
+
+```bash
+# 本机三域数据校验与打包 dry-run（导航 64D + 战斗 combat_v2 64D + 3D 空间采集视觉）
+python3 ml/colab_job.py --unified-moe \
+  --moe-nav build/device-audit/jev_rl_replay_64d_v2.jsonl \
+  --moe-combat build/device-audit/jev_combat_replay.jsonl \
+  --moe-spatial build/spatial-data/clean_spatial.jsonl \
+  --moe-arch moe --moe-experts 6 --moe-top-k 2 --epochs 35 --seed 42 --dry-run
+
+# 提交 Colab T4 GPU 正式训练并下载 FP32/FP16/INT8 Android JSON 及三域一致性探针
+python3 ml/colab_job.py --unified-moe \
+  --moe-nav build/device-audit/jev_rl_replay_64d_v2.jsonl \
+  --moe-combat build/device-audit/jev_combat_replay.jsonl \
+  --moe-spatial build/spatial-data/clean_spatial.jsonl \
+  --moe-arch moe --moe-experts 6 --moe-top-k 2 \
+  --epochs 35 --batch-size 48 --seq-len 8 --seed 42 --out-dir build/moe-models
+
+# 运行 Android 三域 PyTorch<->Kotlin 数值一致性（<1e-4）与 INT8 延迟回归测试
+./gradlew :app:testDebugUnitTest --tests "*JevUnifiedMoETest" --offline
+```
