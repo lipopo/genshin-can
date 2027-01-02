@@ -433,9 +433,10 @@ internal class GatherRuntime(
             route.tracker.updatePhase(distance, f.isClimbing, false, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
             return false
         }
-        // Check detour BEFORE consuming near-search ticks so obstacle detours don't starve close search.
+        // Check detour BEFORE consuming near-search ticks so obstacle detours don't starve close search,
+        // but cap flanking attempts at 2 per node so we never orbit endlessly at 11..16u!
         val selectedTarget = row != null && distance <= 13f && GatherEvidence.selected(label,item)
-        if (!selectedTarget && route.needDetour(distance)) {
+        if (!selectedTarget && route.flankAttempts < 2 && route.needDetour(distance)) {
             watchdog.cancelActiveSegment()
             profiler.onStall()
             if (route.flankGoal == null) {
@@ -509,9 +510,9 @@ internal class GatherRuntime(
             delay(120L)
             return true
         }
-        // Clear flanking waypoint once reached so we pivot cleanly onto the alternate side of the target.
+        // Clear flanking waypoint AND stale detour budget once reached so we walk straight in!
         route.flankGoal?.let { fg ->
-            if (pos.distanceTo(fg) <= 5.5f) route.flankGoal = null
+            if (pos.distanceTo(fg) <= 6.0f) route.clearReachedFlank()
         }
 
         // Spatial & Smooth Coordinate Control Branch (SPATIAL_SHADOW / SPATIAL_ASSIST / SPATIAL_FULL)
@@ -532,11 +533,23 @@ internal class GatherRuntime(
         heading: Double,
         now: Long
     ): Boolean {
-        val rawHint = if (distance <= 14f && f.lowerDropoffRisk < .18f && f.staminaRatio > .25f) {
+        val glintHint = if (distance <= 14f && f.lowerDropoffRisk < .18f && f.staminaRatio > .25f) {
             if (glintPixels.size != b.width*b.height) glintPixels = IntArray(b.width*b.height)
             b.getPixels(glintPixels,0,b.width,0,0,b.width,b.height)
             GatherGlint.detect(glintPixels,b.width,b.height)
         } else null
+        // Fallback to stabilized 3D spatial neural net visual anchor when bright daylight hides white glints!
+        val neuralHint = if (glintHint == null && distance <= 14f && f.lowerDropoffRisk < .18f) {
+            val sp = cachedSpatialTarget
+            if (sp != null && sp.nodeId == node.id &&
+                sp.anchorU != null && sp.anchorV != null &&
+                sp.anchorV in 0.42f..0.86f && sp.confidence >= 0.50f &&
+                now - sp.observationTimestampMs in 0L..1600L
+            ) {
+                GatherGlint.Hint(sp.anchorU, sp.anchorV)
+            } else null
+        } else null
+        val rawHint = glintHint ?: neuralHint
         val servo = route.tracker.observeGlint(rawHint, distance, 1f - f.clearCenter, now)
         route.tracker.updatePhase(distance, false, false, false, 1f - f.clearCenter, f.v7.cnnWaterAheadRisk, now)
         if (servo != null && System.nanoTime()/1_000_000L - now < 750L) {
@@ -545,29 +558,50 @@ internal class GatherRuntime(
             val started = System.nanoTime() / 1_000_000L
             try {
                 route.glintSteps++
-                log("gather_glint id=${node.id} phase=${servo.phase} ${servo.detail} d=$distance")
+                val src = if (glintHint != null) "glint" else "nn"
+                log("gather_glint id=${node.id} src=$src phase=${servo.phase} ${servo.detail} d=$distance")
                 delay(servo.holdMs)
             } finally { pad.gamepadReset() }
             observeProbe(servo.lx, servo.ly, servo.rx, started)
-            delay(170L)
+            delay(150L)
             return true
         }
         val goal = route.flankGoal ?: route.searchGoal(distance)
         val step = goal.distanceTo(pos)
-        val rel = atan2((goal.y-pos.y).toDouble(), (goal.x-pos.x).toDouble()) - heading
+        var rel = atan2((goal.y-pos.y).toDouble(), (goal.x-pos.x).toDouble()) - heading
+        while (rel > PI) rel -= 2.0 * PI
+        while (rel < -PI) rel += 2.0 * PI
         val cautious = f.lowerDropoffRisk >= .10f || f.v8.cnnDropoffRisk >= .20f
-        val speed = if (cautious) .50f else if (step < 7f) .72f else .92f
+        // Anti-overshoot proportional speed & step duration: inside 3.5u take gentle ~1.0-1.4u micro-steps
+        // so we stop cleanly inside Genshin's ~2.2u [X] prompt bubble instead of blasting right over it!
+        val speed = when {
+            cautious -> .42f
+            step <= 3.5f -> .44f
+            step <= 7.5f -> .62f
+            else -> .82f
+        }
+        val holdMs = when {
+            cautious -> 135L
+            step <= 3.5f -> (step * 42f).toLong().coerceIn(115L, 195L)
+            step <= 7.5f -> (step * 34f).toLong().coerceIn(160L, 260L)
+            else -> (step * 34f).toLong().coerceIn(210L, 380L)
+        }
+        // Smoothly pivot camera toward the target when off-axis so the 3D spatial NN & glint see the item!
+        val rx = if (distance <= 14f && abs(rel) > Math.toRadians(26.0)) {
+            (rel * 0.40).toFloat().coerceIn(-0.42f, 0.42f)
+        } else 0f
         if (System.nanoTime()/1_000_000L - now < 750L) {
             val lx = speed*sin(rel).toFloat()
             val ly = -speed*cos(rel).toFloat()
-            check(pad.gamepadSetState(lx = lx, ly = ly))
+            if (abs(rx) > 0.05f) profiler.onCameraTurn()
+            check(pad.gamepadSetState(lx = lx, ly = ly, rx = rx))
             val started = System.nanoTime() / 1_000_000L
             try {
-                delay(if (cautious) 150L else (step*36).toLong().coerceIn(175L,460L))
+                delay(holdMs)
             } finally { pad.gamepadReset() }
-            observeProbe(lx, ly, 0f, started)
+            observeProbe(lx, ly, rx, started)
         }
-        delay(190L)
+        delay(150L)
         return true
     }
 

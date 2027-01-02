@@ -79,7 +79,7 @@ data class AgentBrainSnapshot(
     val jevTelemetry: String = "--",
     val vision3dText: String = "--",
     val spatialDebugText: String = "--",
-    val spatialGatherMode: GatherControlMode = GatherControlMode.LEGACY,
+    val spatialGatherMode: GatherControlMode = GatherControlMode.SPATIAL_ASSIST,
     val spatialDebugEnabled: Boolean = false,
     val unifiedMoEMode: UnifiedMoEMode = UnifiedMoEMode.OFF,
     val moeTelemetry: String = "--",
@@ -1406,6 +1406,11 @@ class AgentWorkflowBrain(
                                     gather?.onTeleportReset(fix.pos, System.nanoTime() / 1_000_000L)
                                     logLine("♻ 位置变化 (${liveX.toInt()}, ${liveY.toInt()})，已舍弃旧航点并从新位置重新规划路径")
                                 }
+                                if (hudTrail.isNotEmpty() &&
+                                    kotlin.math.hypot((liveX - hudTrail.last().first).toDouble(), (liveY - hudTrail.last().second).toDouble()) > 120.0
+                                ) {
+                                    hudTrail.clear()
+                                }
                                 if (hudTrail.isEmpty() ||
                                     kotlin.math.hypot((liveX - hudTrail.last().first).toDouble(), (liveY - hudTrail.last().second).toDouble()) >= 2.0
                                 ) {
@@ -1849,7 +1854,7 @@ class AgentWorkflowBrain(
 
                         val activeFlank = gather?.route?.flankGoal?.let { fg ->
                             if (NavPoint(liveX, liveY).distanceTo(fg) <= 6f) {
-                                gather.route.flankGoal = null
+                                gather.route.clearReachedFlank()
                                 null
                             } else fg
                         }

@@ -73,6 +73,8 @@ internal class VisualTargetTracker {
     private var stagnantVisualSteps = 0
     private var lastVisualX: Float? = null
     private var lastVisualY: Float? = null
+    private var smoothedX: Float? = null
+    private var smoothedY: Float? = null
     private var lastDistance = Float.MAX_VALUE
     private var memoryFramesUsed = 0
     private var blacklistedX: Float? = null
@@ -86,6 +88,8 @@ internal class VisualTargetTracker {
         stagnantVisualSteps = 0
         lastVisualX = null
         lastVisualY = null
+        smoothedX = null
+        smoothedY = null
         lastDistance = Float.MAX_VALUE
         memoryFramesUsed = 0
         blacklistedX = null
@@ -208,23 +212,37 @@ internal class VisualTargetTracker {
 
             lastVisualX = hint.x
             lastVisualY = hint.y
+            // Adaptive temporal EMA stabilization: stays responsive (alpha=0.82) on smoothly
+            // converging motion while aggressively damping abrupt >0.22 single-frame jumps (alpha=0.28).
+            val prevSmX = smoothedX
+            val prevSmY = smoothedY
+            val jumpX = if (prevSmX != null) abs(hint.x - prevSmX) else 0f
+            val alpha = when {
+                prevSmX == null -> 1.0f
+                jumpX > 0.22f -> 0.28f
+                else -> 0.82f
+            }
+            val sx = if (prevSmX == null) hint.x else prevSmX + alpha * (hint.x - prevSmX)
+            val sy = if (prevSmY == null) hint.y else prevSmY + alpha * (hint.y - prevSmY)
+            smoothedX = sx
+            smoothedY = sy
             lastDistance = distance
             memoryFramesUsed = 0
             lockSteps++
 
             val conf = (if (converged) 0.82f else 0.58f)
-            val height = if (hint.y < 0.36f && blockedAhead > 0.55f) GatherHeightRelation.ABOVE else cur.estimatedHeightRelation
+            val height = if (sy < 0.36f && blockedAhead > 0.55f) GatherHeightRelation.ABOVE else cur.estimatedHeightRelation
             state = cur.copy(
-                visualTargetX = hint.x,
-                visualTargetY = hint.y,
+                visualTargetX = sx,
+                visualTargetY = sy,
                 visualConfidence = conf,
                 estimatedDistance = distance,
                 estimatedHeightRelation = height,
                 lastSeenTimeMs = nowMs,
-                phase = if (abs(hint.x - 0.50f) <= 0.14f && hint.y >= 0.52f) GatherPhase.FINE_ALIGN else GatherPhase.VISUAL_LOCK,
+                phase = if (abs(sx - 0.50f) <= 0.14f && sy >= 0.52f) GatherPhase.FINE_ALIGN else GatherPhase.VISUAL_LOCK,
                 uncertainty = computeUncertainty(distance, conf, false)
             )
-            return buildServo(hint.x, hint.y, distance, fromMemory = false)
+            return buildServo(sx, sy, distance, fromMemory = false)
         }
 
         // Short-term visual memory: hold heading for up to 2 frames (<= 1.8s) if glint blinks out.
@@ -250,6 +268,8 @@ internal class VisualTargetTracker {
     private fun clearVisualLock() {
         lastVisualX = null
         lastVisualY = null
+        smoothedX = null
+        smoothedY = null
         stagnantVisualSteps = 0
         memoryFramesUsed = 0
         state = state?.copy(visualTargetX = null, visualTargetY = null, visualConfidence = 0f)
@@ -257,21 +277,25 @@ internal class VisualTargetTracker {
 
     private fun buildServo(fx: Float, fy: Float, distance: Float, fromMemory: Boolean): VisualServoCommand {
         val hErr = (fx - 0.50f).coerceIn(-0.50f, 0.50f)
-        val angle = atan2((hErr * 1.45f).toDouble(), (0.72f - fy).coerceAtLeast(0.05f).toDouble())
+        val angle = atan2((hErr * 1.35f).toDouble(), (0.74f - fy).coerceAtLeast(0.06f).toDouble())
+        // Smooth deceleration as target approaches bottom-center so we land inside the ~2.2u [X] bubble
+        // without blasting past it!
         val speed = when {
-            fromMemory -> 0.58f
-            fy >= 0.54f && abs(hErr) <= 0.16f -> 0.52f
-            distance <= 5f -> 0.68f
-            else -> 0.82f
+            fromMemory -> 0.50f
+            fy >= 0.56f && abs(hErr) <= 0.16f -> 0.44f
+            distance <= 4.5f -> 0.52f
+            distance <= 8.0f -> 0.66f
+            else -> 0.78f
         }
-        val lx = (speed * sin(angle)).toFloat().coerceIn(-0.85f, 0.85f)
-        val ly = (-speed * cos(angle)).toFloat().coerceIn(-0.90f, 0.25f)
-        // Gently steer camera yaw toward off-center visual targets so they enter the center pickup cone.
-        val rx = if (abs(hErr) >= 0.18f) (hErr * 1.05f).coerceIn(-0.48f, 0.48f) else 0f
+        val lx = (speed * sin(angle)).toFloat().coerceIn(-0.80f, 0.80f)
+        val ly = (-speed * cos(angle)).toFloat().coerceIn(-0.85f, 0.25f)
+        // Yaw deadzone <= 0.14f prevents camera hunting when already centered on the item.
+        val rx = if (abs(hErr) >= 0.14f) (hErr * 0.90f).coerceIn(-0.42f, 0.42f) else 0f
         val holdMs = when {
-            fromMemory -> 210L
-            fy >= 0.54f && abs(hErr) <= 0.16f -> 185L
-            else -> 280L
+            fromMemory -> 175L
+            fy >= 0.56f && abs(hErr) <= 0.16f -> 150L
+            distance <= 4.5f -> 170L
+            else -> 240L
         }
         val phase = if (abs(hErr) <= 0.14f && fy >= 0.52f) GatherPhase.FINE_ALIGN else GatherPhase.VISUAL_LOCK
         return VisualServoCommand(

@@ -28,14 +28,15 @@ internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
     }
     if (redRows >= 2) return (width / (w * .20f)).coerceIn(.02f, .26f)
 
-    // Calibrated core-row HP bar reader (stride=1 on exact bar band y=0.916..0.940):
-    // Excludes green grass above/below the bar and bridges the center white "16751/19467" digits!
+    // Calibrated core-row HP bar reader (stride=1 strictly inside the 6px bar band y=0.923..0.932):
+    // Excludes bright sunlit grass immediately above (y<0.922) and below (y>0.932) the HP track,
+    // bridges center white "7029/20082" digits, and takes the true median across core bar rows.
     val maxTextGap = maxOf(10, (24f * w / 960f).toInt())
     val rowWidths = IntArray(32)
     var rowCount = 0
     var coreRedRows = 0
-    val yStart = (h * .916f).toInt().coerceIn(0, h - 1)
-    val yEnd = (h * .940f).toInt().coerceIn(yStart + 1, h)
+    val yStart = (h * .923f).toInt().coerceIn(0, h - 1)
+    val yEnd = (h * .932f).toInt().coerceIn(yStart + 1, h)
     val xStart = (w * .392f).toInt().coerceIn(0, w - 1)
     val xEnd = (w * .612f).toInt().coerceIn(xStart + 1, w)
     for (y in yStart until yEnd) {
@@ -72,10 +73,9 @@ internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
         }
     }
     if (rowCount >= 2) {
-        // Use the median of the top-3 widest core rows (skips 1px rounded top/bottom border rows)
+        // Use the median across all core HP bar rows (rejects 1-2 grass-touched border rows cleanly)
         java.util.Arrays.sort(rowWidths, 0, rowCount)
-        val topN = minOf(3, rowCount)
-        val coreWidth = rowWidths[rowCount - 1 - (topN / 2)]
+        val coreWidth = rowWidths[rowCount / 2]
         // Calibrated on real 16:10 frames: 100% HP (19467/19467) = 188px @ 960x600 (0.1958*w, 0.3133*h)
         val fullBarWidth = maxOf(h * .313f, w * .196f)
         val ratio = (coreWidth / fullBarWidth).coerceIn(.03f, 1f)

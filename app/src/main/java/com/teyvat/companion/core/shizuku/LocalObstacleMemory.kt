@@ -132,9 +132,11 @@ internal class LocalObstacleMemory(
         val approachRad = atan2((target.y - from.y).toDouble(), (target.x - from.x).toDouble())
         val blocker = zones.firstOrNull { z ->
             val zPos = z.center()
-            val relevant = target.distanceTo(zPos) <= z.radius + 10f ||
+            val relevant = target.distanceTo(zPos) <= z.radius + (if (z.wasClimbing) 10f else 4f) ||
                 pointToSegmentDistance(zPos, from, target) <= z.radius
-            relevant && (z.wasClimbing || z.hitCount >= 1) &&
+            // Only climbing walls or repeated (>=2 hits) blockers should pre-arm a wide flank;
+            // prevents a single transient grass/bush DETOUR_STALL from poisoning nearby flowers!
+            relevant && (z.wasClimbing || z.hitCount >= 2) &&
                 angleDiff(approachRad, z.blockedApproachRad) <= Math.toRadians(75.0)
         } ?: return null
 

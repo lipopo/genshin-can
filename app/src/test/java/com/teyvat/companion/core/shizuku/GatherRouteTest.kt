@@ -652,4 +652,39 @@ class GatherRouteTest {
         assertEquals(10, tpRoute.next(origin, nowMs = 5_000L)?.id)
         assertEquals(true, tpRoute.lastScoreBreakdown?.teleportAdjusted)
     }
+
+    @Test fun nearRangeStabilizationPreventsDetourPingPongAndJitterWhipping() {
+        // 1. Single transient non-climbing DETOUR_STALL must NOT pre-arm a wide flank for neighboring flowers
+        val mem = LocalObstacleMemory()
+        val p = NavPoint(0f, 0f)
+        val flower = GatherNode(77, "风车菊", NavPoint(0f, 12f))
+        mem.recordObstacle(p, flower.pos, "DETOUR_STALL", wasClimbing = false, nowMs = 1000L)
+        assertNull("1st transient grass stall should not force wide flank", mem.alternateApproachPoint(p, flower.pos, 0, 1100L))
+        // 2nd repeated hit at the same blocker DOES generate a flank
+        mem.recordObstacle(p, flower.pos, "DETOUR_STALL", wasClimbing = false, nowMs = 1200L)
+        assertNotNull("Repeated blocker should generate flank", mem.alternateApproachPoint(p, flower.pos, 0, 1300L))
+
+        // 2. Reaching a flank clears stale detour budget so agent walks straight in instead of ping-ponging
+        val r = GatherRoute(listOf(flower), "风车菊", temp(), 0)
+        r.next(NavPoint(0f, 0f))
+        repeat(4) { assertFalse(r.needDetour(13f)) }
+        assertTrue(r.needDetour(13f))
+        r.flankGoal = NavPoint(12f, 12f)
+        r.clearReachedFlank()
+        assertNull(r.flankGoal)
+        assertFalse("After clearReachedFlank, detour must not immediately re-arm", r.needDetour(12f))
+
+        // 3. VisualTargetTracker EMA damps abrupt horizontal jitter & deadzones yaw when aligned
+        val tracker = VisualTargetTracker()
+        tracker.reset(flower)
+        val cmd1 = tracker.observeGlint(GatherGlint.Hint(0.46f, 0.58f), distance = 4.0f, blockedAhead = 0f, nowMs = 1000L)
+        assertNotNull(cmd1)
+        assertEquals("Aligned target inside ±0.14 deadzone must not whip camera", 0f, cmd1!!.rx, 1e-4f)
+        assertTrue("Close-range visual lock should decelerate below 0.55 to avoid overshoot", kotlin.math.hypot(cmd1.lx.toDouble(), cmd1.ly.toDouble()) <= 0.55)
+        // Abrupt jump to 0.85 on next frame gets damped smoothly by EMA alpha=0.28 -> ~0.57 instead of 0.85!
+        val cmd2 = tracker.observeGlint(GatherGlint.Hint(0.85f, 0.62f), distance = 3.5f, blockedAhead = 0f, nowMs = 1300L)
+        assertNotNull(cmd2)
+        val smX = tracker.currentState?.visualTargetX ?: 1f
+        assertTrue("EMA must damp single-frame jump (got $smX)", smX in 0.52f..0.64f)
+    }
 }

@@ -287,14 +287,30 @@ internal class GatherRoute(
         return false
     }
 
-    // One map pixel spans four world units. Don't oscillate forever between two adjacent fixes.
+    /**
+     * Clears a completed flanking waypoint AND resets stale detour/stall counters so the agent
+     * walks straight into the target instead of immediately re-arming the opposite ±95° flank!
+     */
+    fun clearReachedFlank() {
+        flankGoal = null
+        detourFrames = 0
+        stalled = 0
+        approachBest = Float.MAX_VALUE
+    }
+
+    // One map pixel spans four world units. Probe tightly around the true center first (2.0u -> 3.8u)
+    // before expanding to 6.8u only on late ticks, preventing wide 4..7u orbiting!
     fun searchGoal(distance: Float): NavPoint {
         val center = checkNotNull(current).pos
         if (distance <= 5.5f) closeFrames++
         if (closeFrames < 2 || distance > 12f) return center
         val step = (searchTicks - 1).coerceAtLeast(0) / 2
         val angle = step * Math.PI / 3
-        val radius = if (step < 7) 4f else 7f
+        val radius = when {
+            step < 4 -> 2.0f
+            step < 8 -> 3.8f
+            else -> 6.8f
+        }
         return center.copy(x = center.x + radius*kotlin.math.cos(angle).toFloat(),
             y = center.y + radius*kotlin.math.sin(angle).toFloat())
     }
