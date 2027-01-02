@@ -29,6 +29,9 @@ internal object ExternalHudBus {
         private set
 
     @Volatile
+    var extendedMapPatchProvider: ((worldX: Float, worldY: Float) -> GatherAtlas.TilePatch?)? = null
+
+    @Volatile
     private var activeActivityRef: WeakReference<ExternalHudActivity>? = null
 
     @Volatile
@@ -178,6 +181,7 @@ class ExternalDisplayHudController(
 
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == activeDisplayId) {
+                syncFullBleedOverlaySize(displayId)
                 fullBleedOverlayView?.invalidate()
             }
             refreshAttachment()
@@ -495,6 +499,24 @@ class ExternalDisplayHudController(
                 modeLabel = "",
                 lastError = err.take(36)
             )
+        }
+    }
+
+    private fun syncFullBleedOverlaySize(displayId: Int) {
+        val view = fullBleedOverlayView ?: return
+        val wm = activeWindowManager ?: return
+        val display = displayManager.getDisplay(displayId) ?: return
+        val (w, h) = measureDisplay(display)
+        if (w <= 0 || h <= 0) return
+        val lp = view.layoutParams as? WindowManager.LayoutParams ?: return
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            lp.x = 0
+            lp.y = 0
+            runCatching { wm.updateViewLayout(view, lp) }
+            Log.i(TAG, "Resized full-bleed HUD on display #$displayId to ${w}x${h}")
+            _status.value = _status.value.copy(widthPx = w, heightPx = h)
         }
     }
 

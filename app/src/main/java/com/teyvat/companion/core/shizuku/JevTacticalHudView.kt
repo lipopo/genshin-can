@@ -46,6 +46,12 @@ class JevTacticalHudView(
     private var atlasBitmap: Bitmap? = null
 
     @Volatile
+    private var extendedPatch: GatherAtlas.TilePatch? = null
+
+    @Volatile
+    private var loadingExtendedKey: Pair<Int, Int>? = null
+
+    @Volatile
     private var released = false
 
     private var scale: HudScaleMetrics = HudScaleMetrics.forViewport(1280, 720)
@@ -110,6 +116,27 @@ class JevTacticalHudView(
             }
             atlasBitmap = bmp
             postInvalidate()
+        }
+    }
+
+    private fun requestExtendedPatchIfNeeded(wx: Float, wy: Float) {
+        val provider = ExternalHudBus.extendedMapPatchProvider ?: return
+        val cur = extendedPatch
+        if (cur != null && !cur.bitmap.isRecycled &&
+            wx in (cur.minX + 320f)..(cur.minX + cur.bitmap.width * cur.unitsPerPx - 320f) &&
+            wy in (cur.minY + 320f)..(cur.minY + cur.bitmap.height * cur.unitsPerPx - 320f)
+        ) {
+            return
+        }
+        val key = (floor(wx / 1024f).toInt()) to (floor(wy / 1024f).toInt())
+        if (loadingExtendedKey == key) return
+        loadingExtendedKey = key
+        thread(isDaemon = true, name = "JevHudTilePatch") {
+            val patch = runCatching { provider(wx, wy) }.getOrNull()
+            if (!released && patch != null) {
+                extendedPatch = patch
+                postInvalidate()
+            }
         }
     }
 
@@ -251,8 +278,9 @@ class JevTacticalHudView(
             viewHeightPx = inner.height()
         )
 
-        // 1. Calibrated Teyvat surface atlas bitmap
+        // 1. Draw calibrated map tiles: mainland atlas inside its bounds, or GatherAtlas tiles (Inazuma/Fontaine/Natlan)
         val atlas = atlasBitmap
+        var drewMainland = false
         if (atlas != null && !atlas.isRecycled && t.mapId == 2 && t.layer == 0) {
             val halfWUnits = inner.width() * 0.5f * vp.unitsPerScreenPx
             val halfHUnits = inner.height() * 0.5f * vp.unitsPerScreenPx
@@ -283,6 +311,41 @@ class JevTacticalHudView(
                 )
                 canvas.drawBitmap(atlas, srcRect, dstRect, mapBmpPaint)
                 canvas.drawRect(inner, mapTintPaint)
+                drewMainland = true
+            }
+        }
+        if (!drewMainland && t.mapId == 2 && t.layer == 0) {
+            requestExtendedPatchIfNeeded(vp.centerWorldX, vp.centerWorldY)
+            val patch = extendedPatch
+            if (patch != null && !patch.bitmap.isRecycled) {
+                val halfWUnits = inner.width() * 0.5f * vp.unitsPerScreenPx
+                val halfHUnits = inner.height() * 0.5f * vp.unitsPerScreenPx
+                val minWx = vp.centerWorldX - halfWUnits
+                val maxWx = vp.centerWorldX + halfWUnits
+                val minWy = vp.centerWorldY - halfHUnits
+                val maxWy = vp.centerWorldY + halfHUnits
+                val pMaxWx = patch.minX + patch.bitmap.width * patch.unitsPerPx
+                val pMaxWy = patch.minY + patch.bitmap.height * patch.unitsPerPx
+                val cMinWx = max(minWx, patch.minX)
+                val cMaxWx = min(maxWx, pMaxWx)
+                val cMinWy = max(minWy, patch.minY)
+                val cMaxWy = min(maxWy, pMaxWy)
+                if (cMaxWx > cMinWx && cMaxWy > cMinWy) {
+                    srcRect.set(
+                        floor((cMinWx - patch.minX) / patch.unitsPerPx).toInt().coerceIn(0, patch.bitmap.width - 1),
+                        floor((cMinWy - patch.minY) / patch.unitsPerPx).toInt().coerceIn(0, patch.bitmap.height - 1),
+                        ceil((cMaxWx - patch.minX) / patch.unitsPerPx).toInt().coerceIn(1, patch.bitmap.width),
+                        ceil((cMaxWy - patch.minY) / patch.unitsPerPx).toInt().coerceIn(1, patch.bitmap.height)
+                    )
+                    dstRect.set(
+                        inner.left + vp.worldToScreenX(cMinWx),
+                        inner.top + vp.worldToScreenY(cMinWy),
+                        inner.left + vp.worldToScreenX(cMaxWx),
+                        inner.top + vp.worldToScreenY(cMaxWy)
+                    )
+                    canvas.drawBitmap(patch.bitmap, srcRect, dstRect, mapBmpPaint)
+                    canvas.drawRect(inner, mapTintPaint)
+                }
             }
         }
 

@@ -202,8 +202,33 @@ class ShizukuShellUserService : IShizukuShellService.Stub {
         }.getOrDefault("")
     }
 
+    @Volatile
+    private var cachedPrimaryDisplayId: String? = null
+
+    private fun resolvePrimaryDisplayId(): String? {
+        cachedPrimaryDisplayId?.let { return it }
+        val resolved = runCatching {
+            val proc = ProcessBuilder("/system/bin/dumpsys", "SurfaceFlinger", "--display-id").start()
+            val out = proc.inputStream.bufferedReader().use { it.readText() }
+            proc.waitFor(2, TimeUnit.SECONDS)
+            // Prefer explicit HWC display 0 (built-in screen), never external HDMI/DP displays!
+            Regex("""Display\s+(\d+)\s+\(HWC display 0\)""").find(out)?.groupValues?.getOrNull(1)
+                ?: Regex("""Display\s+(\d+)\b""").find(out)?.groupValues?.getOrNull(1)
+        }.getOrNull()
+        if (!resolved.isNullOrBlank()) {
+            cachedPrimaryDisplayId = resolved
+        }
+        return resolved
+    }
+
     internal fun captureFastJpeg(maxWidth: Int, quality: Int): ByteArray {
-        val process = ProcessBuilder("/system/bin/screencap").start()
+        val primaryId = resolvePrimaryDisplayId()
+        val cmd = if (!primaryId.isNullOrBlank()) {
+            listOf("/system/bin/screencap", "-d", primaryId)
+        } else {
+            listOf("/system/bin/screencap")
+        }
+        val process = ProcessBuilder(cmd).start()
         val raw = process.inputStream.use { it.readBytes() }
         process.waitFor(5, TimeUnit.SECONDS)
         if (raw.size < 16) return ByteArray(0)

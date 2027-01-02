@@ -68,6 +68,9 @@ class MinimapLocalizer(
         return extraTiles?.around(p, this) ?: this
     }
 
+    internal fun renderExtendedTilePatch(worldX: Float, worldY: Float): GatherAtlas.TilePatch? =
+        extraTiles?.renderTilePatch(worldX, worldY)
+
     fun localize(
         frameBitmap: Bitmap,
         priorPos: NavPoint,
@@ -167,6 +170,12 @@ class MinimapLocalizer(
                 if (canonFix != null && (overallBest == null || canonFix.ncc > overallBest.ncc)) {
                     overallBest = canonFix
                 }
+            }
+        }
+        if (forceGlobal && (overallBest == null || overallBest.ncc < 0.65f)) {
+            val extFix = extraTiles?.globalSearchMinimap(this, frameBitmap, headingRad)
+            if (extFix != null && (overallBest == null || extFix.ncc > overallBest.ncc)) {
+                overallBest = extFix
             }
         }
         return overallBest

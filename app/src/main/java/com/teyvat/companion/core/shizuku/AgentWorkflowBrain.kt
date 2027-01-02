@@ -251,6 +251,9 @@ class AgentWorkflowBrain(
     private var activeJob: Job? = null
 
     @Volatile
+    private var passiveHudJob: Job? = null
+
+    @Volatile
     private var lastVerifiedPos: NavPoint? = null
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -281,11 +284,185 @@ class AgentWorkflowBrain(
         )
     }
 
+    internal fun renderExtendedMapPatch(worldX: Float, worldY: Float): GatherAtlas.TilePatch? =
+        minimapLocalizerProvider()?.renderExtendedTilePatch(worldX, worldY)
+
     fun cycleSpatialGatherMode(): GatherControlMode {
         val all = GatherControlMode.entries
         val next = all[(_snapshot.value.spatialGatherMode.ordinal + 1) % all.size]
         setSpatialGatherMode(next)
         return next
+    }
+
+    /**
+     * Enables or disables lightweight ~1 Hz read-only passive GPS & perception telemetry
+     * whenever an external display HUD is attached while no autonomous mission is running.
+     * Never sends gamepad/touch input and yields immediately whenever a mission starts.
+     */
+    fun setExternalHudActive(active: Boolean) {
+        if (!active) {
+            passiveHudJob?.cancel()
+            passiveHudJob = null
+            return
+        }
+        if (passiveHudJob?.isActive == true) return
+        passiveHudJob = scope.launch {
+            val passiveTrail = ArrayDeque<Pair<Float, Float>>()
+            val recentFixStore = RecentMinimapFix(
+                java.io.File(java.io.File(replayPath).absoluteFile.parentFile, "last_verified_fix.csv")
+            )
+            val passiveSpatialMem = UnifiedSpatialExperienceMemory(
+                java.io.File(java.io.File(replayPath).absoluteFile.parentFile, "unified_spatial_memory.csv")
+            )
+            var passiveX = (lastVerifiedPos ?: recentFixStore.load())?.x ?: -173.5f
+            var passiveY = (lastVerifiedPos ?: recentFixStore.load())?.y ?: 475.5f
+            var hasPassiveGps = lastVerifiedPos != null
+            var passiveNcc = 0f
+            var passiveTick = 0
+            var lastGlobalAttemptTick = -99
+
+            while (isActive) {
+                if (activeJob?.isActive == true || _snapshot.value.running) {
+                    delay(600L)
+                    continue
+                }
+                val shizukuStatus = runCatching { executor.refreshStatus() }.getOrNull()
+                if (shizukuStatus == null || !shizukuStatus.isReady) {
+                    val cur = _hudTelemetry.value
+                    _hudTelemetry.value = cur.copy(
+                        updatedEpochMs = System.currentTimeMillis(),
+                        running = false,
+                        missionLabel = "实时监控 · 请先启动 Shizuku",
+                        specialistLabel = "等待 Shizuku",
+                        statusLine = shizukuStatus?.detail ?: "Shizuku 未运行或未授权，无法读取画面与实时定位"
+                    )
+                    delay(1500L)
+                    continue
+                }
+                val pkg = genshinPackageProvider()
+                val fg = runCatching { isPackageForeground(pkg) }.getOrDefault(false)
+                if (!fg) {
+                    val cur = _hudTelemetry.value
+                    _hudTelemetry.value = cur.copy(
+                        updatedEpochMs = System.currentTimeMillis(),
+                        running = false,
+                        missionLabel = "实时监控 · 未在原神前台",
+                        specialistLabel = "待命中",
+                        statusLine = "请切回原神画面以启动实时 GPS 与感知监控"
+                    )
+                    delay(1500L)
+                    continue
+                }
+
+                val frameBytes = runCatching { captureJpegBytes() }.getOrNull()
+                if (frameBytes == null) {
+                    delay(900L)
+                    continue
+                }
+                val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameBytes.size)
+                if (bmp == null) {
+                    delay(900L)
+                    continue
+                }
+                try {
+                    passiveTick++
+                    val snap = stateClassifier.classify(bmp, isGenshinForeground = true)
+                    val feat = featureExtractor.extract(
+                        bitmap = bmp,
+                        targetBearingNorm = 0f,
+                        prevLy = 0f,
+                        prevRx = 0f
+                    )
+                    val headingRad = kotlin.math.atan2(feat.headingSin.toDouble(), feat.headingCos.toDouble())
+                    val localizer = minimapLocalizerProvider()
+                    if (localizer != null && snap.minimapPresent) {
+                        val tryLocal = if (hasPassiveGps || lastVerifiedPos != null) {
+                            localizer.localize(
+                                frameBitmap = bmp,
+                                priorPos = NavPoint(passiveX, passiveY),
+                                headingRad = headingRad,
+                                searchRadiusUnits = 112f,
+                                forceGlobal = false
+                            )
+                        } else null
+                        val needGlobal = (tryLocal == null || tryLocal.ncc < 0.44f) &&
+                            (!hasPassiveGps || passiveTick - lastGlobalAttemptTick >= 4)
+                        val fix = if (needGlobal) {
+                            lastGlobalAttemptTick = passiveTick
+                            localizer.localize(
+                                frameBitmap = bmp,
+                                priorPos = NavPoint(passiveX, passiveY),
+                                headingRad = headingRad,
+                                forceGlobal = true
+                            )
+                        } else tryLocal
+
+                        val minNcc = if (hasPassiveGps && !needGlobal) 0.38f else 0.52f
+                        if (fix != null && fix.ncc >= minNcc) {
+                            passiveX = fix.pos.x
+                            passiveY = fix.pos.y
+                            passiveNcc = fix.ncc
+                            hasPassiveGps = true
+                            lastVerifiedPos = fix.pos
+                            if (passiveTrail.isEmpty() ||
+                                kotlin.math.hypot(
+                                    (passiveX - passiveTrail.last().first).toDouble(),
+                                    (passiveY - passiveTrail.last().second).toDouble()
+                                ) >= 2.5
+                            ) {
+                                passiveTrail.addLast(passiveX to passiveY)
+                                while (passiveTrail.size > 160) passiveTrail.removeFirst()
+                            }
+                        }
+                    }
+
+                    val modeHint = when {
+                        snap.isGamepadReady -> "手动监控 · 手柄就绪"
+                        snap.needsSwitchToGamepad -> "手动监控 · 触屏(需切手柄)"
+                        else -> "手动监控 · ${snap.state.labelZh}"
+                    }
+                    val snapNow = _snapshot.value
+                    _hudTelemetry.value = _hudTelemetry.value.copy(
+                        updatedEpochMs = System.currentTimeMillis(),
+                        running = false,
+                        tick = passiveTick,
+                        missionLabel = modeHint,
+                        specialistLabel = if (hasPassiveGps) "实时定位中" else "全局搜图定位中",
+                        statusLine = snap.detail,
+                        hasGps = hasPassiveGps,
+                        worldX = passiveX,
+                        worldY = passiveY,
+                        mapId = 2,
+                        layer = 0,
+                        headingRad = headingRad,
+                        gpsNcc = passiveNcc,
+                        trail = passiveTrail.toList(),
+                        spatialCells = passiveSpatialMem.snapshotHudCells(passiveX, passiveY, 2, 0),
+                        clearSectors5 = floatArrayOf(
+                            feat.clearFarLeft,
+                            feat.clearLeft,
+                            feat.clearCenter,
+                            feat.clearRight,
+                            feat.clearFarRight
+                        ),
+                        hpRatio = if (snap.activeHpRatio in 0.01f..1f) snap.activeHpRatio else feat.hpRatio,
+                        staminaRatio = feat.staminaRatio,
+                        staminaSwimFeasible = feat.v8.staminaSwimFeasible,
+                        staminaClimbFeasible = feat.v8.staminaClimbFeasible,
+                        postureLabel = feat.postureLabel,
+                        motionFlow = feat.motionFlow,
+                        stuckScore = feat.stuckScore,
+                        combatDangerScore = maxOf(feat.combatDangerScore, snap.combatScore),
+                        spatialCellCount = passiveSpatialMem.size(),
+                        uiRouteSummary = uiRouteStore.summaryLine(),
+                        recentLogs = snapNow.recentLogs.take(8)
+                    )
+                } finally {
+                    bmp.recycle()
+                }
+                delay(850L)
+            }
+        }
     }
 
     /**

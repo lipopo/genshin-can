@@ -47,7 +47,7 @@ class FloatingAgentOverlayService : Service() {
     private lateinit var params: WindowManager.LayoutParams
     private lateinit var rootContainer: FrameLayout
     private lateinit var ballView: TextView
-    private lateinit var panelView: LinearLayout
+    private lateinit var panelView: ScrollView
 
     // Live panel widgets updated from AgentWorkflowBrain.snapshot
     private lateinit var tvStateBadge: TextView
@@ -113,6 +113,9 @@ class FloatingAgentOverlayService : Service() {
         windowManager.addView(rootContainer, params)
 
         externalHudController = ExternalDisplayHudController(this)
+        ExternalHudBus.extendedMapPatchProvider = { wx, wy ->
+            brain().renderExtendedMapPatch(wx, wy)
+        }
         externalHudController.start(autoTakeover = true)
 
         observeBrainState()
@@ -139,6 +142,7 @@ class FloatingAgentOverlayService : Service() {
     override fun onDestroy() {
         _isRunning.value = false
         uiScope.cancel()
+        runCatching { brain().setExternalHudActive(false) }
         runCatching {
             if (::externalHudController.isInitialized) {
                 externalHudController.stop()
@@ -160,17 +164,19 @@ class FloatingAgentOverlayService : Service() {
             brain().snapshot.collect { snap ->
                 updateBallAppearance(snap)
                 updatePanelWidgets(snap)
-                // Keep external HUD status synced even while idle/between traversal steps
-                val curHud = brain().hudTelemetry.value
-                externalHudController.updateTelemetry(
-                    curHud.copy(
-                        running = snap.running,
-                        missionLabel = snap.mission?.labelZh ?: curHud.missionLabel,
-                        specialistLabel = snap.specialist.labelZh,
-                        statusLine = snap.statusLine,
-                        recentLogs = snap.recentLogs.take(8)
+                // Keep external HUD status synced while a mission is active; when idle, passive HUD telemetry drives it
+                if (snap.running) {
+                    val curHud = brain().hudTelemetry.value
+                    externalHudController.updateTelemetry(
+                        curHud.copy(
+                            running = true,
+                            missionLabel = snap.mission?.labelZh ?: curHud.missionLabel,
+                            specialistLabel = snap.specialist.labelZh,
+                            statusLine = snap.statusLine,
+                            recentLogs = snap.recentLogs.take(8)
+                        )
                     )
-                )
+                }
             }
         }
         uiScope.launch {
@@ -181,6 +187,7 @@ class FloatingAgentOverlayService : Service() {
         uiScope.launch {
             externalHudController.status.collect { ext ->
                 updateExternalHudWidgets(ext)
+                brain().setExternalHudActive(ext.active)
             }
         }
     }
@@ -209,13 +216,14 @@ class FloatingAgentOverlayService : Service() {
         expanded = expand
         ballView.visibility = if (expand) View.GONE else View.VISIBLE
         panelView.visibility = if (expand) View.VISIBLE else View.GONE
-        // Keep panel comfortably inside visible screen bounds
+        // Keep expanded floating panel comfortably inside Display 0 bounds (never clipped half-offscreen!)
         val dm = resources.displayMetrics
         if (expand) {
             val panelW = dp(336)
-            val panelH = dp(410)
+            val maxPanelH = (dm.heightPixels * 0.84f).toInt().coerceAtLeast(dp(260))
+            panelView.layoutParams = FrameLayout.LayoutParams(panelW, maxPanelH)
             params.x = params.x.coerceIn(dp(12), (dm.widthPixels - panelW - dp(12)).coerceAtLeast(dp(12)))
-            params.y = params.y.coerceIn(dp(24), (dm.heightPixels - panelH - dp(24)).coerceAtLeast(dp(24)))
+            params.y = params.y.coerceIn(dp(16), (dm.heightPixels - maxPanelH - dp(16)).coerceAtLeast(dp(16)))
         }
         runCatching { windowManager.updateViewLayout(rootContainer, params) }
     }
@@ -279,13 +287,20 @@ class FloatingAgentOverlayService : Service() {
         }
     }
 
-    private fun buildPanelView(): LinearLayout {
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+    private fun buildPanelView(): ScrollView {
+        val outerScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
             layoutParams = FrameLayout.LayoutParams(dp(336), FrameLayout.LayoutParams.WRAP_CONTENT)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
             background = roundRectDrawable("#EC121724", "#D4B06A", dp(1), dp(16))
             elevation = dp(12).toFloat()
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
 
         // 1. Draggable Header Bar
@@ -499,8 +514,9 @@ class FloatingAgentOverlayService : Service() {
         }
         logScroll.addView(tvLogs)
         panel.addView(logScroll)
+        outerScroll.addView(panel)
 
-        return panel
+        return outerScroll
     }
 
     private fun updateBallAppearance(snap: AgentBrainSnapshot) {
