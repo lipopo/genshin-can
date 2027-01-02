@@ -27,22 +27,76 @@ internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
         }
     }
     if (redRows >= 2) return (width / (w * .20f)).coerceIn(.02f, .26f)
+
+    // Calibrated core-row HP bar reader (stride=1 on exact bar band y=0.916..0.940):
+    // Excludes green grass above/below the bar and bridges the center white "16751/19467" digits!
+    val maxTextGap = maxOf(10, (24f * w / 960f).toInt())
+    val rowWidths = IntArray(32)
+    var rowCount = 0
+    var coreRedRows = 0
+    val yStart = (h * .916f).toInt().coerceIn(0, h - 1)
+    val yEnd = (h * .940f).toInt().coerceIn(yStart + 1, h)
+    val xStart = (w * .392f).toInt().coerceIn(0, w - 1)
+    val xEnd = (w * .612f).toInt().coerceIn(xStart + 1, w)
+    for (y in yStart until yEnd) {
+        val rowOff = y * w
+        var firstX = -1
+        var lastX = -1
+        var greenCnt = 0
+        var redCnt = 0
+        for (x in xStart until xEnd) {
+            val pixel = pixels[rowOff + x]
+            val r = pixel shr 16 and 255
+            val g = pixel shr 8 and 255
+            val b = pixel and 255
+            val isBarGreen = g >= 180 && r in 88..208 && b <= 105 && (g - b) >= 92 && (g - r) >= 14
+            val isBarRed = r >= 175 && g <= 98 && b <= 98 && (r - g) >= 72 && (r - b) >= 60
+            if (isBarGreen || isBarRed) {
+                if (firstX < 0) {
+                    // Reject stray bright grass far to the right of the HP bar origin
+                    if (x > (w * .425f).toInt()) break
+                    firstX = x
+                    lastX = x
+                } else if (x - lastX <= maxTextGap) {
+                    lastX = x
+                } else {
+                    break
+                }
+                if (isBarGreen) greenCnt++ else redCnt++
+            }
+        }
+        val minPix = if (w < 640) 4 else 10
+        if (firstX >= 0 && (greenCnt + redCnt) >= minPix && rowCount < rowWidths.size) {
+            rowWidths[rowCount++] = lastX - firstX + 1
+            if (redCnt > greenCnt * 2) coreRedRows++
+        }
+    }
+    if (rowCount >= 2) {
+        // Use the median of the top-3 widest core rows (skips 1px rounded top/bottom border rows)
+        java.util.Arrays.sort(rowWidths, 0, rowCount)
+        val topN = minOf(3, rowCount)
+        val coreWidth = rowWidths[rowCount - 1 - (topN / 2)]
+        // Calibrated on real 16:10 frames: 100% HP (19467/19467) = 188px @ 960x600 (0.1958*w, 0.3133*h)
+        val fullBarWidth = maxOf(h * .313f, w * .196f)
+        val ratio = (coreWidth / fullBarWidth).coerceIn(.03f, 1f)
+        return if (coreRedRows * 2 > rowCount) ratio.coerceAtMost(.26f) else ratio
+    }
+
+    // Fallback for low-res synthetic frames where bar is dimmer/wider
     val stride = if (w < 640) 1 else 2
     var green = 0
     var red = 0
     var first = w
     var last = -1
-    for (y in (h * .905f).toInt() until (h * .945f).toInt() step stride) {
-        for (x in (w * .39f).toInt() until (w * .61f).toInt() step stride) {
+    for (y in (h * .915f).toInt() until (h * .940f).toInt() step stride) {
+        for (x in (w * .395f).toInt() until (w * .605f).toInt() step stride) {
             val pixel = pixels[y * w + x]
             val r = pixel shr 16 and 255
             val g = pixel shr 8 and 255
             val b = pixel and 255
             when {
-                (g > 170 && r > 90 && b < 110 && g > r) ||
-                    (g > 125 && r > 65 && b < 85 && (g - r) > 25 && (g - b) > 55) -> green++
-                (r > 180 && g < 105 && b < 105) ||
-                    (r > 115 && g < 75 && b < 75 && (r - g) > 55 && (r - b) > 55) -> red++
+                (g > 170 && r > 90 && b < 110 && g > r) -> green++
+                (r > 180 && g < 105 && b < 105) -> red++
                 else -> continue
             }
             first = minOf(first, x)
@@ -50,8 +104,7 @@ internal fun readActiveHpRatio(pixels: IntArray, w: Int, h: Int): Float {
         }
     }
     if (green + red < if (stride == 1) 4 else 6) return 0f
-    // Calibrated on real 16:10 frames from 6% HP through 100% HP (27947/27947 spans ~234px = 0.292 * h at 1280x800)
-    val fullBarWidth = maxOf(h * .292f, w * .165f)
+    val fullBarWidth = maxOf(h * .313f, w * .196f)
     val widthRatio = ((last - first + stride) / fullBarWidth).coerceIn(.03f, 1f)
     return if (red > green * 2) widthRatio.coerceAtMost(.26f) else widthRatio
 }
@@ -647,55 +700,63 @@ class GenshinFrameFeatureExtractor {
         // Keep openWorld=1 even at 1% HP while swimming (when A is hidden and only RB + cyan minimap arrow show!)
         val openWorld = if (cyanCount >= 15 && (hpRatio > 0f || aWhite > 0.03f || rbWhiteEarly > 0.035f)) 1f else 0f
 
-        // Scale-invariant curved stamina arc detector (covers full arc y: 0.36..0.64, x: 0.545..0.610!)
-        var yellowOrangePx = 0
-        var brightRedPx = 0
-        var crimsonWarnPx = 0
+        // Dense row-by-row thin curved stamina arc detector (rejects wide golden grass/foliage!)
+        var filledArcRows = 0
+        var crimsonArcRows = 0
         var stMinY = h
         var stMaxY = -1
         var stRedMinY = h
         var stRedMaxY = -1
-        val stY0 = (h * 0.36f).toInt()
-        val stY1 = (h * 0.64f).toInt()
-        val stX0 = (w * 0.545f).toInt()
-        val stX1 = (w * 0.610f).toInt()
-        var sty = stY0
-        while (sty < stY1) {
+        val stY0 = (h * 0.36f).toInt().coerceIn(0, h - 1)
+        val stY1 = (h * 0.64f).toInt().coerceIn(stY0 + 1, h)
+        val stX0 = (w * 0.540f).toInt().coerceIn(0, w - 1)
+        val stX1 = (w * 0.620f).toInt().coerceIn(stX0 + 1, w)
+        val maxStrokeW = maxOf(14, (w * 0.018f).toInt())
+        for (sty in stY0 until stY1) {
             val rowOff = sty * w
-            var stx = stX0
-            while (stx < stX1) {
+            var yCnt = 0
+            var yMinX = stX1
+            var yMaxX = -1
+            var rCnt = 0
+            var rMinX = stX1
+            var rMaxX = -1
+            for (stx in stX0 until stX1) {
                 val c = pixels[rowOff + stx]
                 val r = Color.red(c)
                 val g = Color.green(c)
                 val b = Color.blue(c)
-                if ((r > 200 && g > 140 && b < 75 && (r - b) > 125) ||
-                    (r > 180 && g in 65..145 && b < 68 && (r - g) > 35)
+                if ((r > 205 && g > 145 && b < 74 && (r - b) > 132) ||
+                    (r > 185 && g in 65..145 && b < 68 && (r - g) > 38)
                 ) {
-                    yellowOrangePx++
-                    if (sty < stMinY) stMinY = sty
-                    if (sty > stMaxY) stMaxY = sty
-                } else if (r > 145 && g < 75 && b < 75 && (r - g) > 78) {
-                    // Critical low stamina (<18%) flashes the arc crimson-red; filled tip is bright red (r>215)
-                    crimsonWarnPx++
-                    if (r > 210) {
-                        brightRedPx++
-                        if (sty < stRedMinY) stRedMinY = sty
-                        if (sty > stRedMaxY) stRedMaxY = sty
-                    }
+                    yCnt++
+                    if (stx < yMinX) yMinX = stx
+                    if (stx > yMaxX) yMaxX = stx
+                } else if (r > 170 && g < 72 && b < 72 && (r - g) > 95) {
+                    rCnt++
+                    if (stx < rMinX) rMinX = stx
+                    if (stx > rMaxX) rMaxX = stx
                 }
-                stx += 2
             }
-            sty += 2
+            // Genuine stamina arc is a crisp thin vertical stroke (2..maxStrokeW px wide per row)
+            if (yCnt in 2..maxStrokeW && (yMaxX - yMinX) <= maxStrokeW + 3) {
+                filledArcRows++
+                if (sty < stMinY) stMinY = sty
+                if (sty > stMaxY) stMaxY = sty
+            } else if (rCnt in 2..maxStrokeW && (rMaxX - rMinX) <= maxStrokeW + 3) {
+                crimsonArcRows++
+                if (sty < stRedMinY) stRedMinY = sty
+                if (sty > stRedMaxY) stRedMaxY = sty
+            }
         }
-        val fullArcHeight = (0.145f * h).coerceAtLeast(24f)
+        val fullArcHeight = (0.160f * h).coerceAtLeast(24f)
         val rawStaminaRatio = when {
-            crimsonWarnPx >= 10 && yellowOrangePx < 6 -> {
-                val rSpan = if (stRedMaxY >= stRedMinY) (stRedMaxY - stRedMinY + 2).toFloat() else 0f
-                (rSpan / fullArcHeight).coerceIn(0.04f, 0.19f)
+            crimsonArcRows >= 5 && filledArcRows < 5 && stRedMaxY >= stRedMinY -> {
+                val rSpan = (stRedMaxY - stRedMinY + 1).toFloat()
+                if (crimsonArcRows >= rSpan * 0.35f) (rSpan / fullArcHeight).coerceIn(0.04f, 0.20f) else -1f
             }
-            yellowOrangePx >= 6 && stMaxY >= stMinY -> {
-                val ySpan = (stMaxY - stMinY + 2).toFloat()
-                (ySpan / fullArcHeight).coerceIn(0.18f, 1.0f)
+            filledArcRows >= 6 && stMaxY >= stMinY -> {
+                val ySpan = (stMaxY - stMinY + 1).toFloat()
+                if (filledArcRows >= ySpan * 0.42f) (ySpan / fullArcHeight).coerceIn(0.14f, 1.0f) else -1f
             }
             else -> -1f
         }

@@ -122,6 +122,12 @@ class FloatingAgentOverlayService : Service() {
         ExternalHudBus.onExecutePlannedRoute = { plan ->
             brain().startHudPlannedRoute(plan)
         }
+        ExternalHudBus.onEmergencyStop = {
+            brain().stop("外屏快捷键急停")
+        }
+        ExternalHudBus.onRequestKeyScan = {
+            scanHardwareSideKeyOnce()
+        }
         externalHudController.start(autoTakeover = true)
 
         observeBrainState()
@@ -164,6 +170,49 @@ class FloatingAgentOverlayService : Service() {
 
     private fun brain(): AgentWorkflowBrain =
         (application as TeyvatApp).container.agentWorkflowBrain
+
+    private var hardwareKeyScanJob: kotlinx.coroutines.Job? = null
+
+    /**
+     * One-shot 4-second read-only hardware side-key scan via Shizuku `getevent`, strictly
+     * ignoring touchscreens, styluses, haptics, and Xbox virtual/physical gamepads.
+     */
+    private fun scanHardwareSideKeyOnce() {
+        hardwareKeyScanJob?.cancel()
+        val shizuku = (application as TeyvatApp).container.shizukuManager
+        hardwareKeyScanJob = uiScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val cmd = """
+                skip=""
+                for p in /sys/class/input/event*/device/name; do
+                  n=$(cat "${'$'}p" 2>/dev/null)
+                  case "${'$'}n" in
+                    *Touch*|*Pen*|*Xbox*|*haptic*|*Headset*)
+                      ev=$(echo "${'$'}p" | sed 's|/sys/class/input/\(event[0-9]*\)/.*|/dev/input/\1|')
+                      skip="${'$'}skip -e ${'$'}ev:"
+                      ;;
+                  esac
+                done
+                if [ -n "${'$'}skip" ]; then
+                  timeout 4 getevent -q 2>/dev/null | grep -v ${'$'}skip | grep -m 1 " 0001 .* 00000001"
+                else
+                  timeout 4 getevent -q 2>/dev/null | grep -m 1 " 0001 .* 00000001"
+                fi
+            """.trimIndent()
+            val res = runCatching { shizuku.execShell(cmd, timeoutMs = 5500L) }.getOrNull() ?: return@launch
+            for (line in res.stdout.lineSequence()) {
+                val devPath = line.substringBefore(':').trim()
+                val scan = HudShortcutMapper.parseLinuxEvKeyDownScanCode(line) ?: continue
+                // Skip known touch/gamepad key ranges (BTN_TOUCH=0x14a, BTN_GAMEPAD=0x130..0x13e)
+                if (scan in 0x130..0x14f) continue
+                val devName = devPath.substringAfterLast('/').ifBlank { "hid-key" }
+                val key = CapturedHardwareKey(keyCode = 0, scanCode = scan, deviceName = devName)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    ExternalHudBus.dispatchHardwareKey(key)
+                }
+                break
+            }
+        }
+    }
 
     private fun observeBrainState() {
         uiScope.launch {
@@ -504,6 +553,28 @@ class FloatingAgentOverlayService : Service() {
         extHudRow.addView(hSpace(dp(6)))
         extHudRow.addView(btnGrabExternalHud, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f))
         panel.addView(extHudRow)
+        panel.addView(vSpace(dp(4)))
+
+        val extQuickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        extQuickRow.addView(makeActionBtn("＋放大", "#18324F", "#DCEEFF") {
+            ExternalHudBus.dispatchShortcutAction(HudShortcutAction.ZOOM_IN)
+        })
+        extQuickRow.addView(hSpace(dp(4)))
+        extQuickRow.addView(makeActionBtn("－缩小", "#18324F", "#DCEEFF") {
+            ExternalHudBus.dispatchShortcutAction(HudShortcutAction.ZOOM_OUT)
+        })
+        extQuickRow.addView(hSpace(dp(4)))
+        extQuickRow.addView(makeActionBtn("⌖跟随", "#18324F", "#DCEEFF") {
+            ExternalHudBus.dispatchShortcutAction(HudShortcutAction.TOGGLE_FOLLOW)
+        })
+        extQuickRow.addView(hSpace(dp(4)))
+        extQuickRow.addView(makeActionBtn("🌿资源", "#18324F", "#DCEEFF") {
+            ExternalHudBus.dispatchShortcutAction(HudShortcutAction.CYCLE_RESOURCE)
+        })
+        panel.addView(extQuickRow)
         panel.addView(vSpace(dp(6)))
 
         // 5. Compact Live Log Box

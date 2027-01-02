@@ -16,6 +16,8 @@
 | Component | File | Responsibility |
 |---|---|---|
 | HD Tile Cache (`1u/px` & `2u/px`) | [HudHdTileCache.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/HudHdTileCache.kt) | Fetches MiHoYo official `map/info` manifest once and lazily caches `256×256` WebP OSS tiles (`1u/px` & `2u/px`, 4× sharper than offline `4u/px`) into app-private `cacheDir/hud_hd_tiles/` + 96-tile LRU RAM cache, with instant offline fallback to `teyvat_minimap_atlas.jpg` and `gather_tiles.bin`. |
+| Official Map Icon Cache | [HudMapIconCache.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/HudMapIconCache.kt) | Parses MiHoYo official `map/label/tree` and disk/LRU-caches real PNG icons (`七天神像`, `传送锚点`, `秘境`, and all 91 materials) in `cacheDir/hud_icons/`. |
+| Side-Key Shortcut Mapper | [HudShortcutMapper.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/HudShortcutMapper.kt) | Maps default keyboard/HID shortcuts and learned custom `(keyCode, scanCode)` bindings from external display side keys (with SharedPreferences persistence and Linux `getevent` `EV_KEY` key-down parsing). |
 | Resource Catalog & Box Planner | [HudMapResourceCatalog.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/HudMapResourceCatalog.kt) | Spatial-indexed (`512u` grid) loader for all **18,435** surface nodes (`gather_surface.csv`, 91 materials) and surface teleport anchors (`teyvat_world_meta.json`); powers drag box-selection auto-planning (`Nearest-Neighbor + 2-opt + A*`) and per-stop tap toggling (micro-tweak). |
 | Telemetry & Scale Math | [JevHudTelemetry.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/JevHudTelemetry.kt) | Immutable `JevHudTelemetry` carrying exact numeric JEV input features, long-range macro & short-term local targets, `HudSceneMode` (`OVERLAND_TACTICAL`, `COMBAT_TACTICAL`, `STORY_DIALOG`), `HudScaleMetrics`, `TeyvatMapViewport`, and `ExternalWindowFitCheck`. |
 | Interactive V2 HUD Renderer | [JevTacticalHudView.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/JevTacticalHudView.kt) | Pure hardware-accelerated `Canvas` HUD with touch/mouse zoom (`+`/`-`/wheel/pinch), pan, follow toggle, material filter cycling, drag box-selection route planning, and scenario-adaptive feature panels. |
@@ -28,7 +30,9 @@
 
 ### Left Panel (62% in `WIDE_COCKPIT`) — Interactive HD Big Map
 - **Multi-tier tiles**: Immediate offline `4u/px` backdrop overlaid seamlessly with cached **`1u/px` / `2u/px` HD WebP tiles**.
-- **Floating Map Controls (top-right)**: `▢框选` (Box-Selection Planner) · `🌿全部 / 单一材料 / 关` (18,435 resource filter) · `⌖跟随 / ✋自由` (camera follow/pan) · `＋` / `－` (zoom `160u–4096u`, plus pinch & mouse wheel).
+- **Clean Default Markers & Official Icons**: Defaults to `资源:关` (renders only official MiHoYo PNG icons for `七天神像`, `传送锚点`, `秘境`). Enabling resources cycles materials with official MiHoYo material PNG icons and screen-space decluttering (`minSpacing = 2.15 × pinR`).
+- **Right-Edge Vertical Control Dock (below ZUI's top `0..52px` caption bar)**: `＋ 放大` · `－ 缩小` · `⌖ 跟随 / ✋ 自由` · `🌿 资源:关 / 材料` · `▢ 框选` · `⌨ 键位` (with double-buffered hit targets, exact-first hit detection, instant feedback toast, and Floating Ball quick-zoom backup buttons).
+- **External Monitor Side-Key Capture & Mapping (`⌨ 键位`)**: Captures hardware keys via both `ExternalHudActivity.dispatchKeyEvent` and one-shot Shizuku `getevent` scanning (strictly ignoring touchscreens, pens, and Xbox gamepads), then binds any captured `(keyCode, scanCode)` to Zoom In / Zoom Out / Follow / Resource / Box-Select / Emergency Stop and persists across restarts.
 - **Goal Hierarchy**:
   - **Long-Range Macro Target**: magenta-gold diamond + dashed guide line + offscreen distance arrow.
   - **Short-Term Local Target**: pulsing coral-red reticle.
@@ -46,13 +50,20 @@
 
 ---
 
-## 4. Verification Summary
+## 4. Telemetry, Combat & Respawn Accuracy Fixes
+
+- **HP Calibration (`GenshinFeatureExtractor.readActiveHpRatio`)**: Calibrated stride-1 core-row scan (`y ∈ [0.916..0.940]`, vivid lime-green `#8CE258` / low-HP red, bridges center `"HP/Max"` text, median of top-3 core rows divided by `max(0.313·h, 0.196·w)` + 3-frame median smoothing). Eliminates green-grass flicker and reduces error on `16751/19467 (86.05%)` from `93%` to `86.6%`.
+- **Stamina Calibration (`GenshinFeatureExtractor`)**: Dense stride-1 thin-stroke arc scan (`y ∈ [0.36..0.64], x ∈ [0.540..0.620]`) rejecting wide golden foliage + 3-frame median smoothing.
+- **Combat False-Positive Rejection (`GenshinScreenStateClassifier.detectCombatSignals`)**: Excludes Paimon's top-left red `!` badge (`x < 0.075, y < 0.05`) from `mmRed`, requires an actual enemy cue (`barX != null || chevron || (mmScore >= 0.72 && hpDrop > 0)`), and applies 2-frame combat hysteresis on the HUD.
+- **Post-Teleport Minimap Sync (`AgentWorkflowBrain`)**: Entering `LOADING_SCREEN` / `WORLD_MAP` / `DEATH_REVIVE` or missing 2 consecutive local minimap fixes immediately resets stale GPS state and triggers All-Teyvat global minimap localization on the next gameplay frame (no need to open the World Map).
+- **Death/Respawn Path Replanning (`AgentWorkflowBrain`)**: On `DEATH_REVIVE`, `LOADING_SCREEN`, or any trusted GPS jump `> 120u`, discards stale pre-death `waypoints`, resets `OverlandPilot` / `UnifiedNavigationCore` / `GatherRuntime`, and replans fresh routes directly from the new respawn location.
+
+---
+
+## 5. Verification Summary
 
 - **JVM Unit Tests** ([JevExternalHudTest.kt](../app/src/test/java/com/teyvat/companion/core/shizuku/JevExternalHudTest.kt)):
-  - Verified `HdTileScheme` manifest parsing, zoom tier selection (`1u/px`, `2u/px`, `4u/px`), and exact OSS crop URL math.
-  - Verified `HudMapResourceCatalog` spatial query, `Nearest-Neighbor + 2-opt + A*` box-selection route planning, and `toggleStop` micro-tweaking.
-  - Verified `HudLayoutTier`, `HudScaleMetrics` (`720p`–`4K`), `TeyvatMapViewport`, `ExternalDisplaySelector`, and `ExternalWindowFitCheck` (including Lenovo ZUI PC-mode `y=+52px` offset detection).
+  - Verified `OfficialMapIconCatalog.parseLabelIcons`, `HudShortcutMapper` (defaults, custom `(keyCode, scanCode)` bind/persistence, Linux `EV_KEY` key-down parser), `HdTileScheme`, `HudMapResourceCatalog` (`Nearest-Neighbor + 2-opt + A*` + `toggleStop`), `HudLayoutTier`, `HudScaleMetrics`, and `ExternalWindowFitCheck`.
   - Full `:app:testDebugUnitTest :app:assembleDebug --offline` suite passed (`BUILD SUCCESSFUL`).
 - **Real Device Verification (`farmer-pad:5555` + `CD160FH` 1920×1080 HDMI)**:
-  - Verified full-bleed `(0,0)–(1920,1080)` projection on `CD160FH` with ZUI PC-mode promotion, Display-0 `screencap` pinning, and All-Teyvat passive GPS locking onto Inazuma Araumi at `GPS (3445, 4693) L0 · NCC=0.92`.
-  - Note: `farmer-pad:5555` went off-network (`No route to host`) right after the V2 APK finished compiling; install `app/build/outputs/apk/debug/app-debug.apk` once reconnected to verify the V2 HD tiles and interactive box-selection live on `CD160FH`.
+  - Verified full-bleed `(0,0)–(1920,1080)` projection on `CD160FH` with ZUI PC-mode promotion, `HD 1u` official tiles, clean official MiHoYo icons (`七天神像`, `传送锚点`, `秘境`, `风车菊`), and live Display-2 touch interaction (`＋ 放大` -> `420u → 302u` + toast, `🌿 资源` -> official decluttered material PNGs, `⌨ 键位` -> key-capture binding bar).

@@ -38,6 +38,33 @@ internal object ExternalHudBus {
     var onExecutePlannedRoute: ((HudBoxRoutePlan) -> Unit)? = null
 
     @Volatile
+    var onEmergencyStop: (() -> Unit)? = null
+
+    @Volatile
+    var onRequestKeyScan: (() -> Unit)? = null
+
+    @Volatile
+    private var keyHandler: ((CapturedHardwareKey) -> Boolean)? = null
+
+    @Volatile
+    private var shortcutHandler: ((HudShortcutAction) -> Unit)? = null
+
+    fun setInteractiveHandlers(
+        onKey: ((CapturedHardwareKey) -> Boolean)?,
+        onAction: ((HudShortcutAction) -> Unit)?
+    ) {
+        keyHandler = onKey
+        shortcutHandler = onAction
+    }
+
+    fun dispatchHardwareKey(key: CapturedHardwareKey): Boolean =
+        keyHandler?.invoke(key) ?: false
+
+    fun dispatchShortcutAction(action: HudShortcutAction) {
+        shortcutHandler?.invoke(action)
+    }
+
+    @Volatile
     private var activeActivityRef: WeakReference<ExternalHudActivity>? = null
 
     @Volatile
@@ -455,6 +482,10 @@ class ExternalDisplayHudController(
             val view = JevTacticalHudView(displayCtx, serviceContext.assets, serviceContext.cacheDir).apply {
                 updateTelemetry(latestTelemetry)
             }
+            ExternalHudBus.setInteractiveHandlers(
+                onKey = { key -> view.handleHardwareKey(key) },
+                onAction = { act -> view.performShortcutAction(act) }
+            )
             val lp = WindowManager.LayoutParams(
                 if (desc.widthPx > 0) desc.widthPx else WindowManager.LayoutParams.MATCH_PARENT,
                 if (desc.heightPx > 0) desc.heightPx else WindowManager.LayoutParams.MATCH_PARENT,

@@ -897,9 +897,9 @@ class GenshinScreenStateClassifier {
         h: Int,
         activeHp: Float
     ): CombatSignals {
-        // 1. Minimap red aggro border (x=0.04..0.18, y=0.02..0.24)
-        val mmRed = fracPixels(pixels, w, h, 0.04f, 0.18f, 0.02f, 0.24f, 4) { r, g, b ->
-            r > 180 && g < 90 && b < 90 && (r - g) > 95
+        // 1. Minimap red aggro border (x=0.075..0.18, y=0.05..0.24 — excludes Paimon's red '!' badge at top-left!)
+        val mmRed = fracPixels(pixels, w, h, 0.075f, 0.18f, 0.05f, 0.24f, 4) { r, g, b ->
+            r > 185 && g < 85 && b < 85 && (r - g) > 105
         }
         // 2. Floating crimson enemy HP bars AND neon-crimson off-screen aggro chevron arrows
         //    (`x=0.14..0.86, y=0.10..0.90`). Extending to y=0.90 catches BOTH low-profile Slimes
@@ -993,14 +993,17 @@ class GenshinScreenStateClassifier {
             // JPEG often leaves just one strong row. Keep the original chevron sampling density.
             y++
         }
-        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.045f) 0.35f else 0f
-        val mmScore = (mmRed / 0.040f).coerceIn(0f, 1f)
+        val hpDrop = if (prevActiveHp > 0.05f && (prevActiveHp - activeHp) > 0.055f) 0.35f else 0f
+        val mmScore = (mmRed / 0.045f).coerceIn(0f, 1f)
         val barScore = if (barX != null) 1f else 0f
-        val chevScore = if (chevTotal >= 10) (chevTotal / 22f).coerceIn(0f, 1f) else 0f
-        val score = (0.55f * mmScore + 0.60f * maxOf(barScore, chevScore) + hpDrop).coerceIn(0f, 1f)
-        val chevron = chevTotal >= 8
+        val chevScore = if (chevTotal >= 14) (chevTotal / 24f).coerceIn(0f, 1f) else 0f
+        val score = (0.45f * mmScore + 0.65f * maxOf(barScore, chevScore) + hpDrop).coerceIn(0f, 1f)
+        val chevron = chevTotal >= 14
+        // Prevent false combat alarms with zero enemy target: require an actual enemy bar, verified
+        // aggro chevron, OR strong simultaneous minimap aggro ring + real HP damage!
+        val hasTargetCue = barX != null || chevron || (mmScore >= 0.72f && hpDrop > 0f)
         val dirHint = barX ?: if (chevron) (chevRight - chevLeft).toFloat() / chevTotal else 0f
-        return CombatSignals(score >= 0.40f, score, dirHint, barX != null || chevron || residualBar,
+        return CombatSignals(hasTargetCue && score >= 0.45f, score, dirHint, barX != null || chevron || residualBar,
             barX, barY, barSpan, chevron)
     }
 

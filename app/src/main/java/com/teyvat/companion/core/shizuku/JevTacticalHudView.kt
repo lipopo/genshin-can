@@ -74,17 +74,26 @@ class JevTacticalHudView(
     private var released = false
 
     private val hdTileCache = HudHdTileCache(cacheDir)
+    private val mapIconCache = HudMapIconCache(cacheDir)
+    private val shortcutPrefs = context.getSharedPreferences("jev_hud_shortcuts", Context.MODE_PRIVATE)
+    private val shortcutMapper = HudShortcutMapper(
+        HudShortcutMapper.importBindings(shortcutPrefs.getString("custom_bindings", null))
+    )
     private var scale: HudScaleMetrics = HudScaleMetrics.forViewport(1280, 720)
     private fun u(v: Float): Float = v * scale.uiScale
 
-    // Interactive map camera & tool state
+    // Interactive map camera & tool state (default CLEAN map: official Waypoints/Statues only!)
     private var zoomSpanUnits: Float = 420f
     private var followPlayer: Boolean = true
     private var manualCenterX: Float = -173.5f
     private var manualCenterY: Float = 475.5f
-    private var showResources: Boolean = true
-    private var materialFilterIndex: Int = -1 // -1 = all materials, >=0 = index in catalog.materialFilterOptions
+    private var showResources: Boolean = false
+    private var materialFilterIndex: Int = 0 // defaults to first curated specialty when enabled
     private var boxSelectMode: Boolean = false
+    private var keyCaptureMode: Boolean = false
+    private var lastCapturedKey: CapturedHardwareKey? = null
+    private var toastText: String = ""
+    private var toastUntilMs: Long = 0L
     private var boxDragging: Boolean = false
     private var boxStartScreenX: Float = 0f
     private var boxStartScreenY: Float = 0f
@@ -93,11 +102,15 @@ class JevTacticalHudView(
     private var activeBoxPlan: HudBoxRoutePlan? = null
     private var activeHdZoomLabel: String = "离线4u"
 
-    // Touch / drag bookkeeping
+    // Double-buffered touch hit targets so redraws while moving NEVER clear active buttons!
     private var lastMapInner = RectF()
     private var lastMapViewport: TeyvatMapViewport? = null
-    private val hitButtons = ArrayList<Pair<RectF, () -> Unit>>(10)
-    private val stopHitTargets = ArrayList<Pair<RectF, Int>>(32)
+    @Volatile
+    private var activeHitButtons: List<Pair<RectF, () -> Unit>> = emptyList()
+    private val pendingHitButtons = ArrayList<Pair<RectF, () -> Unit>>(16)
+    @Volatile
+    private var activeStopHitTargets: List<Pair<RectF, Int>> = emptyList()
+    private val pendingStopHitTargets = ArrayList<Pair<RectF, Int>>(32)
     private var draggingPan = false
     private var lastTouchX = 0f
     private var lastTouchY = 0f
@@ -218,9 +231,86 @@ class JevTacticalHudView(
     fun release() {
         released = true
         hdTileCache.release()
+        mapIconCache.release()
         val bmp = atlasBitmap
         atlasBitmap = null
         runCatching { bmp?.recycle() }
+    }
+
+    private fun showHudToast(msg: String) {
+        toastText = msg
+        toastUntilMs = System.currentTimeMillis() + 2200L
+        postInvalidate()
+    }
+
+    fun handleHardwareKey(key: CapturedHardwareKey): Boolean {
+        android.util.Log.i("TeyvatExtHud", "KEY_CAPTURE ${key.shortLabel()} captureMode=$keyCaptureMode")
+        if (keyCaptureMode) {
+            lastCapturedKey = key
+            showHudToast("捕获按键: ${key.shortLabel()}")
+            return true
+        }
+        val action = shortcutMapper.resolve(key.keyCode, key.scanCode)
+        if (action != null) {
+            performShortcutAction(action)
+            return true
+        }
+        // Even outside capture mode, show a subtle hint when an unmapped external side-key arrives
+        lastCapturedKey = key
+        showHudToast("未映射侧键 ${key.shortLabel()} · 点「⌨键位」绑定")
+        return false
+    }
+
+    fun performShortcutAction(action: HudShortcutAction) {
+        post {
+            when (action) {
+                HudShortcutAction.ZOOM_IN -> {
+                    zoomSpanUnits = (zoomSpanUnits * 0.72f).coerceIn(MIN_ZOOM_SPAN, MAX_ZOOM_SPAN)
+                    showHudToast("🔍 放大 · 视野 ${zoomSpanUnits.toInt()}u")
+                }
+                HudShortcutAction.ZOOM_OUT -> {
+                    zoomSpanUnits = (zoomSpanUnits * 1.40f).coerceIn(MIN_ZOOM_SPAN, MAX_ZOOM_SPAN)
+                    showHudToast("🔍 缩小 · 视野 ${zoomSpanUnits.toInt()}u")
+                }
+                HudShortcutAction.TOGGLE_FOLLOW -> {
+                    followPlayer = !followPlayer
+                    if (followPlayer) {
+                        manualCenterX = telemetry.worldX
+                        manualCenterY = telemetry.worldY
+                    }
+                    showHudToast(if (followPlayer) "⌖ 已切回角色跟随" else "✋ 自由浏览模式")
+                }
+                HudShortcutAction.CYCLE_RESOURCE -> {
+                    cycleMaterialFilter()
+                }
+                HudShortcutAction.TOGGLE_BOX_SELECT -> {
+                    boxSelectMode = !boxSelectMode
+                    showHudToast(if (boxSelectMode) "▢ 拖框选择区域自动规划" else "已退出框选模式")
+                }
+                HudShortcutAction.EMERGENCY_STOP -> {
+                    ExternalHudBus.onEmergencyStop?.invoke()
+                    showHudToast("■ 已触发急停")
+                }
+            }
+            invalidate()
+        }
+    }
+
+    private fun cycleMaterialFilter() {
+        val cat = resourceCatalog
+        if (cat == null) {
+            showResources = !showResources
+        } else if (!showResources) {
+            showResources = true
+            materialFilterIndex = 0
+        } else if (materialFilterIndex < min(11, cat.materialFilterOptions.lastIndex)) {
+            materialFilterIndex++
+        } else {
+            showResources = false
+            materialFilterIndex = 0
+        }
+        val lbl = if (!showResources) "资源标点: 关 (仅锚点)" else "资源标点: ${currentMaterialFilter() ?: "全部"}"
+        showHudToast("🌿 $lbl")
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -259,13 +349,25 @@ class JevTacticalHudView(
                 touchMoved = false
                 lastTouchX = x
                 lastTouchY = y
-                // Check interactive pill buttons first
-                for ((rect, action) in hitButtons) {
-                    if (rect.contains(x, y)) {
-                        action()
-                        invalidate()
-                        return true
-                    }
+                // Two-pass double-buffered button hit test: exact rect first, then tight slop so
+                // vertically stacked dock buttons never steal each other's taps.
+                val buttons = activeHitButtons
+                val exactHit = buttons.firstOrNull { (rect, _) -> rect.contains(x, y) }
+                if (exactHit != null) {
+                    exactHit.second()
+                    invalidate()
+                    return true
+                }
+                val slopX = u(10f)
+                val slopY = u(2.5f)
+                val slopHit = buttons.firstOrNull { (rect, _) ->
+                    x >= rect.left - slopX && x <= rect.right + slopX &&
+                        y >= rect.top - slopY && y <= rect.bottom + slopY
+                }
+                if (slopHit != null) {
+                    slopHit.second()
+                    invalidate()
+                    return true
                 }
                 if (lastMapInner.contains(x, y)) {
                     if (boxSelectMode) {
@@ -323,7 +425,7 @@ class JevTacticalHudView(
                     val plan = activeBoxPlan
                     val cat = resourceCatalog
                     if (plan != null && cat != null) {
-                        for ((rect, nodeId) in stopHitTargets) {
+                        for ((rect, nodeId) in activeStopHitTargets) {
                             if (rect.contains(x, y)) {
                                 val t = telemetry
                                 activeBoxPlan = cat.toggleStop(
@@ -393,8 +495,8 @@ class JevTacticalHudView(
             lastDashScale = scale.uiScale
             dashedPaint.pathEffect = DashPathEffect(floatArrayOf(u(6f), u(4f)), 0f)
         }
-        hitButtons.clear()
-        stopHitTargets.clear()
+        pendingHitButtons.clear()
+        pendingStopHitTargets.clear()
 
         val t = telemetry
         val tier = HudLayoutTier.classify(width, height, resources.displayMetrics.density)
@@ -431,6 +533,9 @@ class JevTacticalHudView(
                 drawFeatureRightPanel(canvas, RectF(pad + mapW + pad, bodyTop, pad + bodyW, bodyTop + bodyH), t, compact = true)
             }
         }
+        // Atomically swap hit targets at end of frame so concurrent touches NEVER hit an empty list!
+        activeHitButtons = pendingHitButtons.toList()
+        activeStopHitTargets = pendingStopHitTargets.toList()
     }
 
     private fun drawMapPanel(canvas: Canvas, box: RectF, t: JevHudTelemetry, compact: Boolean) {
@@ -491,49 +596,93 @@ class JevTacticalHudView(
             gy += step
         }
 
-        // 3. Teleport Waypoints / Statues of the Seven from teyvat_world_meta.json
+        // 3. Official Real-Game Teleport Waypoints / Statues of the Seven / Domains (clean default map!)
         val cat = resourceCatalog
         if (cat != null && t.mapId == 2 && t.layer == 0) {
             val visAnchors = cat.queryAnchors(minWx, minWy, maxWx, maxWy)
             for (anc in visAnchors) {
                 val ax = inner.left + vp.worldToScreenX(anc.x)
                 val ay = inner.top + vp.worldToScreenY(anc.y)
-                val r = u(if (anc.kind == "statue") 6.5f else 4.8f)
-                tmpPath.reset()
-                tmpPath.moveTo(ax, ay - r)
-                tmpPath.lineTo(ax + r, ay)
-                tmpPath.lineTo(ax, ay + r)
-                tmpPath.lineTo(ax - r, ay)
-                tmpPath.close()
-                accentPaint.style = Paint.Style.FILL
-                accentPaint.color = if (anc.kind == "statue") Color.parseColor("#FFE082") else Color.parseColor("#7CE8FF")
-                canvas.drawPath(tmpPath, accentPaint)
-                accentPaint.style = Paint.Style.STROKE
-                accentPaint.strokeWidth = u(1.2f)
-                accentPaint.color = Color.parseColor("#0A1324")
-                canvas.drawPath(tmpPath, accentPaint)
+                val iconLabel = when (anc.kind) {
+                    "statue" -> "七天神像"
+                    "domain" -> "秘境"
+                    else -> "传送锚点"
+                }
+                val iconBmp = mapIconCache.getIconOrFetch(iconLabel) { postInvalidate() }
+                val iconHalf = u(if (anc.kind == "statue") 13f else 10.5f)
+                if (iconBmp != null && !iconBmp.isRecycled) {
+                    // Subtle dark halo behind official PNG so it pops sharply on any terrain
+                    accentPaint.style = Paint.Style.FILL
+                    accentPaint.color = Color.parseColor("#8808111F")
+                    canvas.drawCircle(ax, ay, iconHalf + u(1.5f), accentPaint)
+                    srcRect.set(0, 0, iconBmp.width, iconBmp.height)
+                    dstRect.set(ax - iconHalf, ay - iconHalf, ax + iconHalf, ay + iconHalf)
+                    canvas.drawBitmap(iconBmp, srcRect, dstRect, mapBmpPaint)
+                } else {
+                    val r = u(if (anc.kind == "statue") 7.5f else 5.5f)
+                    tmpPath.reset()
+                    tmpPath.moveTo(ax, ay - r); tmpPath.lineTo(ax + r, ay)
+                    tmpPath.lineTo(ax, ay + r); tmpPath.lineTo(ax - r, ay); tmpPath.close()
+                    accentPaint.style = Paint.Style.FILL
+                    accentPaint.color = if (anc.kind == "statue") Color.parseColor("#FFE082") else Color.parseColor("#7CE8FF")
+                    canvas.drawPath(tmpPath, accentPaint)
+                    accentPaint.style = Paint.Style.STROKE
+                    accentPaint.strokeWidth = u(1.2f)
+                    accentPaint.color = Color.parseColor("#0A1324")
+                    canvas.drawPath(tmpPath, accentPaint)
+                }
             }
 
-            // 4. Built-in 18,435 Resource Points overlay
+            // 4. Official Material Icon Pins (shown ONLY when toggled ON, decluttered so icons never pile up!)
             if (showResources) {
                 val matFilter = currentMaterialFilter()
-                val resNodes = cat.queryViewport(minWx, minWy, maxWx, maxWy, matFilter, limit = 260)
-                val dotR = u(if (zoomSpanUnits <= 520f) 4.2f else 3.0f)
-                val showNames = !compact && zoomSpanUnits <= 460f && resNodes.size <= 36
-                textPaint.textSize = u(8.5f)
+                val resNodes = cat.queryViewport(minWx, minWy, maxWx, maxWy, matFilter, limit = 220)
+                val pinR = u(if (zoomSpanUnits <= 520f) 10.5f else 8.0f)
+                val minSpacingSq = (pinR * 2.15f) * (pinR * 2.15f)
+                val placedX = FloatArray(resNodes.size)
+                val placedY = FloatArray(resNodes.size)
+                var placedCnt = 0
+                val showNames = !compact && zoomSpanUnits <= 420f && matFilter != null
+                textPaint.textSize = u(8.2f)
                 for (node in resNodes) {
                     val nx = inner.left + vp.worldToScreenX(node.x)
                     val ny = inner.top + vp.worldToScreenY(node.y)
+                    // Screen-space decluttering: skip overlapping pins when zoomed far out
+                    var tooClose = false
+                    for (k in 0 until placedCnt) {
+                        val dx = nx - placedX[k]
+                        val dy = ny - placedY[k]
+                        if (dx * dx + dy * dy < minSpacingSq) {
+                            tooClose = true
+                            break
+                        }
+                    }
+                    if (tooClose) continue
+                    placedX[placedCnt] = nx
+                    placedY[placedCnt] = ny
+                    placedCnt++
+
+                    val iconBmp = mapIconCache.getIconOrFetch(node.material) { postInvalidate() }
                     accentPaint.style = Paint.Style.FILL
-                    accentPaint.color = materialColor(node.material)
-                    canvas.drawCircle(nx, ny, dotR, accentPaint)
+                    accentPaint.color = Color.parseColor("#E6142033")
+                    canvas.drawCircle(nx, ny, pinR, accentPaint)
                     accentPaint.style = Paint.Style.STROKE
-                    accentPaint.strokeWidth = u(1f)
-                    accentPaint.color = Color.parseColor("#CC0A1220")
-                    canvas.drawCircle(nx, ny, dotR, accentPaint)
-                    if (showNames) {
-                        textPaint.color = Color.parseColor("#E8F2FF")
-                        canvas.drawText(node.material.take(4), nx + dotR + u(3f), ny + u(3f), textPaint)
+                    accentPaint.strokeWidth = u(1.4f)
+                    accentPaint.color = materialColor(node.material)
+                    canvas.drawCircle(nx, ny, pinR, accentPaint)
+                    if (iconBmp != null && !iconBmp.isRecycled) {
+                        val ir = pinR * 0.78f
+                        srcRect.set(0, 0, iconBmp.width, iconBmp.height)
+                        dstRect.set(nx - ir, ny - ir, nx + ir, ny + ir)
+                        canvas.drawBitmap(iconBmp, srcRect, dstRect, mapBmpPaint)
+                    } else {
+                        accentPaint.style = Paint.Style.FILL
+                        accentPaint.color = materialColor(node.material)
+                        canvas.drawCircle(nx, ny, pinR * 0.42f, accentPaint)
+                    }
+                    if (showNames && placedCnt <= 28) {
+                        textPaint.color = Color.parseColor("#EFF6FF")
+                        canvas.drawText(node.material.take(4), nx + pinR + u(3f), ny + u(3f), textPaint)
                     }
                 }
                 textPaint.color = Color.parseColor("#DCE8FA")
@@ -604,7 +753,7 @@ class JevTacticalHudView(
                     textPaint.color = Color.parseColor("#0A101D")
                     canvas.drawText(lbl, sx - textPaint.measureText(lbl) * 0.5f, sy + u(3.2f), textPaint)
                 }
-                stopHitTargets.add(RectF(sx - hitPad, sy - hitPad, sx + hitPad, sy + hitPad) to stop.node.id)
+                pendingStopHitTargets.add(RectF(sx - hitPad, sy - hitPad, sx + hitPad, sy + hitPad) to stop.node.id)
             }
             textPaint.color = Color.parseColor("#DCE8FA")
         }
@@ -740,9 +889,31 @@ class JevTacticalHudView(
         // 14. Floating Top-Right Interactive Controls (+ / - / 跟随 / 资源筛选 / 框选规划)
         drawMapControls(canvas, inner, compact)
 
-        // 15. Floating Bottom-Left Box-Plan Action Strip (Execute / Clear)
-        if (plan != null) {
+        // 15. Floating Bottom-Left Box-Plan Action Strip or Key-Capture Binding Bar
+        if (keyCaptureMode) {
+            drawKeyCaptureBindingBar(canvas, inner)
+        } else if (plan != null) {
             drawBoxPlanActionBar(canvas, inner, plan)
+        }
+
+        // 15b. Instant Action Feedback Toast Pill (center-top below controls)
+        if (toastText.isNotBlank() && System.currentTimeMillis() < toastUntilMs) {
+            textPaint.textSize = u(10.5f)
+            val tw = textPaint.measureText(toastText) + u(24f)
+            val th = u(26f)
+            val cx = inner.centerX()
+            val ty = inner.top + u(64f)
+            tmpRect.set(cx - tw * 0.5f, ty, cx + tw * 0.5f, ty + th)
+            accentPaint.style = Paint.Style.FILL
+            accentPaint.color = Color.parseColor("#E8162C4A")
+            canvas.drawRoundRect(tmpRect, u(13f), u(13f), accentPaint)
+            panelStroke.color = Color.parseColor("#3EE8FF")
+            canvas.drawRoundRect(tmpRect, u(13f), u(13f), panelStroke)
+            panelStroke.color = Color.parseColor("#2A3E63")
+            textPaint.color = Color.parseColor("#F4FAFF")
+            val base = tmpRect.centerY() - (textPaint.ascent() + textPaint.descent()) * 0.5f
+            canvas.drawText(toastText, cx - textPaint.measureText(toastText) * 0.5f, base, textPaint)
+            textPaint.color = Color.parseColor("#DCE8FA")
         }
 
         // 16. Scale Bar (bottom-right)
@@ -906,65 +1077,123 @@ class JevTacticalHudView(
     }
 
     private fun drawMapControls(canvas: Canvas, inner: RectF, compact: Boolean) {
-        val btnH = u(if (compact) 22f else 26f)
-        val gap = u(5f)
-        val top = inner.top + u(8f)
-        var rightX = inner.right - u(8f)
+        // Place interactive controls safely BELOW Lenovo ZUI's top 0..52px StatusBar2 / caption-touch zone!
+        val topSafe = max(u(40f), 58f)
+        val btnH = u(if (compact) 28f else 34f)
+        val gap = u(6f)
+        val rightEdge = inner.right - u(10f)
+        var curTop = inner.top + topSafe
 
-        fun addPill(label: String, active: Boolean, bgHex: String, onClick: () -> Unit) {
-            textPaint.textSize = u(if (compact) 8.8f else 9.8f)
-            val bw = max(u(26f), textPaint.measureText(label) + u(14f))
-            val r = RectF(rightX - bw, top, rightX, top + btnH)
+        // Vertical right-edge tactile dock: [＋], [－], [⌖跟随], [🌿资源], [▢框选], [⌨键位]
+        // (guaranteed outside top 0..52px system gesture strip and bottom taskbar dock!)
+        fun addDockBtn(label: String, active: Boolean, bgHex: String, onClick: () -> Unit) {
+            textPaint.textSize = u(if (compact) 9.5f else 10.5f)
+            val bw = max(u(54f), textPaint.measureText(label) + u(18f))
+            val r = RectF(rightEdge - bw, curTop, rightEdge, curTop + btnH)
             accentPaint.style = Paint.Style.FILL
             accentPaint.color = Color.parseColor(if (active) "#24577A" else bgHex)
-            canvas.drawRoundRect(r, u(6f), u(6f), accentPaint)
-            panelStroke.color = Color.parseColor(if (active) "#3EE8FF" else "#334B75")
-            canvas.drawRoundRect(r, u(6f), u(6f), panelStroke)
+            canvas.drawRoundRect(r, u(7f), u(7f), accentPaint)
+            panelStroke.color = Color.parseColor(if (active) "#3EE8FF" else "#3B5585")
+            canvas.drawRoundRect(r, u(7f), u(7f), panelStroke)
             panelStroke.color = Color.parseColor("#2A3E63")
-            textPaint.color = Color.parseColor(if (active) "#F2FBFF" else "#D5E4FA")
+            textPaint.color = Color.parseColor(if (active) "#F2FBFF" else "#E2EEFF")
             val base = r.centerY() - (textPaint.ascent() + textPaint.descent()) * 0.5f
             canvas.drawText(label, r.centerX() - textPaint.measureText(label) * 0.5f, base, textPaint)
             textPaint.color = Color.parseColor("#DCE8FA")
-            hitButtons.add(r to onClick)
-            rightX = r.left - gap
+            pendingHitButtons.add(r to onClick)
+            curTop = r.bottom + gap
         }
 
-        // Right-to-left: [-], [+], [⌖跟随], [🌿资源筛选], [▢框选规划]
-        addPill("－", false, "#D0101B30") {
-            zoomSpanUnits = (zoomSpanUnits * 1.40f).coerceIn(MIN_ZOOM_SPAN, MAX_ZOOM_SPAN)
+        addDockBtn("＋ 放大", false, "#DD111E36") {
+            performShortcutAction(HudShortcutAction.ZOOM_IN)
         }
-        addPill("＋", false, "#D0101B30") {
-            zoomSpanUnits = (zoomSpanUnits * 0.72f).coerceIn(MIN_ZOOM_SPAN, MAX_ZOOM_SPAN)
+        addDockBtn("－ 缩小", false, "#DD111E36") {
+            performShortcutAction(HudShortcutAction.ZOOM_OUT)
         }
-        addPill(if (followPlayer) "⌖跟随" else "✋自由", followPlayer, "#D0101B30") {
-            followPlayer = !followPlayer
-            if (followPlayer) {
-                manualCenterX = telemetry.worldX
-                manualCenterY = telemetry.worldY
-            }
+        addDockBtn(if (followPlayer) "⌖ 跟随" else "✋ 自由", followPlayer, "#DD111E36") {
+            performShortcutAction(HudShortcutAction.TOGGLE_FOLLOW)
         }
         val filterLbl = when {
-            !showResources -> "🌿关"
-            materialFilterIndex < 0 -> "🌿全部"
-            else -> "🌿${currentMaterialFilter()?.take(4) ?: "全部"}"
+            !showResources -> "🌿 资源:关"
+            else -> "🌿 ${currentMaterialFilter()?.take(4) ?: "全部"}"
         }
-        addPill(filterLbl, showResources, "#D0101B30") {
-            val cat = resourceCatalog
-            if (cat == null) {
-                showResources = !showResources
-            } else if (!showResources) {
-                showResources = true
-                materialFilterIndex = -1
-            } else if (materialFilterIndex < min(11, cat.materialFilterOptions.lastIndex)) {
-                materialFilterIndex++
+        addDockBtn(filterLbl, showResources, "#DD111E36") {
+            cycleMaterialFilter()
+        }
+        addDockBtn(if (boxSelectMode) "▢ 拖框中" else "▢ 框选", boxSelectMode, "#DD111E36") {
+            performShortcutAction(HudShortcutAction.TOGGLE_BOX_SELECT)
+        }
+        addDockBtn(if (keyCaptureMode) "⌨ 采集中" else "⌨ 键位", keyCaptureMode, "#DD111E36") {
+            keyCaptureMode = !keyCaptureMode
+            if (keyCaptureMode) {
+                showHudToast("⌨ 键位采集已开 · 正在监听4秒外屏侧键/快捷键")
+                ExternalHudBus.onRequestKeyScan?.invoke()
             } else {
-                showResources = false
-                materialFilterIndex = -1
+                showHudToast("已退出键位采集")
             }
         }
-        addPill(if (boxSelectMode) "▢拖动框选" else "▢框选", boxSelectMode, "#D0101B30") {
-            boxSelectMode = !boxSelectMode
+    }
+
+    private fun drawKeyCaptureBindingBar(canvas: Canvas, inner: RectF) {
+        val barH = u(34f)
+        val bot = inner.bottom - u(8f)
+        val left = inner.left + u(8f)
+        val totalW = (inner.width() - u(132f)).coerceAtLeast(u(220f))
+        tmpRect.set(left, bot - barH, left + totalW, bot)
+        accentPaint.style = Paint.Style.FILL
+        accentPaint.color = Color.parseColor("#EC101E36")
+        canvas.drawRoundRect(tmpRect, u(7f), u(7f), accentPaint)
+        panelStroke.color = Color.parseColor("#3EE8FF")
+        canvas.drawRoundRect(tmpRect, u(7f), u(7f), panelStroke)
+        panelStroke.color = Color.parseColor("#2A3E63")
+
+        val cap = lastCapturedKey
+        val info = if (cap != null) {
+            "捕获 ${cap.shortLabel()} → 点右侧绑定:"
+        } else {
+            "⌨ 键位采集已开 (已绑${shortcutMapper.customCount()}键) · 请按外屏侧键"
         }
+        textPaint.textSize = u(9.2f)
+        val base = tmpRect.centerY() - (textPaint.ascent() + textPaint.descent()) * 0.5f
+
+        var rx = tmpRect.right - u(5f)
+        fun addBindBtn(lbl: String, bg: String, onClick: () -> Unit) {
+            val bw = textPaint.measureText(lbl) + u(12f)
+            val r = RectF(rx - bw, tmpRect.top + u(4f), rx, tmpRect.bottom - u(4f))
+            accentPaint.style = Paint.Style.FILL
+            accentPaint.color = Color.parseColor(bg)
+            canvas.drawRoundRect(r, u(5f), u(5f), accentPaint)
+            textPaint.color = Color.parseColor("#F4FAFF")
+            canvas.drawText(lbl, r.centerX() - textPaint.measureText(lbl) * 0.5f, base, textPaint)
+            pendingHitButtons.add(r to onClick)
+            rx = r.left - u(4f)
+        }
+
+        addBindBtn("完成", "#3B2230") { keyCaptureMode = false }
+        addBindBtn("扫侧键", "#274D3C") {
+            showHudToast("⌨ 正在监听 4 秒硬件侧键，请立即按下...")
+            ExternalHudBus.onRequestKeyScan?.invoke()
+        }
+        if (cap != null) {
+            val bindTargets = listOf(
+                "框选" to HudShortcutAction.TOGGLE_BOX_SELECT,
+                "资源" to HudShortcutAction.CYCLE_RESOURCE,
+                "跟随" to HudShortcutAction.TOGGLE_FOLLOW,
+                "缩小" to HudShortcutAction.ZOOM_OUT,
+                "放大" to HudShortcutAction.ZOOM_IN
+            )
+            for ((lbl, act) in bindTargets) {
+                addBindBtn(lbl, "#1E4C6E") {
+                    shortcutMapper.bind(cap, act)
+                    shortcutPrefs.edit().putString("custom_bindings", shortcutMapper.exportBindings()).apply()
+                    showHudToast("✓ 已绑定 ${cap.shortLabel()} → ${act.labelZh}")
+                }
+            }
+        }
+        val availW = (rx - left - u(12f)).coerceAtLeast(u(40f))
+        textPaint.color = Color.parseColor("#DCE8FA")
+        val fit = textPaint.breakText(info, true, availW, null)
+        canvas.drawText(info.substring(0, fit), left + u(8f), base, textPaint)
     }
 
     private fun drawBoxPlanActionBar(canvas: Canvas, inner: RectF, plan: HudBoxRoutePlan) {
@@ -996,7 +1225,7 @@ class JevTacticalHudView(
         canvas.drawRoundRect(clrRect, u(5f), u(5f), accentPaint)
         textPaint.color = Color.parseColor("#FFB4BE")
         canvas.drawText("清除", clrRect.centerX() - textPaint.measureText("清除") * 0.5f, base, textPaint)
-        hitButtons.add(clrRect to { activeBoxPlan = null })
+        pendingHitButtons.add(clrRect to { activeBoxPlan = null })
 
         val execRect = RectF(clrRect.left - execW - u(5f), tmpRect.top + u(3f), clrRect.left - u(5f), tmpRect.bottom - u(3f))
         accentPaint.color = if (activeCnt > 0) Color.parseColor("#216E50") else Color.parseColor("#2A3548")
@@ -1004,7 +1233,7 @@ class JevTacticalHudView(
         textPaint.color = Color.parseColor("#E9FFF6")
         canvas.drawText("▶ 执行规划", execRect.centerX() - textPaint.measureText("▶ 执行规划") * 0.5f, base, textPaint)
         if (activeCnt > 0) {
-            hitButtons.add(execRect to { ExternalHudBus.onExecutePlannedRoute?.invoke(plan) })
+            pendingHitButtons.add(execRect to { ExternalHudBus.onExecutePlannedRoute?.invoke(plan) })
         }
         textPaint.color = Color.parseColor("#DCE8FA")
     }

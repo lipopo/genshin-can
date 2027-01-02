@@ -162,4 +162,52 @@ class JevExternalHudTest {
         assertEquals(2, tweaked.activeStops.size)
         assertEquals(listOf(1, 2), tweaked.activeStops.map { it.node.id })
     }
+
+    @Test
+    fun officialMapIconCatalogParsesOfficialMiHoYoLabelTreeIcons() {
+        val sampleTree = """
+            {"retcode":0,"data":{"tree":[
+              {"id":1,"name":"传送","children":[
+                {"id":2,"name":"七天神像","icon":"https://uploadstatic.mihoyo.com/ys-obc/statue.png"},
+                {"id":3,"name":"传送锚点","icon":"https://uploadstatic.mihoyo.com/ys-obc/tp.png"},
+                {"id":4,"name":"秘境","icon":"https://uploadstatic.mihoyo.com/ys-obc/domain.png"}
+              ]},
+              {"id":5,"name":"特产","children":[
+                {"id":6,"name":"风车菊","icon":"https://uploadstatic.mihoyo.com/ys-obc/windwheel.png"},
+                {"id":7,"name":"绯樱绣球","icon":"https://uploadstatic.mihoyo.com/ys-obc/sakura.png"}
+              ]}
+            ]}}
+        """.trimIndent()
+        val parsed = OfficialMapIconCatalog.parseLabelIcons(sampleTree)
+        assertEquals("https://uploadstatic.mihoyo.com/ys-obc/statue.png", parsed["七天神像"])
+        assertEquals("https://uploadstatic.mihoyo.com/ys-obc/tp.png", parsed["传送锚点"])
+        assertEquals("https://uploadstatic.mihoyo.com/ys-obc/domain.png", parsed["秘境"])
+        assertEquals("https://uploadstatic.mihoyo.com/ys-obc/windwheel.png", parsed["风车菊"])
+        assertEquals("https://uploadstatic.mihoyo.com/ys-obc/sakura.png", parsed["绯樱绣球"])
+    }
+
+    @Test
+    fun hudShortcutMapperResolvesDefaultsCustomSideKeysAndLinuxEvKey() {
+        val mapper = HudShortcutMapper()
+        // Built-in defaults
+        assertEquals(HudShortcutAction.ZOOM_IN, mapper.resolve(android.view.KeyEvent.KEYCODE_ZOOM_IN))
+        assertEquals(HudShortcutAction.ZOOM_OUT, mapper.resolve(android.view.KeyEvent.KEYCODE_MINUS))
+        assertEquals(HudShortcutAction.TOGGLE_FOLLOW, mapper.resolve(android.view.KeyEvent.KEYCODE_F))
+
+        // Capture & bind a custom monitor side key (keyCode=0, scanCode=0x192)
+        val sideKey = CapturedHardwareKey(keyCode = 0, scanCode = 0x192, deviceName = "CD160FH-HID")
+        mapper.bind(sideKey, HudShortcutAction.ZOOM_IN)
+        assertEquals(HudShortcutAction.ZOOM_IN, mapper.resolve(0, 0x192))
+
+        // Round-trip serialization
+        val serialized = mapper.exportBindings()
+        val restored = HudShortcutMapper(HudShortcutMapper.importBindings(serialized))
+        assertEquals(HudShortcutAction.ZOOM_IN, restored.resolve(0, 0x192))
+        assertEquals(1, restored.customCount())
+
+        // Linux getevent EV_KEY key-down parser
+        assertEquals(0x73, HudShortcutMapper.parseLinuxEvKeyDownScanCode("/dev/input/event0: 0001 0073 00000001"))
+        assertNull(HudShortcutMapper.parseLinuxEvKeyDownScanCode("/dev/input/event0: 0001 0073 00000000"))
+        assertNull(HudShortcutMapper.parseLinuxEvKeyDownScanCode("/dev/input/event5: 0003 0035 00000400"))
+    }
 }

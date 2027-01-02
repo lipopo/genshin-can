@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -59,6 +60,10 @@ class ExternalHudActivity : Activity() {
             }
         }
         hudView = view
+        ExternalHudBus.setInteractiveHandlers(
+            onKey = { key -> view.handleHardwareKey(key) },
+            onAction = { act -> view.performShortcutAction(act) }
+        )
         setContentView(view)
         enterImmersiveFullscreen()
 
@@ -85,6 +90,17 @@ class ExternalHudActivity : Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         enterImmersiveFullscreen()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            val devName = runCatching { event.device?.name }.getOrNull() ?: "external"
+            val captured = CapturedHardwareKey(event.keyCode, event.scanCode, devName)
+            if (ExternalHudBus.dispatchHardwareKey(captured)) {
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {

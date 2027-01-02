@@ -363,6 +363,17 @@ class AgentWorkflowBrain(
             var passiveNcc = 0f
             var passiveTick = 0
             var lastGlobalAttemptTick = -99
+            var passiveLocalMissStreak = 0
+            var passiveCombatStreak = 0
+            val hpMedianBuf = ArrayDeque<Float>(5)
+            val stamMedianBuf = ArrayDeque<Float>(5)
+
+            fun pushMedian(buf: ArrayDeque<Float>, v: Float): Float {
+                buf.addLast(v)
+                while (buf.size > 3) buf.removeFirst()
+                val sorted = buf.sorted()
+                return sorted[sorted.size / 2]
+            }
 
             while (isActive) {
                 if (activeJob?.isActive == true || _snapshot.value.running) {
@@ -417,9 +428,20 @@ class AgentWorkflowBrain(
                         prevRx = 0f
                     )
                     val headingRad = kotlin.math.atan2(feat.headingSin.toDouble(), feat.headingCos.toDouble())
+                    // Immediately invalidate stale coordinates on loading/teleport/world-map/death so
+                    // the very first playable frame after warping snaps cleanly via top-left minimap!
+                    if (snap.state == GenshinScreenState.LOADING_SCREEN ||
+                        snap.state == GenshinScreenState.WORLD_MAP ||
+                        snap.state == GenshinScreenState.DEATH_REVIVE
+                    ) {
+                        hasPassiveGps = false
+                        passiveLocalMissStreak = 0
+                        lastGlobalAttemptTick = -99
+                        passiveTrail.clear()
+                    }
                     val localizer = minimapLocalizerProvider()
                     if (localizer != null && snap.minimapPresent) {
-                        val tryLocal = if (hasPassiveGps || lastVerifiedPos != null) {
+                        val tryLocal = if (hasPassiveGps) {
                             localizer.localize(
                                 frameBitmap = bmp,
                                 priorPos = NavPoint(passiveX, passiveY),
@@ -428,8 +450,17 @@ class AgentWorkflowBrain(
                                 forceGlobal = false
                             )
                         } else null
-                        val needGlobal = (tryLocal == null || tryLocal.ncc < 0.44f) &&
-                            (!hasPassiveGps || passiveTick - lastGlobalAttemptTick >= 4)
+                        val localOk = tryLocal != null && tryLocal.ncc >= 0.44f
+                        if (hasPassiveGps && !localOk) {
+                            passiveLocalMissStreak++
+                        } else if (localOk) {
+                            passiveLocalMissStreak = 0
+                        }
+                        val needGlobal = !localOk && (
+                            !hasPassiveGps ||
+                                passiveLocalMissStreak >= 2 ||
+                                (passiveTick - lastGlobalAttemptTick) >= 3
+                            )
                         val fix = if (needGlobal) {
                             lastGlobalAttemptTick = passiveTick
                             localizer.localize(
@@ -440,12 +471,20 @@ class AgentWorkflowBrain(
                             )
                         } else tryLocal
 
-                        val minNcc = if (hasPassiveGps && !needGlobal) 0.38f else 0.52f
+                        val minNcc = if (hasPassiveGps && !needGlobal) 0.38f else 0.50f
                         if (fix != null && fix.ncc >= minNcc) {
+                            val jump = if (hasPassiveGps) {
+                                kotlin.math.hypot((fix.pos.x - passiveX).toDouble(), (fix.pos.y - passiveY).toDouble())
+                            } else 0.0
+                            if (jump > 140.0) {
+                                // Detected post-teleport jump: reset trail so no straight line crosses the whole map
+                                passiveTrail.clear()
+                            }
                             passiveX = fix.pos.x
                             passiveY = fix.pos.y
                             passiveNcc = fix.ncc
                             hasPassiveGps = true
+                            passiveLocalMissStreak = 0
                             lastVerifiedPos = fix.pos
                             if (passiveTrail.isEmpty() ||
                                 kotlin.math.hypot(
@@ -464,13 +503,20 @@ class AgentWorkflowBrain(
                         snap.needsSwitchToGamepad -> "手动监控 · 触屏(需切手柄)"
                         else -> "手动监控 · ${snap.state.labelZh}"
                     }
+                    val hasHardCombatCue = snap.combatEngaged && (
+                        snap.targetBarX != null || snap.bossBarVisible || snap.enemyLevelX != null || snap.threatChevron
+                        )
+                    passiveCombatStreak = if (hasHardCombatCue) (passiveCombatStreak + 1).coerceAtMost(6) else 0
                     val passiveSceneMode = when {
-                        snap.combatEngaged || snap.combatScore >= 0.45f -> HudSceneMode.COMBAT_TACTICAL
+                        passiveCombatStreak >= 2 -> HudSceneMode.COMBAT_TACTICAL
                         snap.state == GenshinScreenState.DIALOG_NPC ||
                             snap.state == GenshinScreenState.REWARD_POPUP ||
                             snap.state == GenshinScreenState.LOADING_SCREEN -> HudSceneMode.STORY_DIALOG
                         else -> HudSceneMode.OVERLAND_TACTICAL
                     }
+                    val rawHpNow = if (snap.activeHpRatio in 0.01f..1f) snap.activeHpRatio else feat.hpRatio
+                    val smoothHp = if (rawHpNow > 0.01f) pushMedian(hpMedianBuf, rawHpNow) else _hudTelemetry.value.hpRatio
+                    val smoothStam = pushMedian(stamMedianBuf, feat.staminaRatio)
                     val pred3d = runCatching { visual3dNetProvider()?.predict(bmp) }.getOrNull()
                     val snapNow = _snapshot.value
                     _hudTelemetry.value = _hudTelemetry.value.copy(
@@ -481,7 +527,7 @@ class AgentWorkflowBrain(
                         screenStateLabel = snap.state.labelZh,
                         controlModeLabel = snap.controlMode.labelZh,
                         missionLabel = modeHint,
-                        specialistLabel = if (hasPassiveGps) "实时定位中" else "全局搜图定位中",
+                        specialistLabel = if (hasPassiveGps) "实时定位中" else "小地图全局校准中",
                         statusLine = snap.detail,
                         hasGps = hasPassiveGps,
                         worldX = passiveX,
@@ -508,12 +554,12 @@ class AgentWorkflowBrain(
                         vis3dWallProb = pred3d?.deadWallRisk ?: 0f,
                         vis3dDropProb = pred3d?.dropoffRisk ?: 0f,
                         vis3dGroundProb = pred3d?.groundWalkable ?: 0f,
-                        hpRatio = if (snap.activeHpRatio in 0.01f..1f) snap.activeHpRatio else feat.hpRatio,
+                        hpRatio = smoothHp,
                         partyHpRatios = snap.partySlotHpRatios.copyOf(),
                         skillEReady = snap.skillEReady,
                         burstQReady = snap.burstQReady,
                         enemyBearingHint = snap.enemyDirectionHint,
-                        staminaRatio = feat.staminaRatio,
+                        staminaRatio = smoothStam,
                         staminaSwimFeasible = feat.v8.staminaSwimFeasible,
                         staminaClimbFeasible = feat.v8.staminaClimbFeasible,
                         postureLabel = feat.postureLabel,
@@ -886,6 +932,7 @@ class AgentWorkflowBrain(
         private var waypoints: List<NavPoint> = emptyList()
         private var wpIdx = 0
         private var lastGpsTick = -99
+        private var respawnNeedsReplan = false
         private val ui = WorkflowUi(mission, gamepadOk)
         private var prevLy = 0f
         private var prevRx = 0f
@@ -1138,7 +1185,21 @@ class AgentWorkflowBrain(
                     WorkflowBrainRouter.RouteAction.SWITCH_TOUCH_TO_GAMEPAD,
                     WorkflowBrainRouter.RouteAction.COLLECT_LOOT -> {
                         if (!ui.handle(route, snap, tick)) return
-                        if (route == WorkflowBrainRouter.RouteAction.HANDLE_BLOCKING_UI) {
+                        if (snap.state == GenshinScreenState.DEATH_REVIVE ||
+                            snap.state == GenshinScreenState.LOADING_SCREEN
+                        ) {
+                            // After death/revive or warp loading screen, NEVER trek back to old pre-death waypoints!
+                            hasGps = false
+                            lastGpsTick = -99
+                            forceNextGlobalSnap = true
+                            waypoints = emptyList()
+                            wpIdx = 0
+                            respawnNeedsReplan = true
+                            hudTrail.clear()
+                            pilot?.resetAfterTeleport()
+                            navigationCore.reset()
+                            logLine("♻ 检测到复活/加载切图，已清空旧航点并准备从新位置重规划")
+                        } else if (route == WorkflowBrainRouter.RouteAction.HANDLE_BLOCKING_UI) {
                             lastGpsTick = -99
                             forceNextGlobalSnap = true
                         }
@@ -1324,6 +1385,7 @@ class AgentWorkflowBrain(
                             if (validFix) {
                                 if (confirmedMap) logLine("大地图与小地图已交叉验证，恢复路径")
                                 if (resumed) logLine("连续两帧小地图复核了最近位置，恢复路径")
+                                val hadPrevGps = hasGps
                                 if (pilot != null) recentFix.record(fix)
                                 mapPrior = null
                                 missedFixes = 0
@@ -1332,6 +1394,18 @@ class AgentWorkflowBrain(
                                 liveX = fix.pos.x
                                 liveY = fix.pos.y
                                 hasGps = true
+                                if (respawnNeedsReplan || (hadPrevGps && jumpDist > 120.0)) {
+                                    // Position shifted (death respawn or teleport): discard old waypoints and
+                                    // replan fresh from the new location directly to the final destination!
+                                    respawnNeedsReplan = false
+                                    waypoints = emptyList()
+                                    wpIdx = 0
+                                    hudTrail.clear()
+                                    pilot?.resetAfterTeleport()
+                                    navigationCore.reset()
+                                    gather?.onTeleportReset(fix.pos, System.nanoTime() / 1_000_000L)
+                                    logLine("♻ 位置变化 (${liveX.toInt()}, ${liveY.toInt()})，已舍弃旧航点并从新位置重新规划路径")
+                                }
                                 if (hudTrail.isEmpty() ||
                                     kotlin.math.hypot((liveX - hudTrail.last().first).toDouble(), (liveY - hudTrail.last().second).toDouble()) >= 2.0
                                 ) {
