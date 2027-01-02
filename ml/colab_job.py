@@ -29,6 +29,8 @@ SOURCES = (
     "export_gather_spatial_android.py",
     "train_gather_spatial_model.py",
     "evaluate_gather_spatial_model.py",
+    "export_jev_moe_android.py",
+    "train_jev_unified_moe.py",
 )
 
 
@@ -249,6 +251,35 @@ def package(args, path: Path) -> None:
                     "metric_stand_eligible": rep["metric_stand_eligible"],
                 }
             }, ensure_ascii=False))
+        if getattr(args, "unified_moe", False):
+            from validate_gather_spatial_dataset import validate_spatial_jsonl
+            from build_gather_temporal_dataset import stand_counts, training_splits
+            nav_p, cbt_p, sp_p = getattr(args, "moe_nav", None), getattr(args, "moe_combat", None), getattr(args, "moe_spatial", None)
+            if not (nav_p and cbt_p and sp_p):
+                raise ValueError("--unified-moe requires --moe-nav, --moe-combat, and --moe-spatial")
+            nav_rep = validate_and_slice(nav_p)
+            if not nav_rep["is_clean"]:
+                raise ValueError("Fix navigation replay errors before uploading MoE bundle")
+            cbt_rows = load_combat_jsonl([cbt_p])
+            cbt_sessions = {r["session"] for r in cbt_rows if r.get("session")}
+            if len(cbt_rows) < 8 or len(cbt_sessions) < 2:
+                raise ValueError("MoE combat dataset needs >= 8 valid rows across >= 2 sessions")
+            sp_rep = validate_spatial_jsonl(sp_p)
+            if not sp_rep["is_clean"]:
+                raise ValueError(f"MoE spatial dataset invalid: {sp_rep['errors_preview']}")
+            sp_splits = training_splits(sp_rep["rows"], min_stand=0)
+            archive.write(nav_p, "moe_nav.jsonl")
+            archive.write(cbt_p, "moe_combat.jsonl")
+            archive.write(sp_p, "moe_spatial.jsonl")
+            print(json.dumps({
+                "unified_moe_bundle": {
+                    "arch": getattr(args, "moe_arch", "moe"),
+                    "nav_transitions": nav_rep["valid_transitions"],
+                    "combat_rows": len(cbt_rows),
+                    "spatial_rows": sp_rep["valid_rows"],
+                    "spatial_stand_counts": stand_counts(sp_splits),
+                }
+            }, ensure_ascii=False))
         if args.backbone:
             archive.write(args.backbone, "backbone.pt")
         if args.resume:
@@ -256,6 +287,35 @@ def package(args, path: Path) -> None:
 
 
 def command(args):
+    if getattr(args, "unified_moe", False):
+        arch = getattr(args, "moe_arch", "moe")
+        n_exp = int(getattr(args, "moe_experts", 6)) if arch == "moe" else 0
+        top_k = int(getattr(args, "moe_top_k", 2)) if arch == "moe" else 0
+        folder = f"jev_moe_v1_{arch}_e{n_exp}k{top_k}_{args.seed}"
+        params = [
+            "train_jev_unified_moe.py",
+            "--nav-data", "moe_nav.jsonl",
+            "--combat-data", "moe_combat.jsonl",
+            "--spatial-data", "moe_spatial.jsonl",
+            "--out-dir", f"out/{folder}",
+            "--arch", arch,
+            "--num-experts", str(n_exp),
+            "--top-k", str(top_k),
+            "--epochs", str(args.epochs),
+            "--batch-size", str(args.batch_size or 48),
+            "--seq-len", str(args.seq_len),
+            "--seed", str(args.seed),
+        ]
+        files = [
+            "latest.pt",
+            "best.pt",
+            "metrics.json",
+            "jev_unified_moe_v1.json",
+            "jev_unified_moe_v1_fp16.json",
+            "jev_unified_moe_v1_int8.json",
+            "jev_unified_moe_parity.json",
+        ]
+        return params, folder, files
     if getattr(args, "hud_data", None):
         folder = f"touch_hud_{args.seed}"
         return (["train_hud_probe.py", "--data", "hud.npz", "--out-dir", f"out/{folder}",
@@ -324,6 +384,35 @@ def command(args):
             params += ["--augment"]
         if getattr(args, "spatial_smooth", 0.0) > 0.0:
             params += ["--spatial-smooth", str(args.spatial_smooth)]
+        if getattr(args, "unified_moe", False):
+            from validate_gather_spatial_dataset import validate_spatial_jsonl
+            from build_gather_temporal_dataset import stand_counts, training_splits
+            nav_p, cbt_p, sp_p = getattr(args, "moe_nav", None), getattr(args, "moe_combat", None), getattr(args, "moe_spatial", None)
+            if not (nav_p and cbt_p and sp_p):
+                raise ValueError("--unified-moe requires --moe-nav, --moe-combat, and --moe-spatial")
+            nav_rep = validate_and_slice(nav_p)
+            if not nav_rep["is_clean"]:
+                raise ValueError("Fix navigation replay errors before uploading MoE bundle")
+            cbt_rows = load_combat_jsonl([cbt_p])
+            cbt_sessions = {r["session"] for r in cbt_rows if r.get("session")}
+            if len(cbt_rows) < 8 or len(cbt_sessions) < 2:
+                raise ValueError("MoE combat dataset needs >= 8 valid rows across >= 2 sessions")
+            sp_rep = validate_spatial_jsonl(sp_p)
+            if not sp_rep["is_clean"]:
+                raise ValueError(f"MoE spatial dataset invalid: {sp_rep['errors_preview']}")
+            sp_splits = training_splits(sp_rep["rows"], min_stand=0)
+            archive.write(nav_p, "moe_nav.jsonl")
+            archive.write(cbt_p, "moe_combat.jsonl")
+            archive.write(sp_p, "moe_spatial.jsonl")
+            print(json.dumps({
+                "unified_moe_bundle": {
+                    "arch": getattr(args, "moe_arch", "moe"),
+                    "nav_transitions": nav_rep["valid_transitions"],
+                    "combat_rows": len(cbt_rows),
+                    "spatial_rows": sp_rep["valid_rows"],
+                    "spatial_stand_counts": stand_counts(sp_splits),
+                }
+            }, ensure_ascii=False))
         if args.backbone:
             params += ["--backbone", "backbone.pt"]
         if args.resume:
@@ -376,7 +465,11 @@ job_dir.mkdir(exist_ok=False)
 with zipfile.ZipFile(str(job_dir)+'.zip') as archive:
     archive.extractall(job_dir)
 def execute_job(argv):
-    subprocess.run([sys.executable, '-u', *argv], cwd=job_dir, check=True)
+    p = subprocess.run([sys.executable, '-u', *argv], cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if p.stdout:
+        print(p.stdout, end='', flush=True)
+    if p.returncode != 0:
+        raise subprocess.CalledProcessError(p.returncode, p.args)
 execute_job(['-m', 'pip', 'install', '-q', '-r', 'requirements.txt'])
 execute_job(['-c', 'import torch; print(torch.__version__, torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu")'])
 {demo_setup}execute_job({params!r})
@@ -392,7 +485,14 @@ def main():
     inputs.add_argument("--waypoint-labels", type=Path, help="V5 2D visual waypoint labels JSONL")
     inputs.add_argument("--combat-data", type=Path, help="combat_v1 (20D) or combat_v2 (64D) replay JSONL for JevCombatPolicy")
     inputs.add_argument("--spatial-gather", type=Path, help="Schema v1 3D spatial gather JSONL for JevSpatialGatherV1Net")
+    inputs.add_argument("--unified-moe", action="store_true", help="Train unified JEV-MoE V1 across Nav + Combat + 3D Spatial")
     inputs.add_argument("--demo", choices=("policy", "vision", "waypoint"))
+    parser.add_argument("--moe-nav", type=Path, help="64D navigation replay JSONL for --unified-moe")
+    parser.add_argument("--moe-combat", type=Path, help="64D combat_v2 replay JSONL for --unified-moe")
+    parser.add_argument("--moe-spatial", type=Path, help="Schema v1 spatial gather JSONL for --unified-moe")
+    parser.add_argument("--moe-arch", choices=("moe", "dense"), default="moe")
+    parser.add_argument("--moe-experts", type=int, default=6)
+    parser.add_argument("--moe-top-k", type=int, default=2)
     parser.add_argument("--spatial-ablation", choices=("full", "single_frame", "no_roi", "no_kinematic"), default="full")
     parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
     parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")
