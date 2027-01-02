@@ -373,7 +373,10 @@ class GenshinScreenStateClassifier {
             r > 170 && g > 145 && b < 155 && (r - b) > 25
         }
         val settingsLeftFrosted = fracPixels(pixels, w, h, 0.04f, 0.24f, 0.18f, 0.88f, 5) { r, g, b ->
-            (299 * r + 587 * g + 114 * b) / 1000 < 150
+            (299 * r + 587 * g + 114 * b) / 1000 < 185
+        }
+        val settingsTopRightClose = fracPixels(pixels, w, h, 0.925f, 0.975f, 0.02f, 0.085f, 2) { r, g, b ->
+            r > 195 && g > 190 && b > 175
         }
         val settingsXboxBRed = fracPixels(pixels, w, h, 0.785f, 0.825f, 0.920f, 0.975f, 2) { r, g, b ->
             r > 125 && r > g + 35 && r > b + 35
@@ -386,7 +389,9 @@ class GenshinScreenStateClassifier {
         } else {
             GenshinControlMode.TOUCH_SCREEN
         }
-        if (settingsRightPills > 0.48f && settingsTopLeftGearGold > 0.12f && settingsLeftFrosted > 0.35f) {
+        if (settingsRightPills > 0.48f && settingsTopLeftGearGold > 0.12f &&
+            (settingsLeftFrosted > 0.40f || settingsTopRightClose > 0.12f)
+        ) {
             return ScreenStateSnapshot(
                 state = GenshinScreenState.SETTINGS_SCREEN,
                 confidence = 0.90f,

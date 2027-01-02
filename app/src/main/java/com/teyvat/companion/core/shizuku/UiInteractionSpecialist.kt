@@ -133,10 +133,14 @@ class UiInteractionSpecialist(
             GenshinScreenState.SETTINGS_SCREEN,
             GenshinScreenState.WORLD_MAP,
             GenshinScreenState.ADVENTURER_HANDBOOK -> {
-                if (gamepadConnected) {
+                // P0-7 Fix: Do NOT confuse UHID gamepad connection with the game's active control mode!
+                // When Genshin is still in TOUCH_SCREEN mode, BTN_A is ignored; tap the UI close icon instead.
+                if (gamepadConnected && snapshot.controlMode == GenshinControlMode.XBOX_GAMEPAD) {
                     tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
+                } else if (snapshot.state == GenshinScreenState.PAIMON_MENU) {
+                    tapScreenRatio(0.031f, 0.055f)
                 } else {
-                    tapScreenRatio(0.955f, 0.055f)
+                    tapScreenRatio(0.952f, 0.055f)
                 }
                 delay(if (snapshot.state == GenshinScreenState.WORLD_MAP) 1250L else 650L)
                 "退出「${snapshot.state.labelZh}」返回大世界"

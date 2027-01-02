@@ -2227,7 +2227,8 @@ class AgentWorkflowBrain(
                 delay(700L)
                 continue
             }
-            if (snap.isPlayable) {
+            if (snap.isPlayable || (mission == AgentMissionType.SWITCH_TO_GAMEPAD &&
+                (snap.state == GenshinScreenState.PAIMON_MENU || snap.state == GenshinScreenState.SETTINGS_SCREEN))) {
                 entryReadySnap = snap
                 break
             }
