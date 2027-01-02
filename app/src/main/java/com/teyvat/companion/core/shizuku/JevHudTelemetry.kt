@@ -92,6 +92,15 @@ object ExternalWindowFitCheck {
 }
 
 /**
+ * Adaptive HUD scene mode selected automatically from the live game screen state.
+ */
+enum class HudSceneMode(val labelZh: String) {
+    OVERLAND_TACTICAL("大世界/采集"),
+    COMBAT_TACTICAL("战斗态势"),
+    STORY_DIALOG("剧情/交互")
+}
+
+/**
  * Compact spatial-memory cell descriptor rendered directly onto the tactical big map.
  */
 data class HudSpatialCell(
@@ -112,10 +121,13 @@ data class JevHudTelemetry(
     val updatedEpochMs: Long = 0L,
     val running: Boolean = false,
     val tick: Int = 0,
+    val sceneMode: HudSceneMode = HudSceneMode.OVERLAND_TACTICAL,
+    val screenStateLabel: String = "待命",
+    val controlModeLabel: String = "未知",
     val missionLabel: String = "待机监控",
     val specialistLabel: String = "待命中",
     val statusLine: String = "等待外接屏 HUD 遥测数据",
-    // World coordinates, GPS, trail, A* waypoints & target
+    // World coordinates, GPS, trail, A* waypoints, macro (long-range) & short-term targets
     val hasGps: Boolean = false,
     val worldX: Float = -173.5f,
     val worldY: Float = 475.5f,
@@ -123,6 +135,11 @@ data class JevHudTelemetry(
     val layer: Int = 0,
     val headingRad: Double = 0.0,
     val gpsNcc: Float = 0f,
+    val hasMacroTarget: Boolean = false,
+    val macroTargetName: String = "--",
+    val macroTargetX: Float = 0f,
+    val macroTargetY: Float = 0f,
+    val macroDistUnits: Float = 0f,
     val targetName: String = "--",
     val targetX: Float = 0f,
     val targetY: Float = 0f,
@@ -132,9 +149,22 @@ data class JevHudTelemetry(
     val waypoints: List<Pair<Float, Float>> = emptyList(),
     val waypointIndex: Int = 0,
     val spatialCells: List<HudSpatialCell> = emptyList(),
-    // Live JEV 64D + 16D + V3D input features
+    // Live JEV 64D + 16D + V3D numeric input feature values
     val clearSectors5: FloatArray = floatArrayOf(0.75f, 0.75f, 0.75f, 0.75f, 0.75f),
+    val targetBearingNorm: Float = 0f,
+    val upperWallRatio: Float = 0f,
+    val lowerDropoffRisk: Float = 0f,
+    val waterAheadRatio: Float = 0f,
+    val roadAheadCenter: Float = 0f,
+    val speedNorm: Float = 0f,
+    val vis3dWallProb: Float = 0f,
+    val vis3dDropProb: Float = 0f,
+    val vis3dGroundProb: Float = 0f,
     val hpRatio: Float = 1f,
+    val partyHpRatios: FloatArray = FloatArray(3),
+    val skillEReady: Boolean = false,
+    val burstQReady: Boolean = false,
+    val enemyBearingHint: Float = 0f,
     val staminaRatio: Float = 1f,
     val staminaSwimFeasible: Float = 1f,
     val staminaClimbFeasible: Float = 1f,

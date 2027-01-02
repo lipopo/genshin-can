@@ -116,6 +116,12 @@ class FloatingAgentOverlayService : Service() {
         ExternalHudBus.extendedMapPatchProvider = { wx, wy ->
             brain().renderExtendedMapPatch(wx, wy)
         }
+        ExternalHudBus.segmentPlannerProvider = { x0, y0, x1, y1 ->
+            brain().planHudSegmentAStar(x0, y0, x1, y1)
+        }
+        ExternalHudBus.onExecutePlannedRoute = { plan ->
+            brain().startHudPlannedRoute(plan)
+        }
         externalHudController.start(autoTakeover = true)
 
         observeBrainState()

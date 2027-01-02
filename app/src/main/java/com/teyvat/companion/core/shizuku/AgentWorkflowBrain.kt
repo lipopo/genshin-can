@@ -287,6 +287,49 @@ class AgentWorkflowBrain(
     internal fun renderExtendedMapPatch(worldX: Float, worldY: Float): GatherAtlas.TilePatch? =
         minimapLocalizerProvider()?.renderExtendedTilePatch(worldX, worldY)
 
+    internal fun planHudSegmentAStar(x0: Float, y0: Float, x1: Float, y1: Float): List<Pair<Float, Float>>? {
+        val planner = navPlannerProvider() ?: return null
+        val plan = runCatching {
+            planner.planRoute(
+                currentPos = NavPoint(x0, y0),
+                targetPos = NavPoint(x1, y1),
+                allowTeleport = false
+            )
+        }.getOrNull() ?: return null
+        if (!plan.isFeasible || plan.waypoints.size < 2) return null
+        return plan.waypoints.map { it.x to it.y }
+    }
+
+    internal fun startHudPlannedRoute(plan: HudBoxRoutePlan) {
+        val active = plan.activeStops
+        if (active.isEmpty()) return
+        val first = active.first().node
+        val last = active.last().node
+        val mats = active.map { it.node.material }.distinct().joinToString(",")
+        _hudTelemetry.value = _hudTelemetry.value.copy(
+            hasMacroTarget = true,
+            macroTargetName = "框选终点·${last.material}(${active.size}点)",
+            macroTargetX = last.x,
+            macroTargetY = last.y,
+            hasTarget = true,
+            targetName = "${first.material} #${first.id}",
+            targetX = first.x,
+            targetY = first.y,
+            waypoints = plan.polyline,
+            waypointIndex = 0
+        )
+        startMission(
+            mission = AgentMissionType.WORLD_GATHER,
+            targetName = first.material,
+            targetX = first.x,
+            targetY = first.y,
+            noTeleportOverland = false,
+            gatherMaterial = mats,
+            gatherStops = active.size.coerceIn(1, 20),
+            maxTicks = (active.size * 70).coerceIn(120, 600)
+        )
+    }
+
     fun cycleSpatialGatherMode(): GatherControlMode {
         val all = GatherControlMode.entries
         val next = all[(_snapshot.value.spatialGatherMode.ordinal + 1) % all.size]
@@ -421,11 +464,22 @@ class AgentWorkflowBrain(
                         snap.needsSwitchToGamepad -> "手动监控 · 触屏(需切手柄)"
                         else -> "手动监控 · ${snap.state.labelZh}"
                     }
+                    val passiveSceneMode = when {
+                        snap.combatEngaged || snap.combatScore >= 0.45f -> HudSceneMode.COMBAT_TACTICAL
+                        snap.state == GenshinScreenState.DIALOG_NPC ||
+                            snap.state == GenshinScreenState.REWARD_POPUP ||
+                            snap.state == GenshinScreenState.LOADING_SCREEN -> HudSceneMode.STORY_DIALOG
+                        else -> HudSceneMode.OVERLAND_TACTICAL
+                    }
+                    val pred3d = runCatching { visual3dNetProvider()?.predict(bmp) }.getOrNull()
                     val snapNow = _snapshot.value
                     _hudTelemetry.value = _hudTelemetry.value.copy(
                         updatedEpochMs = System.currentTimeMillis(),
                         running = false,
                         tick = passiveTick,
+                        sceneMode = passiveSceneMode,
+                        screenStateLabel = snap.state.labelZh,
+                        controlModeLabel = snap.controlMode.labelZh,
                         missionLabel = modeHint,
                         specialistLabel = if (hasPassiveGps) "实时定位中" else "全局搜图定位中",
                         statusLine = snap.detail,
@@ -445,7 +499,20 @@ class AgentWorkflowBrain(
                             feat.clearRight,
                             feat.clearFarRight
                         ),
+                        targetBearingNorm = feat.targetBearingNorm,
+                        upperWallRatio = feat.upperWallRatio,
+                        lowerDropoffRisk = feat.lowerDropoffRisk,
+                        waterAheadRatio = feat.v8.waterEntryRisk,
+                        roadAheadCenter = feat.roadAheadCenter,
+                        speedNorm = feat.v8.wallAheadImmediate,
+                        vis3dWallProb = pred3d?.deadWallRisk ?: 0f,
+                        vis3dDropProb = pred3d?.dropoffRisk ?: 0f,
+                        vis3dGroundProb = pred3d?.groundWalkable ?: 0f,
                         hpRatio = if (snap.activeHpRatio in 0.01f..1f) snap.activeHpRatio else feat.hpRatio,
+                        partyHpRatios = snap.partySlotHpRatios.copyOf(),
+                        skillEReady = snap.skillEReady,
+                        burstQReady = snap.burstQReady,
+                        enemyBearingHint = snap.enemyDirectionHint,
                         staminaRatio = feat.staminaRatio,
                         staminaSwimFeasible = feat.v8.staminaSwimFeasible,
                         staminaClimbFeasible = feat.v8.staminaClimbFeasible,
@@ -2021,11 +2088,25 @@ class AgentWorkflowBrain(
                         moeNet?.let { mn ->
                             for (e in banditBiases6.indices) banditBiases6[e] = mn.routerBandit.biasFor(JevUnifiedMoENet.TASK_NAV, e)
                         }
+                        val activeSceneMode = when {
+                            snap.combatEngaged || combat.active -> HudSceneMode.COMBAT_TACTICAL
+                            snap.state == GenshinScreenState.DIALOG_NPC ||
+                                snap.state == GenshinScreenState.REWARD_POPUP -> HudSceneMode.STORY_DIALOG
+                            else -> HudSceneMode.OVERLAND_TACTICAL
+                        }
+                        val macroPt = waypoints.lastOrNull()
+                        val macroDist = if (macroPt != null) {
+                            kotlin.math.hypot((macroPt.x - liveX).toDouble(), (macroPt.y - liveY).toDouble()).toFloat()
+                        } else position.distanceTo(target)
+                        val shortTargetPt = waypoints.getOrNull(wpIdx)
                         val snapNow = _snapshot.value
                         _hudTelemetry.value = JevHudTelemetry(
                             updatedEpochMs = observedAt,
                             running = snapNow.running,
                             tick = tick,
+                            sceneMode = activeSceneMode,
+                            screenStateLabel = snap.state.labelZh,
+                            controlModeLabel = snap.controlMode.labelZh,
                             missionLabel = mission.labelZh,
                             specialistLabel = snapNow.specialist.labelZh,
                             statusLine = snapNow.statusLine,
@@ -2036,9 +2117,14 @@ class AgentWorkflowBrain(
                             layer = liveLayer,
                             headingRad = headingRadNow,
                             gpsNcc = lastFixNcc,
-                            targetName = targetName,
-                            targetX = navTargetX,
-                            targetY = navTargetY,
+                            hasMacroTarget = true,
+                            macroTargetName = targetName,
+                            macroTargetX = macroPt?.x ?: targetX,
+                            macroTargetY = macroPt?.y ?: targetY,
+                            macroDistUnits = macroDist,
+                            targetName = if (shortTargetPt != null) "局部航点 #${wpIdx + 1}/${waypoints.size}" else targetName,
+                            targetX = shortTargetPt?.x ?: navTargetX,
+                            targetY = shortTargetPt?.y ?: navTargetY,
                             hasTarget = true,
                             remainingDistUnits = position.distanceTo(target),
                             trail = hudTrail.toList(),
@@ -2052,7 +2138,20 @@ class AgentWorkflowBrain(
                                 fusedFeat.clearRight,
                                 fusedFeat.clearFarRight
                             ),
+                            targetBearingNorm = fusedFeat.targetBearingNorm,
+                            upperWallRatio = fusedFeat.upperWallRatio,
+                            lowerDropoffRisk = fusedFeat.lowerDropoffRisk,
+                            waterAheadRatio = fusedFeat.v8.waterEntryRisk,
+                            roadAheadCenter = fusedFeat.roadAheadCenter,
+                            speedNorm = fusedFeat.v8.wallAheadImmediate,
+                            vis3dWallProb = lastTraversabilityPred?.deadWallRisk ?: 0f,
+                            vis3dDropProb = lastTraversabilityPred?.dropoffRisk ?: 0f,
+                            vis3dGroundProb = lastTraversabilityPred?.groundWalkable ?: 0f,
                             hpRatio = fusedFeat.hpRatio,
+                            partyHpRatios = snap.partySlotHpRatios.copyOf(),
+                            skillEReady = snap.skillEReady,
+                            burstQReady = snap.burstQReady,
+                            enemyBearingHint = snap.enemyDirectionHint,
                             staminaRatio = fusedFeat.staminaRatio,
                             staminaSwimFeasible = fusedFeat.v8.staminaSwimFeasible,
                             staminaClimbFeasible = fusedFeat.v8.staminaClimbFeasible,

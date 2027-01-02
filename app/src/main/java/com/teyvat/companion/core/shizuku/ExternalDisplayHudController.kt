@@ -32,6 +32,12 @@ internal object ExternalHudBus {
     var extendedMapPatchProvider: ((worldX: Float, worldY: Float) -> GatherAtlas.TilePatch?)? = null
 
     @Volatile
+    var segmentPlannerProvider: ((x0: Float, y0: Float, x1: Float, y1: Float) -> List<Pair<Float, Float>>?)? = null
+
+    @Volatile
+    var onExecutePlannedRoute: ((HudBoxRoutePlan) -> Unit)? = null
+
+    @Volatile
     private var activeActivityRef: WeakReference<ExternalHudActivity>? = null
 
     @Volatile
@@ -446,7 +452,7 @@ class ExternalDisplayHudController(
                 serviceContext.createDisplayContext(display)
             }
             val wm = displayCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val view = JevTacticalHudView(displayCtx, serviceContext.assets).apply {
+            val view = JevTacticalHudView(displayCtx, serviceContext.assets, serviceContext.cacheDir).apply {
                 updateTelemetry(latestTelemetry)
             }
             val lp = WindowManager.LayoutParams(

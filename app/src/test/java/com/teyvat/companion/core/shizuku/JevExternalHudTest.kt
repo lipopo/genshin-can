@@ -107,4 +107,59 @@ class JevExternalHudTest {
         assertTrue(!ExternalWindowFitCheck.isShrunk(1920, 1080, 1920, 1080))
         assertTrue(!ExternalWindowFitCheck.isShrunk(1900, 1060, 1920, 1080))
     }
+
+    @Test
+    fun hdTileSchemeComputesExact1uAnd2uCropUrls() {
+        val sampleJson = """
+            {"data":{"info":{"detail":"{\"total_size\":[4096,4096],\"origin\":[2048,2048],\"slices\":[[{\"url\":\"https://cdn.test/s00.png\"},{\"url\":\"https://cdn.test/s01.png\"}],[{\"url\":\"https://cdn.test/s10.png\"},{\"url\":\"https://cdn.test/s11.png\"}]]}"}}}
+        """.trimIndent()
+        val scheme = HdTileScheme.parseFromMapInfoJson(sampleJson)
+        assertNotNull(scheme)
+        scheme!!
+        assertEquals(0, scheme.chooseZoom(0.9f))
+        assertEquals(-1, scheme.chooseZoom(2.1f))
+        assertEquals(-2, scheme.chooseZoom(4.5f))
+
+        // World (100, 100) -> pixel (2148, 2148) -> z=0 tile (8, 8) -> slice (1, 1) crop (0, 0)
+        val tx = scheme.worldToTileX(100f, 0)
+        val ty = scheme.worldToTileY(100f, 0)
+        assertEquals(8, tx)
+        assertEquals(8, ty)
+        val spec = scheme.buildTileSpec(0, tx, ty)
+        assertNotNull(spec)
+        assertTrue(spec!!.url.contains("s11.png"))
+        assertTrue(spec.url.contains("resize,p_100/crop,x_0,y_0,w_256,h_256/format,webp"))
+        assertEquals(0f, spec.worldMinX, 1e-3f)
+        assertEquals(256f, spec.worldSize, 1e-3f)
+    }
+
+    @Test
+    fun boxSelectionAutoPlansNearestNeighbor2OptRouteAndSupportsMicroTweak() {
+        val csv = """
+            1,风车菊,100,0
+            2,风车菊,300,0
+            3,风车菊,200,0
+            4,薄荷,150,20
+            5,风车菊,900,900
+        """.trimIndent()
+        val catalog = HudMapResourceCatalog.parse(csv)
+        assertEquals(5, catalog.nodes.size)
+
+        // Box around x=[50..350], y=[-50..50] filtered to 风车菊 -> must auto-order 100 -> 200 -> 300!
+        val plan = catalog.planBoxRoute(
+            rawX0 = 50f, rawY0 = -50f, rawX1 = 350f, rawY1 = 50f,
+            startX = 0f, startY = 0f,
+            materialFilter = "风车菊",
+            segmentPlanner = { x0, y0, x1, y1 -> listOf(x0 to y0, (x0 + x1) * 0.5f to (y0 + y1) * 0.5f, x1 to y1) }
+        )
+        assertEquals(3, plan.activeStops.size)
+        assertEquals(listOf(1, 3, 2), plan.activeStops.map { it.node.id })
+        assertTrue(plan.usesAStar)
+        assertEquals(300f, plan.totalDistanceUnits, 1e-2f)
+
+        // Micro-tweak: toggle stop #3 off -> route recomputes cleanly with 2 active stops
+        val tweaked = catalog.toggleStop(plan, nodeId = 3, startX = 0f, startY = 0f)
+        assertEquals(2, tweaked.activeStops.size)
+        assertEquals(listOf(1, 2), tweaked.activeStops.map { it.node.id })
+    }
 }
