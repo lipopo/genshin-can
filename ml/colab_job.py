@@ -30,6 +30,7 @@ SOURCES = (
     "train_gather_spatial_model.py",
     "evaluate_gather_spatial_model.py",
     "export_jev_moe_android.py",
+    "self_supervised_rl.py",
     "train_jev_unified_moe.py",
 )
 
@@ -291,7 +292,8 @@ def command(args):
         arch = getattr(args, "moe_arch", "moe")
         n_exp = int(getattr(args, "moe_experts", 6)) if arch == "moe" else 0
         top_k = int(getattr(args, "moe_top_k", 2)) if arch == "moe" else 0
-        folder = f"jev_moe_v1_{arch}_e{n_exp}k{top_k}_{args.seed}"
+        rl_algo = str(getattr(args, "moe_rl_algo", "iql"))
+        folder = f"jev_moe_v2_{arch}_{rl_algo}_e{n_exp}k{top_k}_{args.seed}"
         params = [
             "train_jev_unified_moe.py",
             "--nav-data", "moe_nav.jsonl",
@@ -304,12 +306,17 @@ def command(args):
             "--epochs", str(args.epochs),
             "--batch-size", str(args.batch_size or 48),
             "--seq-len", str(args.seq_len),
-            "--lr", str(getattr(args, "moe_lr", 8e-4)),
-            "--dropout", str(getattr(args, "moe_dropout", 0.15)),
-            "--combat-every", str(getattr(args, "moe_combat_every", 3)),
-            "--spatial-every", str(getattr(args, "moe_spatial_every", 6)),
+            "--lr", str(getattr(args, "moe_lr", 1e-3)),
+            "--dropout", str(getattr(args, "moe_dropout", 0.10)),
+            "--combat-every", str(getattr(args, "moe_combat_every", 1)),
+            "--spatial-every", str(getattr(args, "moe_spatial_every", 5)),
+            "--rl-algo", rl_algo,
             "--seed", str(args.seed),
         ]
+        if getattr(args, "moe_freeze_experts", ""):
+            params += ["--freeze-experts", str(args.moe_freeze_experts)]
+        if args.resume:
+            params += ["--resume-ckpt", "resume.pt"]
         files = [
             "latest.pt",
             "best.pt",
@@ -497,10 +504,12 @@ def main():
     parser.add_argument("--moe-arch", choices=("moe", "dense"), default="moe")
     parser.add_argument("--moe-experts", type=int, default=6)
     parser.add_argument("--moe-top-k", type=int, default=2)
-    parser.add_argument("--moe-lr", type=float, default=8e-4)
-    parser.add_argument("--moe-dropout", type=float, default=0.15)
-    parser.add_argument("--moe-combat-every", type=int, default=3)
-    parser.add_argument("--moe-spatial-every", type=int, default=6)
+    parser.add_argument("--moe-lr", type=float, default=1e-3)
+    parser.add_argument("--moe-dropout", type=float, default=0.10)
+    parser.add_argument("--moe-combat-every", type=int, default=1)
+    parser.add_argument("--moe-spatial-every", type=int, default=5)
+    parser.add_argument("--moe-rl-algo", choices=("bc", "awr", "iql"), default="iql")
+    parser.add_argument("--moe-freeze-experts", type=str, default="")
     parser.add_argument("--spatial-ablation", choices=("full", "single_frame", "no_roi", "no_kinematic"), default="full")
     parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
     parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")

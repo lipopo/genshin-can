@@ -156,7 +156,31 @@ class UnifiedMoEJobTests(unittest.TestCase):
             self.assertEqual("train_jev_unified_moe.py", params[0])
             self.assertIn("jev_unified_moe_v1_int8.json", files)
             self.assertIn("jev_unified_moe_parity.json", files)
-            self.assertEqual("jev_moe_v1_moe_e6k2_42", folder)
+            self.assertEqual("jev_moe_v2_moe_iql_e6k2_42", folder)
+            self.assertIn("--rl-algo", params)
+
+    def test_self_supervised_rl_derives_physical_walkable_wall_and_water_labels(self):
+        import self_supervised_rl as ssrl
+
+        s0 = [0.0] * 64
+        s_walk = [0.0] * 64
+        s_walk[13] = 0.25  # motionFlow
+        s_walk[17] = 0.90  # stamina
+        sig_walk = ssrl.derive_nav_self_supervised_signals({"s": s0, "s2": s_walk, "ly": -0.9, "rx": 0.0, "r": 0.1})
+        self.assertTrue(sig_walk["valid"])
+        self.assertEqual(1.0, sig_walk["targets12"][7])
+        self.assertEqual(0.0, sig_walk["targets12"][8])
+        self.assertGreater(sig_walk["intrinsic_r"], 0.1)
+
+        s_wall = [0.0] * 64
+        s_wall[13] = 0.01
+        s_wall[15] = 0.80  # stuck
+        s_wall[23] = 1.0   # climbing
+        s_wall[17] = 0.10  # low stamina
+        sig_wall = ssrl.derive_nav_self_supervised_signals({"s": s0, "s2": s_wall, "ly": -0.9, "rx": 0.0, "r": 0.0})
+        self.assertEqual(0.0, sig_wall["targets12"][7])
+        self.assertEqual(1.0, sig_wall["targets12"][8])
+        self.assertLess(sig_wall["intrinsic_r"], 0.0)
 
 
 if __name__ == "__main__":

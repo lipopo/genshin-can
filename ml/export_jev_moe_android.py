@@ -107,8 +107,9 @@ def export_moe_all_precisions(
     gru_b_hh = model.gru.bias_hh_l0.detach().cpu().numpy().astype(np.float32)
     task_emb = model.task_embed.weight.detach().cpu().numpy().astype(np.float32)
 
-    # PyTorch reference outputs across all 3 domains
+    # PyTorch reference outputs across all 3 domains (+ optional V2 multimodal probe)
     torch_refs: dict[str, dict[str, Any]] = {}
+    has_v2 = hasattr(model, "vis_to_trunk") and hasattr(model, "kin_mem_proj") and hasattr(model, "nav_trav12")
     with torch.no_grad():
         # 1. Navigation probe (seq_len steps)
         nav_seq = torch.from_numpy(probes["nav"]["seq"].astype(np.float32))[None, ...]
@@ -126,14 +127,53 @@ def export_moe_all_precisions(
             sp_ctx, sp_roi, sp_kin, temperature=spatial_temperature
         )
 
+        # 4. V2 Multimodal Navigation probe (cached 3D Visual Token + 16D Kinematics/Memory Prior)
+        if has_v2 and "nav_multimodal" in probes:
+            mm = probes["nav_multimodal"]
+            mm_ctx = torch.from_numpy(mm["ctx_chw"].astype(np.float32))[None, ...]
+            mm_roi = torch.from_numpy(mm["roi_chw"].astype(np.float32))[None, ...]
+            mm_vis_tok = model.vision(mm_ctx, mm_roi)
+            mm_km = torch.from_numpy(mm["kin_mem16"].astype(np.float32))[None, ...]
+            torch_refs["nav_multimodal"] = model.infer_probe_nav(
+                torch.from_numpy(mm["seq"].astype(np.float32))[None, ...],
+                vis_token=mm_vis_tok,
+                vis_gate=float(mm["vis_gate"]),
+                kin_mem16=mm_km,
+            )
+
+    version_tag = "jev_unified_moe_v2" if has_v2 else "jev_unified_moe_v1"
     export_stats: dict[str, Any] = {}
     for mode, fname in (
         ("fp32", "jev_unified_moe_v1.json"),
         ("fp16", "jev_unified_moe_v1_fp16.json"),
         ("int8", "jev_unified_moe_v1_int8.json"),
     ):
+        linears_map = {
+            "vis_proj": _pack_linear(model.vision.proj, mode),
+            "nav_adapter": _pack_linear(model.nav_adapter, mode),
+            "combat_adapter": _pack_linear(model.combat_adapter, mode),
+            "spatial_adapter": _pack_linear(model.spatial_adapter, mode),
+            "shared_fc1": _pack_linear(model.shared_fc1, mode),
+            "shared_fc2": _pack_linear(model.shared_fc2, mode),
+            "nav_mode": _pack_linear(model.nav_mode, mode),
+            "nav_ctrl": _pack_linear(model.nav_ctrl, mode),
+            "nav_value": _pack_linear(model.nav_value, mode),
+            "combat_action": _pack_linear(model.combat_action, mode),
+            "combat_stick": _pack_linear(model.combat_stick, mode),
+            "spatial_detect": _pack_linear(model.spatial_detect, mode),
+            "spatial_depth": _pack_linear(model.spatial_depth, mode),
+            "spatial_height": _pack_linear(model.spatial_height, mode),
+            "spatial_surface": _pack_linear(model.spatial_surface, mode),
+            "spatial_stand": _pack_linear(model.spatial_stand, mode),
+            "spatial_conf": _pack_linear(model.spatial_conf, mode),
+        }
+        if has_v2:
+            linears_map["vis_to_trunk"] = _pack_linear(model.vis_to_trunk, mode)
+            linears_map["kin_mem_proj"] = _pack_linear(model.kin_mem_proj, mode)
+            linears_map["nav_trav12"] = _pack_linear(model.nav_trav12, mode)
+
         payload: dict[str, Any] = {
-            "version": "jev_unified_moe_v1",
+            "version": version_tag,
             "arch": model.arch,
             "quantization": mode,
             "dModel": int(model.d_model),
@@ -148,6 +188,7 @@ def export_moe_all_precisions(
             "navInputDim": 72,
             "combatInputDim": 64,
             "spatialKinDim": 8,
+            "kinMemDim": 16 if has_v2 else 0,
             "spatialTemperature": round(float(spatial_temperature), 5),
             "combatMean": [round(float(x), 7) for x in combat_mean.reshape(-1)],
             "combatStd": [round(float(x), 7) for x in combat_std.reshape(-1)],
@@ -169,25 +210,7 @@ def export_moe_all_precisions(
                 "w_hh": _encode_weights(gru_w_hh, mode),
                 "b_hh": _encode_weights(gru_b_hh, "fp32"),
             },
-            "linears": {
-                "vis_proj": _pack_linear(model.vision.proj, mode),
-                "nav_adapter": _pack_linear(model.nav_adapter, mode),
-                "combat_adapter": _pack_linear(model.combat_adapter, mode),
-                "spatial_adapter": _pack_linear(model.spatial_adapter, mode),
-                "shared_fc1": _pack_linear(model.shared_fc1, mode),
-                "shared_fc2": _pack_linear(model.shared_fc2, mode),
-                "nav_mode": _pack_linear(model.nav_mode, mode),
-                "nav_ctrl": _pack_linear(model.nav_ctrl, mode),
-                "nav_value": _pack_linear(model.nav_value, mode),
-                "combat_action": _pack_linear(model.combat_action, mode),
-                "combat_stick": _pack_linear(model.combat_stick, mode),
-                "spatial_detect": _pack_linear(model.spatial_detect, mode),
-                "spatial_depth": _pack_linear(model.spatial_depth, mode),
-                "spatial_height": _pack_linear(model.spatial_height, mode),
-                "spatial_surface": _pack_linear(model.spatial_surface, mode),
-                "spatial_stand": _pack_linear(model.spatial_stand, mode),
-                "spatial_conf": _pack_linear(model.spatial_conf, mode),
-            },
+            "linears": linears_map,
             "router": _pack_linear(model.router, "fp32") if model.num_experts > 0 else None,
             "experts": [
                 {
@@ -202,7 +225,7 @@ def export_moe_all_precisions(
         txt = json.dumps(payload, separators=(",", ":"))
         target_file.write_text(txt, encoding="utf-8")
 
-        # Verify NumPy dequantized forward parity across ALL 3 domains!
+        # Verify NumPy dequantized forward parity across ALL 3 domains (+ V2 multimodal)!
         np_nav = numpy_forward_sequence(payload, TASK_NAV, probes["nav"]["seq"])
         np_cbt = numpy_forward_sequence(payload, TASK_COMBAT, probes["combat"]["seq_raw"])
         np_sp = numpy_forward_spatial(
@@ -217,17 +240,28 @@ def export_moe_all_precisions(
             "combat": _max_abs_diff(_flatten_combat(torch_refs["combat"]), _flatten_combat(np_cbt)),
             "spatial": _max_abs_diff(_flatten_spatial(torch_refs["spatial"]), _flatten_spatial(np_sp)),
         }
+        if "nav_multimodal" in torch_refs:
+            mm = probes["nav_multimodal"]
+            v_tok = numpy_encode_visual_token(payload, mm["ctx_chw"], mm["roi_chw"])
+            np_mm = numpy_forward_sequence(
+                payload, TASK_NAV, mm["seq"],
+                vis_token=v_tok, vis_gate=float(mm["vis_gate"]), kin_mem16=mm["kin_mem16"],
+            )
+            diffs["nav_multimodal"] = _max_abs_diff(
+                _flatten_nav(torch_refs["nav_multimodal"]), _flatten_nav(np_mm)
+            )
         export_stats[mode] = {
             "file": fname,
             "bytes": len(txt.encode("utf-8")),
             "max_abs_diff_nav": round(diffs["nav"], 8),
             "max_abs_diff_combat": round(diffs["combat"], 8),
             "max_abs_diff_spatial": round(diffs["spatial"], 8),
+            "max_abs_diff_nav_multimodal": round(diffs.get("nav_multimodal", 0.0), 8),
             "max_abs_diff_overall": round(max(diffs.values()), 8),
         }
 
-    parity_payload = {
-        "version": "jev_unified_moe_v1",
+    parity_payload: dict[str, Any] = {
+        "version": version_tag,
         "arch": model.arch,
         "nav_seq": [[round(float(x), 6) for x in row] for row in probes["nav"]["seq"]],
         "combat_seq_raw": [[round(float(x), 6) for x in row] for row in probes["combat"]["seq_raw"]],
@@ -237,6 +271,9 @@ def export_moe_all_precisions(
         "expected_fp32": torch_refs,
         "quantization_comparison": export_stats,
     }
+    if "nav_multimodal" in probes:
+        parity_payload["nav_mm_vis_gate"] = float(probes["nav_multimodal"]["vis_gate"])
+        parity_payload["nav_mm_kin_mem16"] = [round(float(x), 6) for x in probes["nav_multimodal"]["kin_mem16"].reshape(-1)]
     (out_dir / "jev_unified_moe_parity.json").write_text(
         json.dumps(parity_payload, indent=2), encoding="utf-8"
     )
@@ -345,12 +382,41 @@ def _moe_block(payload: dict[str, Any], h: np.ndarray, task_id: int) -> tuple[np
     return z, [int(i) for i in top_idx], [float(w) for w in top_w]
 
 
-def numpy_forward_sequence(payload: dict[str, Any], task_id: int, seq_raw: np.ndarray) -> dict[str, Any]:
+def numpy_encode_visual_token(payload: dict[str, Any], ctx_chw: np.ndarray, roi_chw: np.ndarray) -> np.ndarray:
+    c1 = _conv2d_silu(ctx_chw.astype(np.float32), payload["convs"]["ctx_conv1"])
+    c2 = _conv2d_silu(c1, payload["convs"]["ctx_conv2"])
+    c3 = _conv2d_silu(c2, payload["convs"]["ctx_conv3"])
+    ctx_f = _adaptive_avg_pool(c3, 1, 2)
+
+    r1 = _conv2d_silu(roi_chw.astype(np.float32), payload["convs"]["roi_conv1"])
+    r2 = _conv2d_silu(r1, payload["convs"]["roi_conv2"])
+    roi_f = _adaptive_avg_pool(r2, 1, 1)
+    return _silu(_linear(np.concatenate([ctx_f, roi_f], axis=0), payload["linears"]["vis_proj"]))
+
+
+def numpy_forward_sequence(
+    payload: dict[str, Any],
+    task_id: int,
+    seq_raw: np.ndarray,
+    vis_token: np.ndarray | None = None,
+    vis_gate: float = 0.0,
+    kin_mem16: np.ndarray | None = None,
+) -> dict[str, Any]:
     d = int(payload["dModel"])
     h = np.zeros(d, dtype=np.float32)
     task_emb = _decode_weights(payload["taskEmbed"])[task_id]
     c_mean = np.array(payload["combatMean"], dtype=np.float32)
     c_std = np.array(payload["combatStd"], dtype=np.float32)
+    vis_add = (
+        float(vis_gate) * _linear(vis_token.astype(np.float32), payload["linears"]["vis_to_trunk"])
+        if vis_token is not None and "vis_to_trunk" in payload["linears"]
+        else None
+    )
+    km_add = (
+        float(kin_mem16[15]) * _linear(kin_mem16.astype(np.float32), payload["linears"]["kin_mem_proj"])
+        if kin_mem16 is not None and "kin_mem_proj" in payload["linears"]
+        else None
+    )
 
     for step in seq_raw:
         if task_id == TASK_NAV:
@@ -360,7 +426,12 @@ def numpy_forward_sequence(payload: dict[str, Any], task_id: int, seq_raw: np.nd
             x_adapt = _linear(x_std, payload["linears"]["combat_adapter"])
         else:
             x_adapt = _linear(step.astype(np.float32), payload["linears"]["spatial_adapter"])
-        x_in = _silu(_layernorm(x_adapt + task_emb, payload["inNorm"]))
+        base = x_adapt + task_emb
+        if vis_add is not None:
+            base = base + vis_add
+        if km_add is not None:
+            base = base + km_add
+        x_in = _silu(_layernorm(base, payload["inNorm"]))
         h = _gru_step(x_in, h, payload["gru"])
 
     z, top_idx, top_w = _moe_block(payload, h, task_id)
@@ -369,7 +440,7 @@ def numpy_forward_sequence(payload: dict[str, Any], task_id: int, seq_raw: np.nd
         mode_probs = _softmax(mode_logits)
         ctrl = _linear(np.concatenate([z, mode_probs], axis=0), payload["linears"]["nav_ctrl"])
         val = float(_linear(z, payload["linears"]["nav_value"])[0])
-        return {
+        res = {
             "mode_probs": [float(x) for x in mode_probs],
             "axes": [float(x) for x in np.tanh(ctrl[:3])],
             "button_probs": [float(_sigmoid(x)) for x in ctrl[3:]],
@@ -377,6 +448,10 @@ def numpy_forward_sequence(payload: dict[str, Any], task_id: int, seq_raw: np.nd
             "top_experts": top_idx,
             "gate_weights": top_w,
         }
+        if "nav_trav12" in payload["linears"]:
+            trav = _linear(z, payload["linears"]["nav_trav12"])
+            res["trav12_probs"] = [float(_sigmoid(x)) for x in trav]
+        return res
     act_logits = _linear(z, payload["linears"]["combat_action"])
     act_probs = _softmax(act_logits)
     stick = np.tanh(_linear(z, payload["linears"]["combat_stick"]))
@@ -441,7 +516,10 @@ def numpy_forward_spatial(
 
 
 def _flatten_nav(d: dict[str, Any]) -> list[float]:
-    return [*d["mode_probs"], *d["axes"], *d["button_probs"], float(d["value"])]
+    base = [*d["mode_probs"], *d["axes"], *d["button_probs"], float(d["value"])]
+    if "trav12_probs" in d:
+        base.extend(d["trav12_probs"])
+    return base
 
 
 def _flatten_combat(d: dict[str, Any]) -> list[float]:

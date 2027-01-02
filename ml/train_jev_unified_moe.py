@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import copy
 import json
 import random
 from pathlib import Path
@@ -34,6 +35,7 @@ from build_gather_temporal_dataset import stand_counts, training_splits
 from combat_schema import load_combat_jsonl
 from data_validator import validate_and_slice
 from export_jev_moe_android import TASK_COMBAT, TASK_NAV, TASK_SPATIAL, export_moe_all_precisions
+from self_supervised_rl import derive_nav_self_supervised_signals
 from train_combat_policy import build_sequences as build_combat_sequences, split_by_session as split_combat_sessions
 from train_gather_spatial_model import tensorize_records as tensorize_spatial_records
 from train_jev_v9_temporal import EpisodeWindowDataset, split_groups as split_nav_groups
@@ -92,6 +94,13 @@ class JevUnifiedMoENet(nn.Module):
         self.nav_adapter = nn.Linear(72, d_model)
         self.combat_adapter = nn.Linear(64, d_model)
         self.spatial_adapter = nn.Linear(8, d_model)
+        # V2 Zero-initialized multimodal adapters (strictly 0 when unobserved -> zero shift!)
+        self.vis_to_trunk = nn.Linear(d_model, d_model)
+        nn.init.zeros_(self.vis_to_trunk.weight)
+        nn.init.zeros_(self.vis_to_trunk.bias)
+        self.kin_mem_proj = nn.Linear(16, d_model)
+        nn.init.zeros_(self.kin_mem_proj.weight)
+        nn.init.zeros_(self.kin_mem_proj.bias)
         self.task_embed = nn.Embedding(3, d_model)
 
         self.in_norm = nn.LayerNorm(d_model)
@@ -122,6 +131,11 @@ class JevUnifiedMoENet(nn.Module):
         self.nav_mode = nn.Linear(d_model, 11)
         self.nav_ctrl = nn.Linear(d_model + 11, 8)
         self.nav_value = nn.Linear(d_model, 1)
+        # V2 Self-supervised 12D near-field traversability head (absorbs legacy V4 CNN!)
+        self.nav_trav12 = nn.Linear(d_model, 12)
+        # V2 Training-only Dual-Q Critics for Offline IQL RL (excluded from Android JSON)
+        self.nav_q1 = nn.Sequential(nn.Linear(d_model + 8, d_model), nn.SiLU(), nn.Linear(d_model, 1))
+        self.nav_q2 = nn.Sequential(nn.Linear(d_model + 8, d_model), nn.SiLU(), nn.Linear(d_model, 1))
 
         self.combat_action = nn.Linear(d_model, 11)
         self.combat_stick = nn.Linear(d_model, 3)
@@ -132,6 +146,10 @@ class JevUnifiedMoENet(nn.Module):
         self.spatial_surface = nn.Linear(d_model, 7)
         self.spatial_stand = nn.Linear(d_model, 4)
         self.spatial_conf = nn.Linear(d_model, 1)
+
+    def nav_q_values(self, z: torch.Tensor, act8: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        za = torch.cat([z, act8], dim=-1)
+        return self.nav_q1(za).squeeze(-1), self.nav_q2(za).squeeze(-1)
 
     def _apply_moe(
         self, h: torch.Tensor, task_id: int
@@ -171,19 +189,41 @@ class JevUnifiedMoENet(nn.Module):
         z = self.post_norm(h + y_shared + y_routed)
         return z, probs, top_idx, top_w, z_loss
 
-    def forward_nav(self, nav_seq: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward_nav(
+        self,
+        nav_seq: torch.Tensor,
+        vis_token: torch.Tensor | None = None,
+        vis_gate: torch.Tensor | float = 0.0,
+        kin_mem16: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         t_emb = self.task_embed.weight[TASK_NAV].view(1, 1, -1)
-        x = F.silu(self.in_norm(self.nav_adapter(nav_seq) + t_emb))
+        base = self.nav_adapter(nav_seq) + t_emb
+        if vis_token is not None:
+            v_add = self.vis_to_trunk(vis_token)
+            if v_add.ndim == 2:
+                v_add = v_add.unsqueeze(1)
+            g = vis_gate if isinstance(vis_gate, torch.Tensor) else nav_seq.new_tensor(float(vis_gate))
+            if g.ndim == 1:
+                g = g.view(-1, 1, 1)
+            elif g.ndim == 2:
+                g = g.unsqueeze(-1)
+            base = base + g * v_add
+        if kin_mem16 is not None:
+            km = kin_mem16.unsqueeze(1) if kin_mem16.ndim == 2 else kin_mem16
+            base = base + km[..., 15:16] * self.kin_mem_proj(km)
+        x = F.silu(self.in_norm(base))
         out, _ = self.gru(x)
         h = out[:, -1, :]
         z, probs, top_idx, top_w, z_loss = self._apply_moe(h, TASK_NAV)
         mode_logits = self.nav_mode(z)
         ctrl = self.nav_ctrl(torch.cat([z, mode_logits.softmax(dim=-1)], dim=-1))
         return {
+            "z": z,
             "mode_logits": mode_logits,
             "axes": ctrl[:, :3].tanh(),
             "button_logits": ctrl[:, 3:],
             "value": self.nav_value(z).squeeze(-1),
+            "trav12_logits": self.nav_trav12(z),
             "router_probs": probs,
             "top_idx": top_idx,
             "top_w": top_w,
@@ -191,16 +231,34 @@ class JevUnifiedMoENet(nn.Module):
         }
 
     def forward_combat(
-        self, combat_seq: torch.Tensor, lengths: torch.Tensor | None = None
+        self,
+        combat_seq: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        vis_token: torch.Tensor | None = None,
+        vis_gate: torch.Tensor | float = 0.0,
+        kin_mem16: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         if combat_seq.ndim == 2:
             combat_seq = combat_seq.unsqueeze(1)
         t_emb = self.task_embed.weight[TASK_COMBAT].view(1, 1, -1)
-        x = F.silu(self.in_norm(self.combat_adapter(combat_seq) + t_emb))
+        base = self.combat_adapter(combat_seq) + t_emb
+        if vis_token is not None:
+            v_add = self.vis_to_trunk(vis_token)
+            if v_add.ndim == 2:
+                v_add = v_add.unsqueeze(1)
+            g = vis_gate if isinstance(vis_gate, torch.Tensor) else combat_seq.new_tensor(float(vis_gate))
+            if g.ndim == 1:
+                g = g.view(-1, 1, 1)
+            base = base + g * v_add
+        if kin_mem16 is not None:
+            km = kin_mem16.unsqueeze(1) if kin_mem16.ndim == 2 else kin_mem16
+            base = base + km[..., 15:16] * self.kin_mem_proj(km)
+        x = F.silu(self.in_norm(base))
         out, _ = self.gru(x)
         h = out[:, -1, :] if lengths is None else out[torch.arange(len(combat_seq), device=combat_seq.device), lengths - 1]
         z, probs, top_idx, top_w, z_loss = self._apply_moe(h, TASK_COMBAT)
         return {
+            "z": z,
             "action_logits": self.combat_action(z),
             "stick": self.combat_stick(z).tanh(),
             "router_probs": probs,
@@ -220,12 +278,15 @@ class JevUnifiedMoENet(nn.Module):
         h = out[:, -1, :]
         z, probs, top_idx, top_w, z_loss = self._apply_moe(h, TASK_SPATIAL)
         return {
+            "z": z,
+            "vis_token": v_emb,
             "detect": self.spatial_detect(z),
             "depth": self.spatial_depth(z),
             "height": self.spatial_height(z),
             "surface": self.spatial_surface(z),
             "stand": self.spatial_stand(z),
             "conf": self.spatial_conf(z),
+            "trav12_logits": self.nav_trav12(z),
             "router_probs": probs,
             "top_idx": top_idx,
             "top_w": top_w,
@@ -233,13 +294,20 @@ class JevUnifiedMoENet(nn.Module):
         }
 
     @torch.no_grad()
-    def infer_probe_nav(self, nav_seq: torch.Tensor) -> dict[str, Any]:
-        o = self.forward_nav(nav_seq)
+    def infer_probe_nav(
+        self,
+        nav_seq: torch.Tensor,
+        vis_token: torch.Tensor | None = None,
+        vis_gate: float = 0.0,
+        kin_mem16: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        o = self.forward_nav(nav_seq, vis_token=vis_token, vis_gate=vis_gate, kin_mem16=kin_mem16)
         return {
             "mode_probs": [round(float(x), 7) for x in o["mode_logits"][0].softmax(-1).tolist()],
             "axes": [round(float(x), 7) for x in o["axes"][0].tolist()],
             "button_probs": [round(float(x), 7) for x in o["button_logits"][0].sigmoid().tolist()],
             "value": round(float(o["value"][0].item()), 7),
+            "trav12_probs": [round(float(x), 7) for x in o["trav12_logits"][0].sigmoid().tolist()],
             "top_experts": [int(x) for x in o["top_idx"][0].tolist()],
             "gate_weights": [round(float(x), 7) for x in o["top_w"][0].tolist()],
         }
@@ -300,17 +368,93 @@ def compute_switch_load_balance_loss(
     return float(num_experts) * torch.sum(f_e * p_e)
 
 
-def nav_loss(out: dict[str, torch.Tensor], mode_y: torch.Tensor, act_y: torch.Tensor, info: torch.Tensor) -> torch.Tensor:
-    _, _, returns, rt_known = info.unbind(-1)
-    l_axes = F.smooth_l1_loss(out["axes"], act_y[:, :3])
+def nav_loss(
+    model: JevUnifiedMoENet,
+    target_model: JevUnifiedMoENet | None,
+    out: dict[str, torch.Tensor],
+    nx_full: torch.Tensor,
+    mode_y: torch.Tensor,
+    act_y: torch.Tensor,
+    info: torch.Tensor,
+    rl_algo: str = "bc",
+    gamma: float = 0.99,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Navigation policy + Offline RL (BC / AWR / IQL) + self-supervised 12D traversability loss."""
+    r, terminal, returns, rt_known = info.unbind(-1)
+    returns_c = returns.clamp(-20.0, 20.0)
+    z = out["z"]
+    v = out["value"]
+
+    # Self-supervised 12D traversability pseudo-targets derived directly from (a_t -> s_{t+1})!
+    s_next = nx_full[:, -1, :64]
+    ly_exec = act_y[:, 1]
+    rx_exec = act_y[:, 0]
+    flow2 = s_next[:, 13]
+    stuck2 = s_next[:, 15]
+    climb2 = s_next[:, 23] >= 0.5
+    swim2 = s_next[:, 24] >= 0.5
+    pushed_fwd = (ly_exec <= -0.45) & (rx_exec.abs() <= 0.45)
+    walkable_ok = pushed_fwd & (flow2 >= 0.12) & (~climb2) & (~swim2) & (stuck2 < 0.35)
+    wall_hit = pushed_fwd & (((flow2 < 0.05) & (stuck2 >= 0.45)) | climb2)
+    water_hit = pushed_fwd & swim2
+
+    trav_y = torch.zeros_like(out["trav12_logits"])
+    trav_m = torch.zeros_like(out["trav12_logits"])
+    trav_y[walkable_ok, 2] = 1.0
+    trav_y[walkable_ok, 7] = 1.0
+    trav_m[walkable_ok, 2] = 1.0
+    trav_m[walkable_ok, 7] = 1.0
+    trav_m[walkable_ok, 8] = 1.0
+    trav_y[wall_hit, 8] = 1.0
+    trav_m[wall_hit, 2] = 1.0
+    trav_m[wall_hit, 7] = 1.0
+    trav_m[wall_hit, 8] = 1.0
+    trav_y[water_hit, 9] = 1.0
+    trav_m[water_hit, 9] = 1.0
+    if bool((trav_m > 0.5).any()):
+        l_trav = (F.binary_cross_entropy_with_logits(out["trav12_logits"], trav_y, reduction="none") * trav_m).sum() / trav_m.sum().clamp_min(1.0)
+    else:
+        l_trav = v.new_zeros(())
+
+    # Offline RL Advantage Weighting (BC / AWR / IQL)
+    if rl_algo == "iql" and target_model is not None:
+        q1, q2 = model.nav_q_values(z, act_y)
+        with torch.no_grad():
+            o_old = target_model.forward_nav(nx_full[:, :-1])
+            oq1, oq2 = target_model.nav_q_values(o_old["z"], act_y)
+            old_q = torch.minimum(oq1, oq2)
+            o_nxt = target_model.forward_nav(nx_full[:, 1:])
+            td_target = (r + gamma * (1.0 - terminal) * o_nxt["value"]).clamp(-20.0, 20.0)
+        diff = old_q - v
+        expectile = torch.where(diff > 0, 0.7, 0.3)
+        l_val = (expectile * diff.square()).mean() + 0.5 * (
+            F.smooth_l1_loss(q1, td_target) + F.smooth_l1_loss(q2, td_target)
+        )
+        adv = diff.detach()
+        weights = torch.exp((1.5 * adv).clamp(-2.5, 2.5))
+        weights = weights / weights.mean().clamp_min(1e-6)
+    elif rl_algo == "awr":
+        l_val = F.smooth_l1_loss(v, returns_c)
+        adv = (returns_c - v.detach())
+        weights = torch.exp((0.75 * adv).clamp(-2.5, 2.5))
+        weights = weights / weights.mean().clamp_min(1e-6)
+    else:
+        l_val = F.smooth_l1_loss(v, returns_c)
+        weights = torch.ones_like(v)
+
+    l_axes_raw = F.smooth_l1_loss(out["axes"], act_y[:, :3], reduction="none").mean(dim=-1)
+    l_axes = (l_axes_raw * weights).mean()
     btn_mask = torch.ones_like(out["button_logits"])
     btn_mask[:, 4] = rt_known
-    l_btn_raw = F.binary_cross_entropy_with_logits(out["button_logits"], act_y[:, 3:], reduction="none")
-    l_btn = (l_btn_raw * btn_mask).sum() / btn_mask.sum().clamp_min(1.0)
+    l_btn_raw = (F.binary_cross_entropy_with_logits(out["button_logits"], act_y[:, 3:], reduction="none") * btn_mask).sum(dim=-1) / btn_mask.sum(dim=-1).clamp_min(1.0)
+    l_btn = (l_btn_raw * weights).mean()
     valid_m = mode_y >= 0
-    l_mode = F.cross_entropy(out["mode_logits"][valid_m], mode_y[valid_m]) if bool(valid_m.any()) else l_axes.new_zeros(())
-    l_val = F.smooth_l1_loss(out["value"], returns.clamp(-20.0, 20.0))
-    return 1.5 * l_axes + 1.0 * l_btn + 0.5 * l_mode + 0.15 * l_val
+    if bool(valid_m.any()):
+        l_mode_raw = F.cross_entropy(out["mode_logits"][valid_m], mode_y[valid_m], reduction="none")
+        l_mode = (l_mode_raw * weights[valid_m]).mean()
+    else:
+        l_mode = l_axes.new_zeros(())
+    return 1.5 * l_axes + 1.0 * l_btn + 0.5 * l_mode + 0.25 * l_val + 0.25 * l_trav, l_trav
 
 
 def combat_loss(
@@ -516,11 +660,14 @@ def train_unified_moe(
     epochs: int = 35,
     batch_size: int = 48,
     seq_len: int = 8,
-    lr: float = 8e-4,
-    weight_decay: float = 1e-3,
-    dropout: float = 0.15,
-    combat_every: int = 3,
-    spatial_every: int = 6,
+    lr: float = 1e-3,
+    weight_decay: float = 5e-4,
+    dropout: float = 0.10,
+    combat_every: int = 1,
+    spatial_every: int = 5,
+    rl_algo: str = "iql",
+    resume_ckpt: Path | None = None,
+    freeze_experts: list[int] | None = None,
     balance_weight: float = 0.02,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -615,14 +762,30 @@ def train_unified_moe(
         expert_hidden=128,
         dropout=dropout,
     ).to(device)
-    total_params = sum(p.numel() for p in model.parameters())
+    if resume_ckpt is not None and resume_ckpt.is_file():
+        prev_ckpt = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        prev_sd = prev_ckpt["model"] if isinstance(prev_ckpt, dict) and "model" in prev_ckpt else prev_ckpt
+        model.load_state_dict(prev_sd, strict=False)
+    frozen_ids: list[int] = []
+    if freeze_experts and model.num_experts > 0:
+        for e_id in freeze_experts:
+            if 0 <= e_id < model.num_experts:
+                for p in model.experts[e_id].parameters():
+                    p.requires_grad_(False)
+                frozen_ids.append(int(e_id))
+
+    target_model = copy.deepcopy(model).eval().requires_grad_(False) if rl_algo == "iql" else None
+    critic_params = sum(p.numel() for p in model.nav_q1.parameters()) + sum(p.numel() for p in model.nav_q2.parameters())
+    total_params = sum(p.numel() for p in model.parameters()) - critic_params
     active_non_vision_params = (
         total_params
         - sum(p.numel() for p in model.vision.parameters())
         - (max(0, model.num_experts - model.top_k) * sum(p.numel() for p in model.experts[0].parameters()) if model.num_experts > 0 else 0)
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(
+        [p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=weight_decay
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     cls_w_t = torch.from_numpy(cls_w).to(device)
 
@@ -638,13 +801,13 @@ def train_unified_moe(
 
     for epoch in range(1, epochs + 1):
         model.train()
-        ep_nav_l, ep_cbt_l, ep_sp_l, ep_bal_l = [], [], [], []
+        ep_nav_l, ep_cbt_l, ep_sp_l, ep_bal_l, ep_trav_l = [], [], [], [], []
         for step_idx, nav_batch in enumerate(nav_train_loader):
             nx, nmode, nact, ninfo = (t.to(device) for t in nav_batch)
 
             optimizer.zero_grad()
             o_nav = model.forward_nav(nx[:, :-1])
-            l_nav = nav_loss(o_nav, nmode, nact, ninfo)
+            l_nav, l_trav = nav_loss(model, target_model, o_nav, nx, nmode, nact, ninfo, rl_algo=rl_algo)
             total_loss = 1.0 * l_nav
 
             r_probs = [o_nav["router_probs"]]
@@ -658,8 +821,7 @@ def train_unified_moe(
                     cbt_iter = iter(cbt_train_loader)
                     cbt_batch = next(cbt_iter)
                 cx, clen, cact, cstk = (t.to(device) for t in cbt_batch)
-                cx_aug = cx + torch.randn_like(cx) * 0.02
-                o_cbt = model.forward_combat(cx_aug, clen)
+                o_cbt = model.forward_combat(cx, clen)
                 l_cbt = combat_loss(o_cbt, cact, cstk, cls_w_t)
                 total_loss = total_loss + 0.90 * l_cbt
                 r_probs.append(o_cbt["router_probs"])
@@ -690,9 +852,14 @@ def train_unified_moe(
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
+            if target_model is not None:
+                with torch.no_grad():
+                    for tp, mp in zip(target_model.parameters(), model.parameters()):
+                        tp.lerp_(mp, 0.01)
 
             ep_nav_l.append(float(l_nav.item()))
             ep_bal_l.append(float(l_bal.item()))
+            ep_trav_l.append(float(l_trav.item()))
 
         scheduler.step()
         val_m = evaluate_all_domains(model, nav_val_loader, cbt_val_tuple, sp_val_t, device)
@@ -753,13 +920,26 @@ def train_unified_moe(
     final_val = evaluate_all_domains(model, nav_val_loader, cbt_val_tuple, sp_val_t, device)
     final_test = evaluate_all_domains(model, nav_test_loader, cbt_test_tuple, sp_test_t, device)
 
-    # Extract fixed 3-domain probes from held-out test splits
+    # Extract fixed 3-domain + V2 multimodal probes from held-out test splits
     nav_probe_seq = nav_test_ds[0][0][:-1].numpy()
     cbt_len0 = int(te_lens[0])
     cbt_probe_raw = cx_te[0, :cbt_len0]
     cbt_probe_std = cx_te_std[0, :cbt_len0]
+    kin_mem_probe = np.array([
+        0.35, -0.15, 0.05, 0.82, 0.12,
+        0.92, 0.39, 0.80,
+        0.10, 0.25, 0.05, 0.30,
+        0.42, 0.0, 0.88, 1.0,
+    ], dtype=np.float32)
     probes = {
         "nav": {"seq": nav_probe_seq},
+        "nav_multimodal": {
+            "seq": nav_probe_seq,
+            "ctx_chw": sp_test_t["ctx"][0].numpy(),
+            "roi_chw": sp_test_t["roi"][0].numpy(),
+            "vis_gate": 0.85,
+            "kin_mem16": kin_mem_probe,
+        },
         "combat": {"seq_raw": cbt_probe_raw, "seq_std": cbt_probe_std},
         "spatial": {
             "ctx_chw": sp_test_t["ctx"][0].numpy(),
@@ -770,8 +950,11 @@ def train_unified_moe(
     export_stats = export_moe_all_precisions(model, out_dir, combat_mean, combat_std, best_temp, probes)
 
     metrics = {
-        "schema": "jev_unified_moe_train_v1.1",
+        "schema": "jev_unified_moe_train_v2",
         "arch": arch,
+        "rl_algo": rl_algo,
+        "frozen_experts": frozen_ids,
+        "resumed_from": str(resume_ckpt) if resume_ckpt else None,
         "num_experts": model.num_experts,
         "top_k": model.top_k,
         "seed": seed,
@@ -783,6 +966,7 @@ def train_unified_moe(
             "dropout": dropout,
             "combat_every": cbt_stride,
             "spatial_every": sp_stride,
+            "rl_algo": rl_algo,
             "balance_weight": balance_weight,
         },
         "spatial_temperature": best_temp,
@@ -820,14 +1004,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--batch-size", type=int, default=48)
     parser.add_argument("--seq-len", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=8e-4)
-    parser.add_argument("--weight-decay", type=float, default=1e-3)
-    parser.add_argument("--dropout", type=float, default=0.15)
-    parser.add_argument("--combat-every", type=int, default=3)
-    parser.add_argument("--spatial-every", type=int, default=6)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=5e-4)
+    parser.add_argument("--dropout", type=float, default=0.10)
+    parser.add_argument("--combat-every", type=int, default=1)
+    parser.add_argument("--spatial-every", type=int, default=5)
+    parser.add_argument("--rl-algo", choices=("bc", "awr", "iql"), default="iql")
+    parser.add_argument("--resume-ckpt", type=Path, default=None)
+    parser.add_argument("--freeze-experts", type=str, default="")
     parser.add_argument("--balance-weight", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
+    frozen = [int(tok.strip()) for tok in args.freeze_experts.split(",") if tok.strip().isdigit()]
 
     metrics = train_unified_moe(
         nav_jsonl=args.nav_data,
@@ -845,6 +1033,9 @@ def main(argv: list[str] | None = None) -> int:
         dropout=args.dropout,
         combat_every=args.combat_every,
         spatial_every=args.spatial_every,
+        rl_algo=args.rl_algo,
+        resume_ckpt=args.resume_ckpt,
+        freeze_experts=frozen,
         balance_weight=args.balance_weight,
         seed=args.seed,
     )
