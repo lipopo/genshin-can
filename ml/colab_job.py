@@ -304,6 +304,10 @@ def command(args):
             "--epochs", str(args.epochs),
             "--batch-size", str(args.batch_size or 48),
             "--seq-len", str(args.seq_len),
+            "--lr", str(getattr(args, "moe_lr", 8e-4)),
+            "--dropout", str(getattr(args, "moe_dropout", 0.15)),
+            "--combat-every", str(getattr(args, "moe_combat_every", 3)),
+            "--spatial-every", str(getattr(args, "moe_spatial_every", 6)),
             "--seed", str(args.seed),
         ]
         files = [
@@ -493,6 +497,10 @@ def main():
     parser.add_argument("--moe-arch", choices=("moe", "dense"), default="moe")
     parser.add_argument("--moe-experts", type=int, default=6)
     parser.add_argument("--moe-top-k", type=int, default=2)
+    parser.add_argument("--moe-lr", type=float, default=8e-4)
+    parser.add_argument("--moe-dropout", type=float, default=0.15)
+    parser.add_argument("--moe-combat-every", type=int, default=3)
+    parser.add_argument("--moe-spatial-every", type=int, default=6)
     parser.add_argument("--spatial-ablation", choices=("full", "single_frame", "no_roi", "no_kinematic"), default="full")
     parser.add_argument("--algo", choices=("bc", "awr", "iql", "cql"), default="bc")
     parser.add_argument("--encoder", choices=("gru", "tcn", "mlp"), default="gru")

@@ -49,8 +49,9 @@ def _conv_bn_silu(in_c: int, out_c: int) -> nn.Sequential:
 
 
 class UnifiedVisualStem(nn.Module):
-    def __init__(self, d_model: int = 128) -> None:
+    def __init__(self, d_model: int = 128, dropout: float = 0.15) -> None:
         super().__init__()
+        self.dropout = float(dropout)
         self.ctx_conv1 = _conv_bn_silu(6, 16)
         self.ctx_conv2 = _conv_bn_silu(16, 32)
         self.ctx_conv3 = _conv_bn_silu(32, 48)
@@ -63,7 +64,8 @@ class UnifiedVisualStem(nn.Module):
         c_pool = F.adaptive_avg_pool2d(c, (1, 2)).flatten(1)
         r = self.roi_conv2(self.roi_conv1(roi_chw))
         r_pool = F.adaptive_avg_pool2d(r, (1, 1)).flatten(1)
-        return F.silu(self.proj(torch.cat([c_pool, r_pool], dim=1)))
+        feat = F.silu(self.proj(torch.cat([c_pool, r_pool], dim=1)))
+        return F.dropout(feat, p=self.dropout, training=self.training)
 
 
 class JevUnifiedMoENet(nn.Module):
@@ -75,6 +77,7 @@ class JevUnifiedMoENet(nn.Module):
         top_k: int = 2,
         shared_hidden: int = 192,
         expert_hidden: int = 128,
+        dropout: float = 0.15,
     ) -> None:
         super().__init__()
         self.arch = arch
@@ -83,8 +86,9 @@ class JevUnifiedMoENet(nn.Module):
         self.top_k = top_k if arch == "moe" else 0
         self.shared_hidden = shared_hidden if arch == "moe" else (shared_hidden + 2 * expert_hidden)
         self.expert_hidden = expert_hidden
+        self.dropout = float(dropout)
 
-        self.vision = UnifiedVisualStem(d_model)
+        self.vision = UnifiedVisualStem(d_model, dropout=self.dropout)
         self.nav_adapter = nn.Linear(72, d_model)
         self.combat_adapter = nn.Linear(64, d_model)
         self.spatial_adapter = nn.Linear(8, d_model)
@@ -133,7 +137,8 @@ class JevUnifiedMoENet(nn.Module):
         self, h: torch.Tensor, task_id: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns (z, router_probs, top_idx, top_weights, z_loss)."""
-        y_shared = self.shared_fc2(F.silu(self.shared_fc1(h)))
+        h_sh = F.dropout(F.silu(self.shared_fc1(h)), p=self.dropout, training=self.training)
+        y_shared = self.shared_fc2(h_sh)
         b = h.shape[0]
         if self.num_experts <= 0 or self.router is None:
             z = self.post_norm(h + y_shared)
@@ -158,7 +163,8 @@ class JevUnifiedMoENet(nn.Module):
             if not bool(hit_mask.any()):
                 continue
             rows, slots = torch.nonzero(hit_mask, as_tuple=True)
-            e_out = expert(h[rows])
+            eh = F.dropout(F.silu(expert[0](h[rows])), p=self.dropout, training=self.training)
+            e_out = expert[2](eh)
             weights = top_w[rows, slots].unsqueeze(-1)
             y_routed.index_add_(0, rows, e_out * weights)
 
@@ -310,9 +316,19 @@ def nav_loss(out: dict[str, torch.Tensor], mode_y: torch.Tensor, act_y: torch.Te
 def combat_loss(
     out: dict[str, torch.Tensor], act_y: torch.Tensor, stick_y: torch.Tensor, class_weights: torch.Tensor
 ) -> torch.Tensor:
-    l_act = F.cross_entropy(out["action_logits"], act_y, weight=class_weights)
+    l_act = F.cross_entropy(out["action_logits"], act_y, weight=class_weights, label_smoothing=0.05)
     l_stick = F.smooth_l1_loss(out["stick"], stick_y)
     return l_act + 1.2 * l_stick
+
+
+def _augment_spatial_rgb(ctx: torch.Tensor, roi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Geometry-preserving photometric jitter for small-sample 3D spatial robustness."""
+    b = ctx.shape[0]
+    gain = torch.empty((b, 1, 1, 1), device=ctx.device).uniform_(0.88, 1.12)
+    bias = torch.empty((b, 1, 1, 1), device=ctx.device).uniform_(-0.08, 0.08)
+    ctx_aug = (ctx * gain + bias + torch.randn_like(ctx) * 0.025).clamp(-1.0, 1.0)
+    roi_aug = (roi * gain + bias + torch.randn_like(roi) * 0.025).clamp(-1.0, 1.0)
+    return ctx_aug, roi_aug
 
 
 def spatial_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -346,9 +362,9 @@ def spatial_loss(out: dict[str, torch.Tensor], batch: dict[str, torch.Tensor]) -
     else:
         l_rank = det.new_zeros(())
 
-    l_h_raw = F.cross_entropy(out["height"], batch["y_height"], reduction="none")
+    l_h_raw = F.cross_entropy(out["height"], batch["y_height"], reduction="none", label_smoothing=0.05)
     l_height = (l_h_raw * m[:, 3]).sum() / m[:, 3].sum().clamp_min(1.0)
-    l_s_raw = F.cross_entropy(out["surface"], batch["y_surface"], reduction="none")
+    l_s_raw = F.cross_entropy(out["surface"], batch["y_surface"], reduction="none", label_smoothing=0.05)
     l_surface = (l_s_raw * m[:, 4]).sum() / m[:, 4].sum().clamp_min(1.0)
 
     pred_st = torch.stack([
@@ -409,7 +425,8 @@ def evaluate_all_domains(
     ly_mae = float(np.concatenate(nav_ly_err).mean()) if nav_ly_err else 0.0
     lx_mae = float(np.concatenate(nav_lx_err).mean()) if nav_lx_err else 0.0
     btn_acc = float(np.concatenate(nav_btn_acc).mean()) if nav_btn_acc else 0.0
-    mode_acc = float(np.concatenate(nav_mode_acc).mean()) if nav_mode_acc else 0.0
+    nav_modes_labeled = int(sum(len(a) for a in nav_mode_acc))
+    mode_acc = float(np.concatenate(nav_mode_acc).mean()) if nav_mode_acc else None
     nav_score = round(0.45 * rx_mae + 0.35 * ly_mae + 0.20 * lx_mae, 4)
 
     # 2. Combat evaluation
@@ -442,10 +459,17 @@ def evaluate_all_domains(
     s_known = (sb["masks"][:, 4] > 0.5) & (sb["y_surface"] != 6)
     sp_s_acc = float((sout["surface"][s_known].argmax(-1) == sb["y_surface"][s_known]).float().mean().item()) if bool(s_known.any()) else None
 
+    sp_err = (
+        0.25 * (1.0 - sp_pres_acc)
+        + 0.45 * (sp_uv_mae if sp_uv_mae is not None else 0.15)
+        + 0.30 * (1.0 - (sp_rank_acc if sp_rank_acc is not None else 0.5))
+        + 0.25 * (1.0 - (sp_h_acc if sp_h_acc is not None else 0.5))
+        + 0.25 * (1.0 - (sp_s_acc if sp_s_acc is not None else 0.5))
+    )
     composite_score = round(
         nav_score
         + 0.45 * (1.0 - cbt_acc + cbt_stick_mae)
-        + 0.35 * ((1.0 - sp_pres_acc) + (sp_uv_mae or 0.15) + (1.0 - (sp_rank_acc or 0.5))),
+        + 0.40 * sp_err,
         5,
     )
 
@@ -453,12 +477,13 @@ def evaluate_all_domains(
         "composite_error": composite_score,
         "nav": {
             "n": int(sum(len(a) for a in nav_rx_err)),
+            "modes_labeled": nav_modes_labeled,
             "rx_mae": round(rx_mae, 4),
             "ly_mae": round(ly_mae, 4),
             "lx_mae": round(lx_mae, 4),
             "score": nav_score,
             "button_acc": round(btn_acc, 4),
-            "mode_acc": round(mode_acc, 4),
+            "mode_acc": round(mode_acc, 4) if mode_acc is not None else None,
             "expert_usage": _expert_histogram(nav_exp_chunks, model.num_experts),
         },
         "combat": {
@@ -491,7 +516,11 @@ def train_unified_moe(
     epochs: int = 35,
     batch_size: int = 48,
     seq_len: int = 8,
-    lr: float = 1.5e-3,
+    lr: float = 8e-4,
+    weight_decay: float = 1e-3,
+    dropout: float = 0.15,
+    combat_every: int = 3,
+    spatial_every: int = 6,
     balance_weight: float = 0.02,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -584,6 +613,7 @@ def train_unified_moe(
         top_k=top_k,
         shared_hidden=192,
         expert_hidden=128,
+        dropout=dropout,
     ).to(device)
     total_params = sum(p.numel() for p in model.parameters())
     active_non_vision_params = (
@@ -592,7 +622,7 @@ def train_unified_moe(
         - (max(0, model.num_experts - model.top_k) * sum(p.numel() for p in model.experts[0].parameters()) if model.num_experts > 0 else 0)
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     cls_w_t = torch.from_numpy(cls_w).to(device)
 
@@ -603,51 +633,65 @@ def train_unified_moe(
 
     n_sp_train = sp_train_t["ctx"].shape[0]
     cbt_iter = iter(cbt_train_loader)
+    cbt_stride = max(1, int(combat_every))
+    sp_stride = max(1, int(spatial_every))
 
     for epoch in range(1, epochs + 1):
         model.train()
         ep_nav_l, ep_cbt_l, ep_sp_l, ep_bal_l = [], [], [], []
-        for nav_batch in nav_train_loader:
-            try:
-                cbt_batch = next(cbt_iter)
-            except StopIteration:
-                cbt_iter = iter(cbt_train_loader)
-                cbt_batch = next(cbt_iter)
-
-            sp_idx = torch.randint(0, n_sp_train, (min(24, n_sp_train),))
-            sp_batch = {k: v[sp_idx].to(device) for k, v in sp_train_t.items()}
-
+        for step_idx, nav_batch in enumerate(nav_train_loader):
             nx, nmode, nact, ninfo = (t.to(device) for t in nav_batch)
-            cx, clen, cact, cstk = (t.to(device) for t in cbt_batch)
 
             optimizer.zero_grad()
             o_nav = model.forward_nav(nx[:, :-1])
-            o_cbt = model.forward_combat(cx, clen)
-            o_sp = model.forward_spatial(sp_batch["ctx"], sp_batch["roi"], sp_batch["kin"])
-
             l_nav = nav_loss(o_nav, nmode, nact, ninfo)
-            l_cbt = combat_loss(o_cbt, cact, cstk, cls_w_t)
-            l_sp = spatial_loss(o_sp, sp_batch)
+            total_loss = 1.0 * l_nav
+
+            r_probs = [o_nav["router_probs"]]
+            r_idxs = [o_nav["top_idx"]]
+            z_terms = [o_nav["z_loss"]]
+
+            if step_idx % cbt_stride == 0:
+                try:
+                    cbt_batch = next(cbt_iter)
+                except StopIteration:
+                    cbt_iter = iter(cbt_train_loader)
+                    cbt_batch = next(cbt_iter)
+                cx, clen, cact, cstk = (t.to(device) for t in cbt_batch)
+                cx_aug = cx + torch.randn_like(cx) * 0.02
+                o_cbt = model.forward_combat(cx_aug, clen)
+                l_cbt = combat_loss(o_cbt, cact, cstk, cls_w_t)
+                total_loss = total_loss + 0.90 * l_cbt
+                r_probs.append(o_cbt["router_probs"])
+                r_idxs.append(o_cbt["top_idx"])
+                z_terms.append(o_cbt["z_loss"])
+                ep_cbt_l.append(float(l_cbt.item()))
+
+            if step_idx % sp_stride == 0:
+                sp_idx = torch.randint(0, n_sp_train, (min(16, n_sp_train),))
+                sp_batch = {k: v[sp_idx].to(device) for k, v in sp_train_t.items()}
+                ctx_aug, roi_aug = _augment_spatial_rgb(sp_batch["ctx"], sp_batch["roi"])
+                o_sp = model.forward_spatial(ctx_aug, roi_aug, sp_batch["kin"])
+                l_sp = spatial_loss(o_sp, sp_batch)
+                total_loss = total_loss + 0.85 * l_sp
+                r_probs.append(o_sp["router_probs"])
+                r_idxs.append(o_sp["top_idx"])
+                z_terms.append(o_sp["z_loss"])
+                ep_sp_l.append(float(l_sp.item()))
 
             if model.num_experts > 0:
-                l_bal = compute_switch_load_balance_loss(
-                    [o_nav["router_probs"], o_cbt["router_probs"], o_sp["router_probs"]],
-                    [o_nav["top_idx"], o_cbt["top_idx"], o_sp["top_idx"]],
-                    model.num_experts,
-                )
-                l_z = (o_nav["z_loss"] + o_cbt["z_loss"] + o_sp["z_loss"]) / 3.0
+                l_bal = compute_switch_load_balance_loss(r_probs, r_idxs, model.num_experts)
+                l_z = sum(z_terms) / float(len(z_terms))
             else:
                 l_bal = l_nav.new_zeros(())
                 l_z = l_nav.new_zeros(())
 
-            total_loss = 1.0 * l_nav + 0.85 * l_cbt + 0.70 * l_sp + balance_weight * l_bal + 0.001 * l_z
+            total_loss = total_loss + balance_weight * l_bal + 0.001 * l_z
             total_loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
 
             ep_nav_l.append(float(l_nav.item()))
-            ep_cbt_l.append(float(l_cbt.item()))
-            ep_sp_l.append(float(l_sp.item()))
             ep_bal_l.append(float(l_bal.item()))
 
         scheduler.step()
@@ -726,13 +770,21 @@ def train_unified_moe(
     export_stats = export_moe_all_precisions(model, out_dir, combat_mean, combat_std, best_temp, probes)
 
     metrics = {
-        "schema": "jev_unified_moe_train_v1",
+        "schema": "jev_unified_moe_train_v1.1",
         "arch": arch,
         "num_experts": model.num_experts,
         "top_k": model.top_k,
         "seed": seed,
         "epochs": epochs,
         "best_epoch": best_epoch,
+        "training_recipe": {
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "dropout": dropout,
+            "combat_every": cbt_stride,
+            "spatial_every": sp_stride,
+            "balance_weight": balance_weight,
+        },
         "spatial_temperature": best_temp,
         "total_parameters": total_params,
         "active_non_vision_parameters": active_non_vision_params,
@@ -768,7 +820,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--batch-size", type=int, default=48)
     parser.add_argument("--seq-len", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--weight-decay", type=float, default=1e-3)
+    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--combat-every", type=int, default=3)
+    parser.add_argument("--spatial-every", type=int, default=6)
     parser.add_argument("--balance-weight", type=float, default=0.02)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
@@ -785,6 +841,10 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         seq_len=args.seq_len,
         lr=args.lr,
+        weight_decay=args.weight_decay,
+        dropout=args.dropout,
+        combat_every=args.combat_every,
+        spatial_every=args.spatial_every,
         balance_weight=args.balance_weight,
         seed=args.seed,
     )

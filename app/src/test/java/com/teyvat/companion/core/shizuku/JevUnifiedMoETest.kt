@@ -39,12 +39,14 @@ class JevUnifiedMoETest {
     @Test
     fun optionalExportedMoEAndDenseMatchPyTorchAcrossAllThreeDomainsAndBenchmarkLatency() {
         val repoRoot = findRepoRoot()
-        val moeModelsRoot = File(repoRoot, "build/moe-models")
-        val runDirs = moeModelsRoot.takeIf { it.isDirectory }
-            ?.walkTopDown()
-            ?.filter { it.isDirectory && File(it, "jev_unified_moe_parity.json").isFile }
-            ?.toList()
-            .orEmpty()
+        val runDirs = listOf("build/moe-models", "build/moe-models-v11")
+            .map { File(repoRoot, it) }
+            .filter { it.isDirectory }
+            .flatMap { root ->
+                root.walkTopDown()
+                    .filter { it.isDirectory && File(it, "jev_unified_moe_parity.json").isFile }
+                    .toList()
+            }
 
         assumeTrue("No Colab-exported JEV-MoE artifacts found under build/moe-models", runDirs.isNotEmpty())
 
