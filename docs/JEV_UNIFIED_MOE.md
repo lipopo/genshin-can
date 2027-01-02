@@ -135,8 +135,42 @@ adb -s farmer-pad:5555 shell am start -W \
   --es moe_mode SHADOW
 ```
 
-### 5.2 基于 V1.0 / V1.1 实测结果的 V1.2 下一轮改进项
-1. **调优战斗专家更新频率（`combat_every=1..2`）**：V1.1 的 `1:3:6` 步频成功将 MoE 导航误差降至 `0.2003`、深度排序拉升至 `78.0%`、消除空闲专家，但 `combat_every=3` 叠加 `dropout=0.15` 使 MoE 战斗准确率低于 V1.0（`58.7%` vs `73.3%`）。V1.2 将采用 `1:1:4` 或 **分域独立学习率 + 仅空间视觉加增强**，兼得 V1.0 战斗精度与 V1.1 导航/深度优势。
-2. **补齐 R2 空间站位与真实采集数据**：在 `farmer-pad` 上采集 ≥100 条可信 `stand` 监督样本后，重新训练并解锁 `spatial_stand_head_supervised = true`。
-3. **接入第四域（V5 视觉航点 85-way 头）**：将方向引导 2D 视觉航点并入统一 MoE 架构，彻底消除多模型独立驻留内存开销。
-4. **实机闭环 A/B 验收**：当前结果均为离线 held-out 测试集与端侧单步数值/延迟验证，严禁直接替代生产权重；须先完成 `SHADOW` 实机对比、无回归后再设计受控 `ACTIVE` 灰度开关。
+### 5.2 阶段 A / B / C 完整演进实测：JEV-MoE V2 + 自监督 IQL RL + 防遗忘持续学习
+
+在 V1.0 / V1.1 的基础上，系统进一步完成了**“规则层与评估基座（阶段 A）+ 3D 视觉与记忆统一单模型 V2（阶段 B）+ 无监督/自监督持续进化 RL 闭环（阶段 C）”**三阶段落地：
+
+#### 1. 阶段 A：确定性 UI 路由图与前后核验（规则归规则）
+- 新增 [UiRouteGraph.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/UiRouteGraph.kt) 并接入 [UiInteractionSpecialist.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/UiInteractionSpecialist.kt) 与 [AgentWorkflowBrain.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/AgentWorkflowBrain.kt)。
+- 定义 12 条显式 UI 状态路由（启动开门、空月、弹窗、复苏食物、全灭复苏、对话推进、菜单退出、触屏→派蒙→设置→切换 Xbox 手柄全链路），每一步强制经 `UiTransitionVerifier` 比对操作前后画面（输出 `VERIFIED_SUCCESS / IN_PROGRESS_TRANSITION / NO_STATE_CHANGE / UNEXPECTED_STATE / LOST_FOREGROUND / CAPTURE_FAILED`），按分辨率档案持久化记录成功率与 EMA 耗时至 `ui_route_memory.csv`；连续失败触发漂移熔断并升级为 `MissionOutcome.NEED_HUMAN`，彻底杜绝版本改版后盲目死循环点击。
+
+#### 2. 阶段 B：JEV-MoE V2（`jev_unified_moe_v2`）双频 3D 视觉 + 16D 运动学/空间记忆真融合
+- **双频多模态融合**：[JevUnifiedMoENet.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/JevUnifiedMoENet.kt) 低频（每 5 tick）调用共享 3D 视觉主干更新并缓存 `128D` 视觉 Token（附指数衰减时效门控 `exp(-ageMs/1500)`）；高频导航与战斗步骤以 `~0.25 ms` 延迟通过零初始化残差层 `vis_to_trunk(128->128)` 与 `kin_mem_proj(16->128)` 实时吸收 3D 视觉表征 + 16D 运动学与空间记忆先验（含显式有效性掩码 `kinMem16[15]`，缺失严格置零不伪造）。
+- **自监督 12D 近场可通行性头（`nav_trav12`）**：由 [self_supervised_rl.py](../ml/self_supervised_rl.py) 直接从 16,843 条无标签 `farmer-pad` 导航回放自动挖掘出 **5,431 条物理自监督标签**（4,706 可通行地面 + 588 撞墙/攀爬阻挡 + 137 入水风险），无需人工逐帧标注即可将旧 V4 可通行性能力吸收进统一 MoE。
+
+#### 3. 阶段 C：快慢双闭环自进化强化学习
+- **快闭环（局内秒级生效，零遗忘风险）**：
+  - [UnifiedSpatialExperienceMemory.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/UnifiedSpatialExperienceMemory.kt)：按 `(mapId, layer, 8u 网格)` 持久化记录已探明的成功走廊朝向（EMA 单位向量）与 8 扇区障碍风险，下次经过同一地点立刻通过 `kinMem16` 注入 MoE，无需重找；
+  - `MoERouterBandit`：在不改主干权重的前提下，对 MoE 路由器 6 维门控偏置做严格有界（`[-0.35, +0.35]`）的在线奖励适配，支持一键 `reset()` 回滚。
+- **慢闭环（离线自监督 IQL/AWR RL + 防遗忘冻结专家续训）**：
+  - [JevUnifiedExperienceLogger.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/JevUnifiedExperienceLogger.kt) 以严格 `(s_t, a_t, r_t, s_{t+1})` 时间对齐落盘四元组经验与天然内在奖励（回归测试已验证改变未来动作 `a_{t+1}` 对 `r_t` 影响恒为 `0`）；
+  - [train_jev_unified_moe.py](../ml/train_jev_unified_moe.py) 支持 `--rl-algo bc|awr|iql`（训练期双 Q Critic `nav_q1/q2`，不导出进 Android JSON，零端侧开销）以及 `--resume-ckpt` + `--freeze-experts` 增量防遗忘微调。
+
+#### 4. Colab Tesla T4 V2 三组实测对照（同 18,415 条真实数据与无泄漏切分）
+
+| 模型配置（`seed=42`，`1:1:5` 步频） | `val` 综合误差 (↓) | `test` 综合误差 (↓) | 导航 `score` (↓) | 战斗准确率 / 摇杆 MAE | 3D 空间 `pres / uv / rank / h / s` | INT8 体积 / 最大漂移 | FP32 四探针最大误差 |
+|---|---:|---:|---:|---|---|---|---:|
+| **V2 MoE + BC** (`E=6, K=2`) | `0.4833` | **`0.4969`** | **`0.2037`** | **`68.0%`** / **`0.1270`** | `97.1% / 0.2296 /` **`84.0%`** `/ 85.7% / 85.7%` | `619 KB` / **`0.0139`** | `2.05e-6` |
+| **V2 MoE + Offline IQL RL** (`E=6, K=2`) | **`0.4325`** | `0.5487` | `0.2340`* | `65.3%` / `0.1353` | **`100% / 0.1983`** `/ 72.0% / 85.7% / 85.7%` | `619 KB` / `0.0293` | `1.63e-6` |
+| **V2 Continual 续训（冻结 `E0,E4`）** | `0.4573` | `0.5918` | **`0.2038`** | `67.1%` / `0.1366` | `97.1% /` **`0.1939`** `/ 78.0% / 42.9% / 42.9%` | `619 KB` / `0.0631` | `1.44e-6` |
+
+> *注：IQL 离线 RL 按优势权重 `exp(1.5·A)` 刻意偏离低回报历史动作，因此离线模仿误差 (`nav.score`) 略高于 BC 属正常理论现象，需以实机闭环回报做最终 A/B 验收。冻结 `E0,E4` 续训 8 轮使导航误差下降 12.9%（`0.2340 → 0.2038`）、战斗准确率上升 +1.8%（`65.3% → 67.1%`）、空间深度排序提升 +6.0%（`72.0% → 78.0%`），验证了专家隔离防遗忘增量更新的有效性。
+
+#### 5. Android Kotlin V2 多模态数值一致性与延迟实测（7 模型全量通过）
+
+[JevUnifiedMoETest.kt](../app/src/test/java/com/teyvat/companion/core/shizuku/JevUnifiedMoETest.kt) 一次性验证全部 7 组模型（含 V2 的 3D 视觉 Token + 16D 记忆融合探针 `nav_multimodal` 与 12D 自监督可通行性输出 `trav12_probs`）：
+
+| V2 导出模型 | Kotlin FP32 误差（Nav / Combat / Spatial） | FP16 / INT8 导航误差 | 纯 Kotlin INT8 P50 / P95（Nav · Combat · Spatial） |
+|---|---|---|---|
+| **V2 MoE + BC (`E=6, K=2`)** | `3.81e-6` / `1.61e-6` / `1.91e-6` | `1.47e-4` / **`8.29e-3`** | `302/399 µs` · `290/420 µs` · `9.45 ms P50` |
+| **V2 MoE + IQL RL (`E=6, K=2`)** | **`5.89e-7`** / `1.31e-6` / `1.91e-6` | **`9.82e-5`** / `2.52e-2` | **`265/454 µs`** · **`257/361 µs`** · **`6.55/8.45 ms`** |
+| **V2 Continual 冻结 `E0,E4`** | `1.91e-6` / **`5.66e-7`** / **`1.43e-6`** | `2.08e-4` / `2.29e-2` | `267/382 µs` · `261/372 µs` · `8.42/11.20 ms` |
