@@ -231,10 +231,14 @@ class AgentWorkflowBrain(
 
     private var screenWidth = 2560
     private var screenHeight = 1600
+    private val uiRouteStore = UiRouteMemoryStore(
+        java.io.File(java.io.File(replayPath).absoluteFile.parentFile, "ui_route_memory.csv")
+    )
     private val uiSpecialist = UiInteractionSpecialist(
         executor = this.executor,
         screenWidthProvider = { screenWidth },
-        screenHeightProvider = { screenHeight }
+        screenHeightProvider = { screenHeight },
+        routeStore = uiRouteStore
     )
 
     private val _snapshot = MutableStateFlow(AgentBrainSnapshot())
@@ -394,9 +398,34 @@ class AgentWorkflowBrain(
         var lootCooldownUntilTick = 0
         var touchSwitchCooldownUntilTick = 0
         private var uncertainFrames = 0
+        private var pendingUiTransition: Triple<UiRouteId, ScreenStateSnapshot, Long>? = null
 
         suspend fun handle(route: WorkflowBrainRouter.RouteAction, snap: ScreenStateSnapshot, tick: Int): Boolean {
             if (snap.state != GenshinScreenState.UNKNOWN) uncertainFrames = 0
+            // Audit previous blocking-UI action against the newly observed frame
+            pendingUiTransition?.let { (prevRoute, beforeSnap, startMs) ->
+                val audit = uiSpecialist.verifyAndRecordTransition(
+                    routeId = prevRoute,
+                    before = beforeSnap,
+                    after = snap,
+                    foregroundAfter = true,
+                    latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                )
+                pendingUiTransition = null
+                val profile = "${screenWidth}x${screenHeight}"
+                if (audit.verdict != TransitionVerdict.VERIFIED_SUCCESS &&
+                    audit.verdict != TransitionVerdict.IN_PROGRESS_TRANSITION
+                ) {
+                    logLine("ui_verify ${prevRoute.name} ${audit.verdict.name}: ${audit.reasonZh}")
+                }
+                if (uiRouteStore.isDriftTripped(prevRoute, profile)) {
+                    finishWorkflow(
+                        "UI 路由「${prevRoute.labelZh}」连续失败(${profile})，疑似版本界面变化，需人工确认",
+                        MissionOutcome.NEED_HUMAN
+                    )
+                    return false
+                }
+            }
             when (route) {
                 WorkflowBrainRouter.RouteAction.WAIT_RECONNECT_OR_LOAD -> {
                     executor.gamepadReset()
@@ -431,6 +460,9 @@ class AgentWorkflowBrain(
                             return false
                         }
                         foodCancelSent = true
+                    }
+                    UiRouteId.forBlockingState(snap.state)?.let { rId ->
+                        pendingUiTransition = Triple(rId, snap, System.currentTimeMillis())
                     }
                     val desc = uiSpecialist.handleBlockingState(snap, gamepadOk)
                     incrementUiRecovery(desc)
@@ -550,10 +582,25 @@ class AgentWorkflowBrain(
         // STEP 5: Main Autonomous Execution Loop (Brain + Specialists + Preemption)
         // =========================================================================
         private val navigationCore = UnifiedNavigationCore(traversalPolicyProvider())
-        private val moeNet = if (moeMode == UnifiedMoEMode.SHADOW) {
-            unifiedMoEProvider()?.also { it.resetAllStates() }
+        private val moeNet = if (moeMode != UnifiedMoEMode.OFF) {
+            unifiedMoEProvider()?.also {
+                it.resetAllStates()
+                it.onlineBanditEnabled = true
+            }
         } else null
         private val moePrevNavAct = FloatArray(8)
+        private val spatialExpMem = UnifiedSpatialExperienceMemory(
+            java.io.File(java.io.File(replayPath).absoluteFile.parentFile, "unified_spatial_memory.csv")
+        )
+        private val unifiedExpLogger = if (moeMode != UnifiedMoEMode.OFF) {
+            JevUnifiedExperienceLogger(
+                java.io.File(java.io.File(replayPath).absoluteFile.parentFile, "jev_unified_experience.jsonl")
+            ).also { it.open() }
+        } else null
+        private var lastMoeProgressPos: NavPoint? = null
+        private var lastMoeVisualRefreshTick = -99
+        private var lastMoeNavPred: JevUnifiedMoENet.NavPrediction? = null
+        private var lastMoeKinMem16: FloatArray = FloatArray(16)
         private val pivotGuard = PivotGuard()
         private val pilot = if (gathering || mission == AgentMissionType.SMART_NAVIGATE || mission == AgentMissionType.CLEAR_CAMP)
             OverlandPilot(stallModel) else null
@@ -1431,6 +1478,13 @@ class AgentWorkflowBrain(
                             navigationCore.reset()
                             moeNet?.resetNavigationState()
                             moePrevNavAct.fill(0f)
+                            unifiedExpLogger?.discardPending()
+                            if (hasGps) {
+                                spatialExpMem.recordObstacleEncounter(
+                                    NavPoint(liveX, liveY, mapId = liveMapId, layer = liveLayer, z = liveZ),
+                                    headingRadNow
+                                )
+                            }
                             replayLogger.discardPending()
                             prevLy = 0f
                             prevRx = 0f
@@ -1559,14 +1613,39 @@ class AgentWorkflowBrain(
                         val decision = core.rawPolicyDecision
                         val bearingDeg = core.bearingDeg
                         if (moeNet != null) {
-                            val moeNav = moeNet.stepNavigation(core.policyInput.toFloatArray(), moePrevNavAct)
+                            // Dual-frequency 3D visual fusion: refresh cached 128D visual token every 5 ticks
+                            if (moeNet.isV2Multimodal && (tick - lastMoeVisualRefreshTick >= 5 || tick == 1)) {
+                                moeNet.updateVisualContextBitmap(lease.leaseId, bmp, liveSession.observedMs)
+                                lastMoeVisualRefreshTick = tick
+                            }
+                            val prevPos = lastMoeProgressPos
+                            if (hasGps && prevPos != null && !isStagnant) {
+                                spatialExpMem.recordSuccessfulProgress(prevPos, position)
+                            }
+                            if (hasGps) lastMoeProgressPos = position
+                            val kinMem16 = spatialExpMem.buildKinMem16(
+                                pos = position,
+                                headingRad = headingRadNow,
+                                gpsNcc = if (hasGps) 0.75f else 0f,
+                                gpsAgeMs = ((tick - lastGpsTick).coerceAtLeast(0) * 350L)
+                            )
+                            lastMoeKinMem16 = kinMem16
+                            val moeNav = moeNet.stepNavigation(
+                                state64 = core.policyInput.toFloatArray(),
+                                prevAction8 = moePrevNavAct,
+                                kinMem16 = kinMem16,
+                                useCachedVisual = moeNet.isV2Multimodal,
+                                nowMonoMs = liveSession.observedMs
+                            )
+                            lastMoeNavPred = moeNav
                             val expTag = moeNav.routing.topExperts.joinToString(",")
                             val wTag = moeNav.routing.gateWeights.joinToString(",") { String.format(Locale.US, "%.2f", it) }
                             val us = moeNav.routing.latencyNs / 1000L
+                            val visTag = if (moeNet.cachedVisualGate(liveSession.observedMs) > 0f) "V3D" else "noV"
                             val summary = String.format(
                                 Locale.US,
-                                "MoE[%s|%s] m=%d ax=(%.2f,%.2f,%.2f) %dus",
-                                expTag, wTag, moeNav.modeIdx, moeNav.rx, moeNav.ly, moeNav.lx, us
+                                "MoE[%s|%s|%s] m=%d ax=(%.2f,%.2f,%.2f) mem=%d %dus",
+                                expTag, wTag, visTag, moeNav.modeIdx, moeNav.rx, moeNav.ly, moeNav.lx, spatialExpMem.size(), us
                             )
                             _snapshot.value = _snapshot.value.copy(moeTelemetry = summary)
                             if (tick == 1 || tick % 10 == 0) {
@@ -1703,6 +1782,40 @@ class AgentWorkflowBrain(
                             moePrevNavAct[5] = if ((finalMask and 8) != 0) 1f else 0f
                             moePrevNavAct[6] = if ((finalMask and 2) != 0) 1f else 0f
                             moePrevNavAct[7] = if (finalRt >= 0.5f) 1f else 0f
+                            val pred = lastMoeNavPred
+                            if (hasGps && action.dpad == 0 && pred != null && unifiedExpLogger != null) {
+                                val rawAct = floatArrayOf(
+                                    pred.rx, pred.ly, pred.lx,
+                                    pred.buttonProbs[0], pred.buttonProbs[1], pred.buttonProbs[2],
+                                    pred.buttonProbs[3], pred.buttonProbs[4]
+                                )
+                                val rIntrinsic = unifiedExpLogger.recordStep(
+                                    domain = "nav",
+                                    sessionId = lease.leaseId,
+                                    tsMs = observedAt,
+                                    obs = core.policyInput.toFloatArray(),
+                                    kinMem16 = lastMoeKinMem16,
+                                    visualValid = moeNet.cachedVisualGate(liveSession.observedMs) > 0f,
+                                    actionExec = moePrevNavAct,
+                                    actionRaw = rawAct,
+                                    overridden = !action.sameCommand(core.rawProposal),
+                                    topExperts = pred.routing.topExperts,
+                                    distToGoal = position.distanceTo(target),
+                                    hpRatio = rawFeat.hpRatio,
+                                    staminaRatio = rawFeat.staminaRatio,
+                                    isClimbing = rawFeat.isClimbing,
+                                    isSwimming = rawFeat.isSwimming,
+                                    revisitDensity = localRevisitDensity
+                                )
+                                moeNet.routerBandit.recordFeedback(
+                                    JevUnifiedMoENet.TASK_NAV,
+                                    pred.routing.topExperts,
+                                    pred.routing.gateWeights,
+                                    rIntrinsic
+                                )
+                            } else {
+                                unifiedExpLogger?.discardPending()
+                            }
                         }
                     }
 
@@ -1785,6 +1898,8 @@ class AgentWorkflowBrain(
         } finally {
             // No next observation on interruption. Never fabricate a terminal self-loop.
             replayLogger.close()
+            unifiedExpLogger?.close()
+            spatialExpMem.flush()
             battle.close()
             gather?.close()
             runCatching { executor.gamepadReset() }

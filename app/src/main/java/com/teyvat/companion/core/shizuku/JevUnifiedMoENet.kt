@@ -26,11 +26,13 @@ import kotlin.math.tanh
  */
 enum class UnifiedMoEMode {
     OFF,
-    SHADOW;
+    SHADOW,
+    ACTIVE_ASSIST;
 
     companion object {
         fun fromString(raw: String?): UnifiedMoEMode = when (raw?.trim()?.uppercase()) {
             "SHADOW", "MOE_SHADOW" -> SHADOW
+            "ACTIVE_ASSIST", "ASSIST", "MOE_ASSIST" -> ACTIVE_ASSIST
             else -> OFF
         }
     }
@@ -86,8 +88,15 @@ class JevUnifiedMoENet private constructor(
     private val spatialHeightHead: LinearLayer,
     private val spatialSurfaceHead: LinearLayer,
     private val spatialStandHead: LinearLayer,
-    private val spatialConfHead: LinearLayer
+    private val spatialConfHead: LinearLayer,
+    private val visToTrunk: LinearLayer? = null,
+    private val kinMemProj: LinearLayer? = null,
+    private val navTrav12Head: LinearLayer? = null
 ) {
+    val isV2Multimodal: Boolean get() = visToTrunk != null && kinMemProj != null
+    val routerBandit: MoERouterBandit = MoERouterBandit(numTasks = 3, numExperts = max(1, numExperts))
+    @Volatile
+    var onlineBanditEnabled: Boolean = false
     data class RoutingInfo(
         val taskId: Int,
         val topExperts: IntArray,
@@ -110,7 +119,8 @@ class JevUnifiedMoENet private constructor(
         val lx: Float,
         val buttonProbs: FloatArray, // [RB, A, X, B, RT]
         val value: Float,
-        val routing: RoutingInfo
+        val routing: RoutingInfo,
+        val trav12Probs: FloatArray = FloatArray(0)
     )
 
     data class CombatPrediction(
@@ -154,10 +164,12 @@ class JevUnifiedMoENet private constructor(
     private val navHidden = FloatArray(dModel)
     private val combatHidden = FloatArray(dModel)
 
-    // Short-term 2-frame spatial context buffer
+    // Short-term 2-frame spatial context buffer + V2 dual-frequency cached 128D visual token
     private var lastSpatialKey: String = ""
     private var lastSpatialMonoMs: Long = -1L
     private var prevSpatialCtxChw: FloatArray? = null
+    private var cachedVisualToken: FloatArray? = null
+    private var cachedVisualMonoMs: Long = -1L
 
     @Synchronized
     fun resetNavigationState() {
@@ -174,6 +186,8 @@ class JevUnifiedMoENet private constructor(
         lastSpatialKey = ""
         lastSpatialMonoMs = -1L
         prevSpatialCtxChw = null
+        cachedVisualToken = null
+        cachedVisualMonoMs = -1L
     }
 
     @Synchronized
@@ -183,24 +197,101 @@ class JevUnifiedMoENet private constructor(
         resetSpatialBuffer()
     }
 
+    /** Computes freshness decay gate in `[0, 1]` for the low-frequency cached 3D visual token. */
+    @Synchronized
+    fun cachedVisualGate(nowMonoMs: Long): Float {
+        if (cachedVisualToken == null || cachedVisualMonoMs < 0L) return 0f
+        val ageMs = nowMonoMs - cachedVisualMonoMs
+        if (ageMs !in 0L..2500L) return 0f
+        return exp(-ageMs.toDouble() / 1500.0).toFloat().coerceIn(0f, 1f)
+    }
+
+    /** Pure CNN encoder producing the 128D 3D-aware visual token shared across all domains. */
+    @Synchronized
+    fun encodeVisualTokenRaw(ctxChw: FloatArray, roiChw: FloatArray): FloatArray {
+        require(ctxChw.size == 6 * CTX_H * CTX_W) { "Expected ctxChw size ${6 * CTX_H * CTX_W}" }
+        require(roiChw.size == 3 * ROI_SIZE * ROI_SIZE) { "Expected roiChw size ${3 * ROI_SIZE * ROI_SIZE}" }
+        val (c1, c1H, c1W) = conv2dSilu(ctxChw, 6, CTX_H, CTX_W, ctxConv1)
+        val (c2, c2H, c2W) = conv2dSilu(c1, ctxConv1.outC, c1H, c1W, ctxConv2)
+        val (c3, c3H, c3W) = conv2dSilu(c2, ctxConv2.outC, c2H, c2W, ctxConv3)
+        val ctxFeat = adaptiveAvgPool(c3, ctxConv3.outC, c3H, c3W, 1, 2)
+
+        val (r1, r1H, r1W) = conv2dSilu(roiChw, 3, ROI_SIZE, ROI_SIZE, roiConv1)
+        val (r2, r2H, r2W) = conv2dSilu(r1, roiConv1.outC, r1H, r1W, roiConv2)
+        val roiFeat = adaptiveAvgPool(r2, roiConv2.outC, r2H, r2W, 1, 1)
+
+        val visConcat = FloatArray(ctxFeat.size + roiFeat.size)
+        System.arraycopy(ctxFeat, 0, visConcat, 0, ctxFeat.size)
+        System.arraycopy(roiFeat, 0, visConcat, ctxFeat.size, roiFeat.size)
+        return siluInPlace(linear(visConcat, visProj))
+    }
+
+    /** Low-frequency visual refresh (5-10 Hz) caching the 128D 3D visual token for NAV/COMBAT steps. */
+    @Synchronized
+    fun updateVisualContextBitmap(
+        sessionKey: String,
+        frame: Bitmap,
+        observedMonoMs: Long,
+        roiHintU: Float? = null,
+        roiHintV: Float? = null
+    ): FloatArray {
+        val curBytes = GatherSpatialReplayLogger.maskContext48x28WithoutToast(frame)
+        val curChw = GatherSpatialPerception.rgbBytesToNormalizedChw(curBytes, CTX_H, CTX_W)
+        val key = "$sessionKey:ctx"
+        val prev = if (key == lastSpatialKey && lastSpatialMonoMs >= 0L &&
+            observedMonoMs - lastSpatialMonoMs in 0L..3000L && prevSpatialCtxChw != null
+        ) prevSpatialCtxChw!! else curChw
+        lastSpatialKey = key
+        lastSpatialMonoMs = observedMonoMs
+        prevSpatialCtxChw = curChw
+
+        val stackedCtx = FloatArray(6 * CTX_H * CTX_W)
+        System.arraycopy(prev, 0, stackedCtx, 0, curChw.size)
+        System.arraycopy(curChw, 0, stackedCtx, curChw.size, curChw.size)
+        val roiChw = if (roiHintU != null && roiHintV != null) {
+            val roiBytes = GatherSpatialReplayLogger.extractDesensitizedRoi24x24(frame, roiHintU, roiHintV)
+            GatherSpatialPerception.rgbBytesToNormalizedChw(roiBytes, ROI_SIZE, ROI_SIZE)
+        } else {
+            FloatArray(3 * ROI_SIZE * ROI_SIZE)
+        }
+        val tok = encodeVisualTokenRaw(stackedCtx, roiChw)
+        cachedVisualToken = tok
+        cachedVisualMonoMs = observedMonoMs
+        return tok
+    }
+
     /** Convenience overload: concatenates 64D state + 8D previous executed action into 72D input. */
     @Synchronized
-    fun stepNavigation(state64: FloatArray, prevAction8: FloatArray): NavPrediction {
+    fun stepNavigation(
+        state64: FloatArray,
+        prevAction8: FloatArray,
+        kinMem16: FloatArray? = null,
+        useCachedVisual: Boolean = false,
+        nowMonoMs: Long = 0L
+    ): NavPrediction {
         require(state64.size == 64) { "Expected 64-D state" }
         require(prevAction8.size == 8) { "Expected 8-D prev action" }
         val input72 = FloatArray(NAV_INPUT_DIM)
         System.arraycopy(state64, 0, input72, 0, 64)
         System.arraycopy(prevAction8, 0, input72, 64, 8)
-        return stepNavigation(input72)
+        val vTok = if (useCachedVisual) cachedVisualToken else null
+        val vGate = if (useCachedVisual) cachedVisualGate(nowMonoMs) else 0f
+        return stepNavigation(input72, visToken = vTok, visGate = vGate, kinMem16 = kinMem16)
     }
 
-    /** Stateful single-step Navigation inference (advances `navHidden`). */
+    /** Stateful single-step Navigation inference (advances `navHidden`, fuses V2 visual token & kinMem16). */
     @Synchronized
-    fun stepNavigation(navInput72: FloatArray): NavPrediction {
+    fun stepNavigation(
+        navInput72: FloatArray,
+        visToken: FloatArray? = null,
+        visGate: Float = 0f,
+        kinMem16: FloatArray? = null
+    ): NavPrediction {
         require(navInput72.size == NAV_INPUT_DIM) { "Expected $NAV_INPUT_DIM-D nav input" }
         val t0 = System.nanoTime()
         val xAdapt = linear(navInput72, navAdapter)
         addTaskEmbedInPlace(xAdapt, TASK_NAV)
+        applyMultimodalResidualsInPlace(xAdapt, visToken, visGate, kinMem16)
         val xIn = siluInPlace(layerNorm(xAdapt, inNorm))
         val hNext = gruStep(xIn, navHidden, gru)
         System.arraycopy(hNext, 0, navHidden, 0, dModel)
@@ -213,6 +304,10 @@ class JevUnifiedMoENet private constructor(
         val ctrl = linear(ctrlIn, navCtrlHead)
         val btnProbs = FloatArray(5) { i -> sigmoid(ctrl[3 + i]) }
         val value = linear(z, navValueHead)[0]
+        val trav12 = navTrav12Head?.let { head ->
+            val raw = linear(z, head)
+            FloatArray(raw.size) { i -> sigmoid(raw[i]) }
+        } ?: FloatArray(0)
         return NavPrediction(
             modeIdx = argmax(modeProbs),
             modeProbs = modeProbs,
@@ -221,22 +316,33 @@ class JevUnifiedMoENet private constructor(
             lx = tanh(ctrl[2].toDouble()).toFloat(),
             buttonProbs = btnProbs,
             value = value,
-            routing = RoutingInfo(TASK_NAV, topIdx, topW, System.nanoTime() - t0)
+            routing = RoutingInfo(TASK_NAV, topIdx, topW, System.nanoTime() - t0),
+            trav12Probs = trav12
         )
     }
 
     /** Stateless sequence Navigation helper (resets hidden state, runs sequence, returns final step). */
     @Synchronized
-    fun inferNavigationSequence(seq: Array<FloatArray>): NavPrediction {
+    fun inferNavigationSequence(
+        seq: Array<FloatArray>,
+        visToken: FloatArray? = null,
+        visGate: Float = 0f,
+        kinMem16: FloatArray? = null
+    ): NavPrediction {
         resetNavigationState()
         var last: NavPrediction? = null
-        for (step in seq) last = stepNavigation(step)
+        for (step in seq) last = stepNavigation(step, visToken = visToken, visGate = visGate, kinMem16 = kinMem16)
         return checkNotNull(last) { "Navigation sequence cannot be empty" }
     }
 
     /** Stateful single-step Combat V2 inference (auto-standardizes raw 64D obs, advances `combatHidden`). */
     @Synchronized
-    fun stepCombat(combatObsRaw64: FloatArray): CombatPrediction {
+    fun stepCombat(
+        combatObsRaw64: FloatArray,
+        visToken: FloatArray? = null,
+        visGate: Float = 0f,
+        kinMem16: FloatArray? = null
+    ): CombatPrediction {
         require(combatObsRaw64.size == COMBAT_INPUT_DIM) { "Expected $COMBAT_INPUT_DIM-D combat input" }
         val t0 = System.nanoTime()
         val stdObs = FloatArray(COMBAT_INPUT_DIM) { i ->
@@ -244,6 +350,7 @@ class JevUnifiedMoENet private constructor(
         }
         val xAdapt = linear(stdObs, combatAdapter)
         addTaskEmbedInPlace(xAdapt, TASK_COMBAT)
+        applyMultimodalResidualsInPlace(xAdapt, visToken, visGate, kinMem16)
         val xIn = siluInPlace(layerNorm(xAdapt, inNorm))
         val hNext = gruStep(xIn, combatHidden, gru)
         System.arraycopy(hNext, 0, combatHidden, 0, dModel)
@@ -259,6 +366,25 @@ class JevUnifiedMoENet private constructor(
             rx = tanh(stickRaw[2].toDouble()).toFloat(),
             routing = RoutingInfo(TASK_COMBAT, topIdx, topW, System.nanoTime() - t0)
         )
+    }
+
+    private fun applyMultimodalResidualsInPlace(
+        dst: FloatArray,
+        visToken: FloatArray?,
+        visGate: Float,
+        kinMem16: FloatArray?
+    ) {
+        val vProj = visToTrunk
+        if (vProj != null && visToken != null && visToken.size == dModel && visGate > 0f) {
+            val vAdd = linear(visToken, vProj)
+            for (i in 0 until dModel) dst[i] += visGate * vAdd[i]
+        }
+        val kmProj = kinMemProj
+        if (kmProj != null && kinMem16 != null && kinMem16.size == KIN_MEM_DIM && kinMem16[15] > 0f) {
+            val g = kinMem16[15]
+            val kmAdd = linear(kinMem16, kmProj)
+            for (i in 0 until dModel) dst[i] += g * kmAdd[i]
+        }
     }
 
     /** Stateless sequence Combat helper (resets hidden state, runs sequence, returns final step). */
@@ -387,7 +513,11 @@ class JevUnifiedMoENet private constructor(
         val rtrIn = FloatArray(dModel + 3)
         System.arraycopy(h, 0, rtrIn, 0, dModel)
         rtrIn[dModel + taskId] = 1f
-        val probs = softmax(linear(rtrIn, rtr), 1f)
+        val logits = linear(rtrIn, rtr)
+        if (onlineBanditEnabled) {
+            for (e in 0 until numExperts) logits[e] += routerBandit.biasFor(taskId, e)
+        }
+        val probs = softmax(logits, 1f)
 
         // Select Top-K distinct experts without allocating boxed lists
         val topIdx = IntArray(topK)
@@ -424,6 +554,7 @@ class JevUnifiedMoENet private constructor(
 
     companion object {
         const val EXPECTED_VERSION = "jev_unified_moe_v1"
+        const val EXPECTED_VERSION_V2 = "jev_unified_moe_v2"
         const val DEFAULT_ASSET_INT8 = "models/jev_unified_moe_v1_int8.json"
         const val DEFAULT_ASSET_FP32 = "models/jev_unified_moe_v1.json"
 
@@ -434,6 +565,7 @@ class JevUnifiedMoENet private constructor(
         const val NAV_INPUT_DIM = 72
         const val COMBAT_INPUT_DIM = 64
         const val SPATIAL_KIN_DIM = 8
+        const val KIN_MEM_DIM = 16
         const val CTX_W = 48
         const val CTX_H = 28
         const val ROI_SIZE = 24
@@ -469,7 +601,7 @@ class JevUnifiedMoENet private constructor(
         fun loadFromJsonOrNull(jsonText: String): JevUnifiedMoENet? = runCatching {
             val root = Json.parseToJsonElement(jsonText).jsonObject
             val version = root["version"]?.jsonPrimitive?.contentOrNull ?: ""
-            if (version != EXPECTED_VERSION) return null
+            if (version != EXPECTED_VERSION && version != EXPECTED_VERSION_V2) return null
             val dModel = root["dModel"]?.jsonPrimitive?.intOrNull ?: return null
             val numExperts = root["numExperts"]?.jsonPrimitive?.intOrNull ?: 0
             val topK = root["topK"]?.jsonPrimitive?.intOrNull ?: 0
@@ -538,7 +670,10 @@ class JevUnifiedMoENet private constructor(
                 spatialHeightHead = parseLinear(linears["spatial_height"]!!.jsonObject, dModel, 4),
                 spatialSurfaceHead = parseLinear(linears["spatial_surface"]!!.jsonObject, dModel, 7),
                 spatialStandHead = parseLinear(linears["spatial_stand"]!!.jsonObject, dModel, 4),
-                spatialConfHead = parseLinear(linears["spatial_conf"]!!.jsonObject, dModel, 1)
+                spatialConfHead = parseLinear(linears["spatial_conf"]!!.jsonObject, dModel, 1),
+                visToTrunk = linears["vis_to_trunk"]?.let { parseLinear(it.jsonObject, dModel, dModel) },
+                kinMemProj = linears["kin_mem_proj"]?.let { parseLinear(it.jsonObject, KIN_MEM_DIM, dModel) },
+                navTrav12Head = linears["nav_trav12"]?.let { parseLinear(it.jsonObject, dModel, 12) }
             )
         }.getOrNull()
 
