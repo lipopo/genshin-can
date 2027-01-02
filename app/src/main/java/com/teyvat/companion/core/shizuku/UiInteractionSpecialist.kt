@@ -19,8 +19,26 @@ import kotlinx.coroutines.delay
 class UiInteractionSpecialist(
     private val executor: ShizukuExecutor,
     private val screenWidthProvider: () -> Int = { 2560 },
-    private val screenHeightProvider: () -> Int = { 1600 }
+    private val screenHeightProvider: () -> Int = { 1600 },
+    private val routeStore: UiRouteMemoryStore? = null
 ) {
+    private fun screenProfile(): String = "${screenWidthProvider()}x${screenHeightProvider()}"
+
+    /**
+     * Audits a discrete UI action via [UiTransitionVerifier] and records reliability in [routeStore].
+     */
+    fun verifyAndRecordTransition(
+        routeId: UiRouteId,
+        before: ScreenStateSnapshot,
+        after: ScreenStateSnapshot?,
+        foregroundAfter: Boolean,
+        latencyMs: Long
+    ): UiTransitionAudit {
+        val audit = UiTransitionVerifier.evaluate(routeId, before, after, foregroundAfter, latencyMs)
+        routeStore?.record(audit, screenProfile())
+        return audit
+    }
+
     /**
      * Handles any blocking non-open-world screen state in a single verifiable step.
      * Returns a short human-readable action description for the Brain & Floating Ball log.
@@ -162,6 +180,7 @@ class UiInteractionSpecialist(
         var justTappedGamepadOption = false
         var settingsAttempts = 0
         var consecutiveIgnoredTouchTaps = 0
+        var lastRouteAttempt: Triple<UiRouteId, ScreenStateSnapshot, Long>? = null
 
         for (step in 1..maxSteps) {
             val snap = captureAndClassify()
@@ -169,6 +188,22 @@ class UiInteractionSpecialist(
                 delay(550L)
                 continue
             }
+            // Pre/post verification of previous UI route transition
+            lastRouteAttempt?.let { (prevRoute, beforeSnap, startMs) ->
+                val audit = verifyAndRecordTransition(
+                    routeId = prevRoute,
+                    before = beforeSnap,
+                    after = snap,
+                    foregroundAfter = true,
+                    latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                )
+                if (routeStore?.isDriftTripped(prevRoute, screenProfile()) == true) {
+                    onProgress("⚠ UI 路由漂移熔断「${prevRoute.labelZh}」(${screenProfile()})：${audit.reasonZh}")
+                    return false
+                }
+            }
+            lastRouteAttempt = null
+
             when (snap.state) {
                 GenshinScreenState.OPEN_WORLD_GAMEPAD -> {
                     onProgress("✓ 已核验进入「大世界 · Xbox 手柄」模式 (step=$step)")
@@ -184,6 +219,7 @@ class UiInteractionSpecialist(
                         return false
                     }
                     onProgress("检测到「触屏模式」(#$step)：点击左上角派蒙图标打开菜单")
+                    lastRouteAttempt = Triple(UiRouteId.TOUCH_OPEN_PAIMON, snap, System.currentTimeMillis())
                     tapScreenRatio(0.036f, 0.055f)
                     delay(1050L)
                 }
@@ -192,11 +228,13 @@ class UiInteractionSpecialist(
                     consecutiveIgnoredTouchTaps = 0
                     if (switchedInSettings) {
                         onProgress("已切手柄，退出派蒙菜单返回大世界")
+                        lastRouteAttempt = Triple(UiRouteId.PAIMON_EXIT_TO_GAMEPAD, snap, System.currentTimeMillis())
                         tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
                         // A second BACK from open world would immediately reopen this menu.
                         delay(800L)
                     } else {
                         onProgress("已在「派蒙菜单」：点击左侧齿轮图标进入设置")
+                        lastRouteAttempt = Triple(UiRouteId.PAIMON_OPEN_SETTINGS, snap, System.currentTimeMillis())
                         // In Touch-mode Paimon Menu, Settings gear sits at y=0.728 (above the bottom Quit icon)
                         tapScreenRatio(0.030f, 0.728f)
                         delay(1050L)
@@ -208,6 +246,7 @@ class UiInteractionSpecialist(
                         switchedInSettings = true
                         justTappedGamepadOption = false
                         onProgress("✓ 设置页已切换为「手柄」(检测到 A 离开/B 更换)，正在退出设置")
+                        lastRouteAttempt = Triple(UiRouteId.SETTINGS_EXIT_TO_PAIMON, snap, System.currentTimeMillis())
                         // In Genshin CN Xbox UI, BTN_A = 离开 (NEVER press BTN_B, which triggers 更换!)
                         tapGamepadButton(UhidVirtualGamepad.BTN_A, holdMs = 140L)
                         delay(850L)
@@ -219,6 +258,7 @@ class UiInteractionSpecialist(
                             settingsAttempts = 1
                         }
                         onProgress("已在「设置」页(当前触屏)：点「控制」→「控制设备」→ 选择「手柄」")
+                        lastRouteAttempt = Triple(UiRouteId.SETTINGS_SWITCH_TO_GAMEPAD, snap, System.currentTimeMillis())
                         // 1. Select `控制` tab on left list
                         tapScreenRatio(0.115f, 0.160f)
                         delay(550L)
