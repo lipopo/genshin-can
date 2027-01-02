@@ -18,6 +18,8 @@
 
 [JEV-MoE V1/V2 统一稀疏混合专家与自进化闭环](docs/JEV_UNIFIED_MOE.md) 完成三阶段架构升级：**阶段 A** 声明式 UI 路由图与操作前后核验（`UiRouteGraph` + `TransitionVerifier` + 漂移熔断）；**阶段 B** JEV-MoE V2 统一单模型（低频 3D 视觉 Token 缓存 + 高频 16D 运动学/空间记忆注入 + 自监督 12D 可通行性头，INT8 仅 619 KB）；**阶段 C** 局内持久化走廊/障碍记忆 + 有界在线 `MoERouterBandit` + 无监督/自监督离线 IQL RL 与防遗忘冻结专家续训。默认 `UnifiedMoEMode.OFF`，支持 `--es moe_mode SHADOW`。
 
+[外接显示器战术 HUD 仪表盘](docs/EXTERNAL_HUD.md) 在 App 后台运行且接入外接屏时自动抢占副屏渲染提瓦特实时大地图（坐标网格、GPS 轨迹、A* 路径、目标信标与空间记忆网格）、JEV 实时输入与 MoE 六专家路由、双摇杆直通/规则接管对比及自进化趋势，并支持通过悬浮球开关与一键抢占（不新增 App 内入口，不影响主屏游戏焦点）。
+
 第一次使用请从[项目运行与验收指南](docs/PROJECT_GUIDE.md)开始。训练前先读[数据采集、训练和模型验收](docs/MODEL_TRAINING.md)，再进入 [ML 工程](ml/README.md)。默认应用加载仓库自带的 Jev V8 与 Tiny CNN v4，离线实验室无需连接游戏。训练入口使用 [Colab CLI](ml/colab_job.py)，发布前请查看[回归报告](docs/PERFORMANCE_REPORT.md)和[已知限制](docs/KNOWN_LIMITATIONS.md)。
 
 ## 核心功能
