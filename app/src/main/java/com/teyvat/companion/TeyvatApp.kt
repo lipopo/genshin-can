@@ -18,6 +18,7 @@ import com.teyvat.companion.core.shizuku.AgentWorkflowBrain
 import com.teyvat.companion.core.shizuku.GatherMotionCalibration
 import com.teyvat.companion.core.shizuku.GatherSpatialPerception
 import com.teyvat.companion.core.shizuku.GenshinFrameFeatureExtractor
+import com.teyvat.companion.core.shizuku.JevUnifiedMoENet
 import com.teyvat.companion.core.shizuku.ShizukuManager
 import com.teyvat.companion.data.repository.Model3DRepository
 import com.teyvat.companion.data.repository.ShizukuAutomationRepository
@@ -99,6 +100,9 @@ class AppContainer(app: Application) {
         },
         spatialPerceptionProvider = {
             GatherSpatialPerception.loadFromAssetsOrNull(app)
+        },
+        unifiedMoEProvider = {
+            JevUnifiedMoENet.loadFromAssetsOrNull(app)
         }
     )
 }

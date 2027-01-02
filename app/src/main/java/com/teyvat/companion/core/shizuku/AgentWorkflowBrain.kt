@@ -81,6 +81,8 @@ data class AgentBrainSnapshot(
     val spatialDebugText: String = "--",
     val spatialGatherMode: GatherControlMode = GatherControlMode.LEGACY,
     val spatialDebugEnabled: Boolean = false,
+    val unifiedMoEMode: UnifiedMoEMode = UnifiedMoEMode.OFF,
+    val moeTelemetry: String = "--",
     val latencyText: String = "--",
     val steps: List<WorkflowStepState> = emptyList(),
     val recentLogs: List<String> = emptyList(),
@@ -217,7 +219,8 @@ class AgentWorkflowBrain(
     private val waypointModel: TinyVisualTraversabilityV5Net? = null,
     private val waypointLog: java.io.File? = null,
     private val motionCalibrationProvider: () -> GatherMotionCalibration = { GatherMotionCalibration() },
-    private val spatialPerceptionProvider: () -> GatherSpatialPerception? = { null }
+    private val spatialPerceptionProvider: () -> GatherSpatialPerception? = { null },
+    private val unifiedMoEProvider: () -> JevUnifiedMoENet? = { null }
 ) {
     private val executor = SessionGamepad(executor, leaseManager)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -261,6 +264,13 @@ class AgentWorkflowBrain(
         _snapshot.value = _snapshot.value.copy(
             spatialDebugEnabled = enabled,
             spatialDebugText = if (enabled) _snapshot.value.spatialDebugText else "--"
+        )
+    }
+
+    fun setUnifiedMoEMode(mode: UnifiedMoEMode) {
+        _snapshot.value = _snapshot.value.copy(
+            unifiedMoEMode = mode,
+            moeTelemetry = if (mode == UnifiedMoEMode.OFF) "--" else _snapshot.value.moeTelemetry
         )
     }
 
@@ -309,13 +319,16 @@ class AgentWorkflowBrain(
         gatherAccount: String = GatherAccountScope.DEFAULT_ACCOUNT,
         gatherMode: GatherControlMode? = null,
         spatialDebug: Boolean? = null,
-        isolatedGatherOnly: Boolean = false
+        isolatedGatherOnly: Boolean = false,
+        moeMode: UnifiedMoEMode? = null
     ) {
         activeJob?.cancel()
         if (gatherMode != null) setSpatialGatherMode(gatherMode)
         if (spatialDebug != null) setSpatialDebugEnabled(spatialDebug)
+        if (moeMode != null) setUnifiedMoEMode(moeMode)
         val effectiveGatherMode = _snapshot.value.spatialGatherMode
         val effectiveSpatialDebug = _snapshot.value.spatialDebugEnabled
+        val effectiveMoEMode = _snapshot.value.unifiedMoEMode
         val lease = leaseManager.acquire("AgentWorkflowBrain", "${mission.name}@${System.currentTimeMillis()}")
         currentLease = lease
         stateClassifier.reset()
@@ -350,6 +363,7 @@ class AgentWorkflowBrain(
                     gatherMode = effectiveGatherMode,
                     spatialDebug = effectiveSpatialDebug,
                     isolatedGatherOnly = isolatedGatherOnly && effectiveGatherMode == GatherControlMode.SPATIAL_SHADOW,
+                    moeMode = effectiveMoEMode,
                     noTeleportOverland = noTeleportOverland,
                     maxTicks = maxTicks,
                     startStatueId = startStatueId
@@ -477,6 +491,7 @@ class AgentWorkflowBrain(
         gatherMode: GatherControlMode,
         spatialDebug: Boolean,
         isolatedGatherOnly: Boolean,
+        moeMode: UnifiedMoEMode,
         noTeleportOverland: Boolean,
         maxTicks: Int,
         startStatueId: Int?
@@ -501,12 +516,13 @@ class AgentWorkflowBrain(
             logLine("daily_destination=$goal landing=$landing")
             markStep("daily_claim", WorkflowStepStatus.DONE, "委托目标和传送落点已确认")
             MissionLoop(lease, AgentMissionType.CLEAR_CAMP, "每日委托·${day.commissionName}", goal.x, goal.y,
-                0, gatherAccount, gatherMode, spatialDebug, true, maxTicks.coerceAtMost(320), null, gamepadOk, session, landing).run()
+                0, gatherAccount, gatherMode, spatialDebug, true, maxTicks.coerceAtMost(320), null, gamepadOk, session, landing,
+                moeMode = moeMode).run()
             return
         }
         MissionLoop(lease, mission, initialName, initialX, initialY, gatherStops, gatherAccount, gatherMode,
             spatialDebug, noTeleportOverland, maxTicks, startStatueId, gamepadOk, session,
-            isolatedGatherOnly = isolatedGatherOnly).run()
+            isolatedGatherOnly = isolatedGatherOnly, moeMode = moeMode).run()
     }
 
     // Per-lease state. Avoid spilling dozens of fields at every suspend point (JVM 64K method limit).
@@ -518,7 +534,8 @@ class AgentWorkflowBrain(
         private val spatialDebug: Boolean,
         private val noTeleportOverland: Boolean, private val maxTicks: Int, private val startStatueId: Int?,
         gamepadOk: Boolean, private val liveSession: InputSession, private val dailyLanding: NavPoint? = null,
-        private val isolatedGatherOnly: Boolean = false
+        private val isolatedGatherOnly: Boolean = false,
+        private val moeMode: UnifiedMoEMode = UnifiedMoEMode.OFF
     ) {
         private var targetName = initialName
         private var targetX = initialX
@@ -533,6 +550,10 @@ class AgentWorkflowBrain(
         // STEP 5: Main Autonomous Execution Loop (Brain + Specialists + Preemption)
         // =========================================================================
         private val navigationCore = UnifiedNavigationCore(traversalPolicyProvider())
+        private val moeNet = if (moeMode == UnifiedMoEMode.SHADOW) {
+            unifiedMoEProvider()?.also { it.resetAllStates() }
+        } else null
+        private val moePrevNavAct = FloatArray(8)
         private val pivotGuard = PivotGuard()
         private val pilot = if (gathering || mission == AgentMissionType.SMART_NAVIGATE || mission == AgentMissionType.CLEAR_CAMP)
             OverlandPilot(stallModel) else null
@@ -829,6 +850,8 @@ class AgentWorkflowBrain(
                     WorkflowBrainRouter.RouteAction.SURVIVAL_EVADE,
                     WorkflowBrainRouter.RouteAction.ENGAGE_COMBAT -> {
                         if (enteredCombat) {
+                            moeNet?.resetNavigationState()
+                            moePrevNavAct.fill(0f)
                             gather?.onCombatPreempted()
                             _snapshot.value = _snapshot.value.copy(combatEncounters = combat.encounters)
                             logLine("⚔ 遇怪切入「战斗专家」(#${combat.encounters}, score=${snap.combatScore})")
@@ -1406,6 +1429,8 @@ class AgentWorkflowBrain(
 
                         if (pilot == null && isStagnant) {
                             navigationCore.reset()
+                            moeNet?.resetNavigationState()
+                            moePrevNavAct.fill(0f)
                             replayLogger.discardPending()
                             prevLy = 0f
                             prevRx = 0f
@@ -1533,6 +1558,21 @@ class AgentWorkflowBrain(
                         )
                         val decision = core.rawPolicyDecision
                         val bearingDeg = core.bearingDeg
+                        if (moeNet != null) {
+                            val moeNav = moeNet.stepNavigation(core.policyInput.toFloatArray(), moePrevNavAct)
+                            val expTag = moeNav.routing.topExperts.joinToString(",")
+                            val wTag = moeNav.routing.gateWeights.joinToString(",") { String.format(Locale.US, "%.2f", it) }
+                            val us = moeNav.routing.latencyNs / 1000L
+                            val summary = String.format(
+                                Locale.US,
+                                "MoE[%s|%s] m=%d ax=(%.2f,%.2f,%.2f) %dus",
+                                expTag, wTag, moeNav.modeIdx, moeNav.rx, moeNav.ly, moeNav.lx, us
+                            )
+                            _snapshot.value = _snapshot.value.copy(moeTelemetry = summary)
+                            if (tick == 1 || tick % 10 == 0) {
+                                logLine("moe_shadow domain=nav $summary")
+                            }
+                        }
                         val guide = if (hasGps && lastGpsTick == tick)
                             commission?.steer(bmp,position,NavPoint(targetX,targetY),rawFeat,snap) else null
                         if (commission?.stalled == true) {
@@ -1654,6 +1694,16 @@ class AgentWorkflowBrain(
                         } else replayLogger.discardPending()
                         prevLy = finalLy
                         prevRx = if (useShortTurnPulse) finalRx * 0.4f else finalRx
+                        if (moeNet != null) {
+                            moePrevNavAct[0] = finalRx
+                            moePrevNavAct[1] = finalLy
+                            moePrevNavAct[2] = finalLx
+                            moePrevNavAct[3] = if ((finalMask and 128) != 0) 1f else 0f
+                            moePrevNavAct[4] = if ((finalMask and 1) != 0) 1f else 0f
+                            moePrevNavAct[5] = if ((finalMask and 8) != 0) 1f else 0f
+                            moePrevNavAct[6] = if ((finalMask and 2) != 0) 1f else 0f
+                            moePrevNavAct[7] = if (finalRt >= 0.5f) 1f else 0f
+                        }
                     }
 
                     WorkflowBrainRouter.RouteAction.IDLE_MONITOR -> {

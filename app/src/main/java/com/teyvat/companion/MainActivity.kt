@@ -96,6 +96,9 @@ class MainActivity : ComponentActivity() {
                     val spatialDebugExtra = if (intent.hasExtra("spatial_debug")) {
                         intent.getBooleanExtra("spatial_debug", false)
                     } else null
+                    val moeModeExtra = intent.getStringExtra("moe_mode")?.let {
+                        com.teyvat.companion.core.shizuku.UnifiedMoEMode.fromString(it)
+                    }
                     brain.startMission(
                         mission = mission,
                         targetName = targetName,
@@ -109,7 +112,8 @@ class MainActivity : ComponentActivity() {
                         gatherAccount = intent.getStringExtra("gather_account") ?: "default",
                         gatherMode = gatherModeExtra,
                         isolatedGatherOnly = intent.getBooleanExtra("gather_isolated_only", false),
-                        spatialDebug = spatialDebugExtra
+                        spatialDebug = spatialDebugExtra,
+                        moeMode = moeModeExtra
                     )
                 }
             }
