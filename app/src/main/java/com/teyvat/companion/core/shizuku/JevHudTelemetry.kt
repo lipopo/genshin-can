@@ -22,13 +22,72 @@ enum class HudLayoutTier {
             val wDp = widthPx / safeDensity
             val hDp = heightPx / safeDensity
             val minDp = min(wDp, hDp)
-            val aspect = if (hDp > 1f) wDp / hDp else 1f
+            val minPx = min(widthPx, heightPx)
+            val aspect = if (heightPx > 1) widthPx.toFloat() / heightPx.toFloat() else 1f
             return when {
+                minPx < 540 && minDp < 420f -> COMPACT_MINI
+                (widthPx >= 1200 && heightPx >= 640 && aspect >= 1.30f) -> WIDE_COCKPIT
                 minDp < 420f -> COMPACT_MINI
                 wDp >= 820f && aspect >= 1.30f -> WIDE_COCKPIT
                 else -> STACKED_MEDIUM
             }
         }
+    }
+}
+
+/**
+ * Pure resolution-driven UI scale metrics so the HUD fills 100% of any external monitor
+ * cleanly (720p, 1080p, 1440p, 4K, ultrawide, portrait, or compact) regardless of quirky HDMI DPI.
+ */
+data class HudScaleMetrics(
+    val uiScale: Float,
+    val outerPadPx: Float,
+    val headerHeightPx: Float,
+    val cardRadiusPx: Float,
+    val strokePx: Float
+) {
+    companion object {
+        fun forViewport(widthPx: Int, heightPx: Int): HudScaleMetrics {
+            val w = widthPx.coerceAtLeast(240).toFloat()
+            val h = heightPx.coerceAtLeast(240).toFloat()
+            val isPortrait = h > w * 1.05f
+            val baseScale = if (isPortrait) {
+                min(w / 720f, h / 1280f)
+            } else {
+                min(w / 1280f, h / 720f)
+            }
+            val uiScale = baseScale.coerceIn(0.62f, 3.60f)
+            val outerPad = (min(w, h) * 0.010f).coerceIn(4f, 22f)
+            val headerH = (h * (if (isPortrait) 0.045f else 0.056f)).coerceIn(28f * uiScale, 52f * uiScale)
+            return HudScaleMetrics(
+                uiScale = uiScale,
+                outerPadPx = outerPad,
+                headerHeightPx = headerH,
+                cardRadiusPx = (8f * uiScale).coerceIn(4f, 24f),
+                strokePx = (1.1f * uiScale).coerceIn(1f, 3.5f)
+            )
+        }
+    }
+}
+
+/**
+ * Pure check detecting whether an OEM ROM (e.g. Lenovo ZUI PC Mode / Freeform Desktop)
+ * trapped [ExternalHudActivity] inside a shrunk floating window instead of filling the monitor.
+ */
+object ExternalWindowFitCheck {
+    fun isShrunk(
+        windowW: Int,
+        windowH: Int,
+        displayW: Int,
+        displayH: Int,
+        offsetX: Int = 0,
+        offsetY: Int = 0
+    ): Boolean {
+        if (windowW <= 0 || windowH <= 0 || displayW <= 0 || displayH <= 0) return false
+        if (abs(offsetX) > 4 || abs(offsetY) > 4) return true
+        val expectedW = if ((windowW >= windowH) == (displayW >= displayH)) displayW else displayH
+        val expectedH = if ((windowW >= windowH) == (displayW >= displayH)) displayH else displayW
+        return windowW < expectedW * 0.94f || windowH < expectedH * 0.94f
     }
 }
 

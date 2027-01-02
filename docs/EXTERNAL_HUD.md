@@ -19,9 +19,12 @@
 | Secondary-Display Host Activity | [ExternalHudActivity.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/ExternalHudActivity.kt) | Hidden (`exported=false`, `excludeFromRecents=true`, `singleInstance`, dedicated `taskAffinity`) Activity launched via `ActivityOptions.setLaunchDisplayId(displayId)`. |
 | Takeover & Lifecycle Controller | [ExternalDisplayHudController.kt](../app/src/main/java/com/teyvat/companion/core/shizuku/ExternalDisplayHudController.kt) | Watches `DisplayManager`, debounces hot-plug events, retries at `350 ms` / `1000 ms` while display modes settle, and falls back to a `DisplayContext`-bound `TYPE_APPLICATION_OVERLAY` window if a display refuses Activities. |
 
-### Why `ExternalHudActivity` + Overlay Fallback?
+### Why `ExternalHudActivity` + Full-Bleed Promotion?
 - On Android 12–15, `WindowManagerService` intentionally excludes `TYPE_APPLICATION_OVERLAY` from `LogicalDisplay.mHasContent` so floating bubbles do not interrupt screen mirroring.
-- Launching `ExternalHudActivity` directly onto `displayId != 0` sets the secondary display's active content while applying `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL | FLAG_KEEP_SCREEN_ON | FLAG_LAYOUT_IN_SCREEN` so Display 0 stays undisturbed.
+- Launching `ExternalHudActivity` directly onto `displayId != 0` with `ActivityOptions.setLaunchBounds(Rect(0, 0, realW, realH))`, `MATCH_PARENT × MATCH_PARENT`, `FLAG_LAYOUT_NO_LIMITS`, `LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS`, and hidden `statusBars | navigationBars | captionBar` claims 100% of the external display while keeping Display 0 focused on Genshin Impact.
+- **Freeform / PC-Mode Shrunk-Window Auto-Promotion**: If an OEM desktop/PC-mode ROM still traps `ExternalHudActivity` inside a smaller floating window (`< 94%` of real physical monitor width/height), `ExternalWindowFitCheck` detects it and `ExternalDisplayHudController` automatically stretches an exact `realW × realH` full-bleed `TYPE_APPLICATION_OVERLAY` layer edge-to-edge across 100% of the external monitor (leaving `ExternalHudActivity` underneath so mirroring never resumes).
+- **Resolution-Driven Proportional Scaling (`HudScaleMetrics`)**: Every card, font, radar, bar, joystick, and sparkline scales from actual external display pixels (`1280×720 → 1.0×`, `1920×1080 → 1.5×`, `2560×1440 → 2.0×`, `3840×2160 → 3.0×`) instead of unpredictable HDMI `densityDpi`, budgeting 100% of width and height with zero dead voids.
+- **Zero Residual Display Guarantee**: The app NEVER creates simulated displays (`overlay_display_devices`) or extra Display 0 overlays — the HUD only activates when a real external display is connected.
 - **Default-Display Guard**: If any OEM ROM ignores `setLaunchDisplayId` and routes `ExternalHudActivity` to `Display.DEFAULT_DISPLAY`, `onCreate()` immediately calls `finish()` so it can never cover Genshin Impact.
 
 ---

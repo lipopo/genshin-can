@@ -4,6 +4,7 @@ import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
@@ -39,17 +40,23 @@ internal object ExternalHudBus {
     @Volatile
     private var detachListener: ((displayId: Int) -> Unit)? = null
 
+    @Volatile
+    private var shrunkListener: ((displayId: Int, winW: Int, winH: Int, realW: Int, realH: Int) -> Unit)? = null
+
     fun setListeners(
         onAttach: (displayId: Int, widthPx: Int, heightPx: Int) -> Unit,
-        onDetach: (displayId: Int) -> Unit
+        onDetach: (displayId: Int) -> Unit,
+        onShrunk: (displayId: Int, winW: Int, winH: Int, realW: Int, realH: Int) -> Unit
     ) {
         attachListener = onAttach
         detachListener = onDetach
+        shrunkListener = onShrunk
     }
 
     fun clearListeners() {
         attachListener = null
         detachListener = null
+        shrunkListener = null
     }
 
     fun publishTelemetry(telemetry: JevHudTelemetry) {
@@ -69,6 +76,10 @@ internal object ExternalHudBus {
             activeDisplayId = Display.INVALID_DISPLAY
             detachListener?.invoke(displayId)
         }
+    }
+
+    fun reportShrunkWindow(displayId: Int, winW: Int, winH: Int, realW: Int, realH: Int) {
+        shrunkListener?.invoke(displayId, winW, winH, realW, realH)
     }
 
     fun isActivityAttachedTo(displayId: Int): Boolean {
@@ -99,7 +110,7 @@ data class ExternalHudStatus(
     val lastError: String = ""
 ) {
     fun badgeLabel(): String = when {
-        active -> "✓ 外屏已投射 (${widthPx}×${heightPx})"
+        active -> "✓ 外屏已满屏投射 (${widthPx}×${heightPx})"
         !takeoverEnabled && availableCount > 0 -> "外屏待抢占 (${availableCount}屏·点击接管)"
         !takeoverEnabled -> "外屏HUD: 关 (点击开启)"
         availableCount == 0 -> "外屏HUD: 待机(未接外屏)"
@@ -111,15 +122,17 @@ data class ExternalHudStatus(
 /**
  * Manages automatic background external-display takeover via [DisplayManager.DisplayListener].
  *
- * Takeover strategy (strictly restricted to `displayId != Display.DEFAULT_DISPLAY`):
- * 1. **Primary (`ExternalHudActivity` via `ActivityOptions.setLaunchDisplayId`)**:
- *    Launches a dedicated, non-focusable, exclude-from-recents Activity onto the external display.
- *    This sets `LogicalDisplay.mHasContent = true` in Android SurfaceFlinger/WindowManager,
- *    immediately breaking mirror mode on HDMI / USB-C DP / wireless / simulated external displays
- *    while Genshin Impact on Display 0 NEVER loses focus or UHID gamepad input.
- * 2. **Fallback (`TYPE_APPLICATION_OVERLAY` bound to `DisplayContext`)**:
- *    If a secondary display refuses Activity launches (e.g. presentation-only cast sink),
- *    automatically falls back to a secondary-display overlay window after 750ms.
+ * Strictly restricted to `displayId != Display.DEFAULT_DISPLAY` (NEVER creates any simulated
+ * display or extra overlay on Display 0):
+ * 1. **Primary (`ExternalHudActivity` with full-display `launchBounds`)**:
+ *    Launches a dedicated, non-focusable, exclude-from-recents Activity onto the external display,
+ *    setting `LogicalDisplay.mHasContent = true` to break mirror mode while Genshin on Display 0
+ *    retains full focus and UHID gamepad input.
+ * 2. **Full-Bleed Promotion (`TYPE_APPLICATION_OVERLAY` at exact `realW × realH`)**:
+ *    If an OEM desktop/PC-mode ROM shrinks [ExternalHudActivity] into a smaller floating window
+ *    (or refuses Activity launches on a cast-only display), automatically covers 100% edge-to-edge
+ *    (`0,0 .. realW,realH`, `FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`) on that external
+ *    display while leaving [ExternalHudActivity] underneath to keep mirroring off.
  */
 class ExternalDisplayHudController(
     private val serviceContext: Context
@@ -135,7 +148,7 @@ class ExternalDisplayHudController(
     private var pendingLaunchDisplayId: Int = -1
     private var pendingLaunchAtMs: Long = 0L
     private var activeWindowManager: WindowManager? = null
-    private var fallbackHudView: JevTacticalHudView? = null
+    private var fullBleedOverlayView: JevTacticalHudView? = null
     private var fallbackRunnable: Runnable? = null
     private var latestTelemetry: JevHudTelemetry = JevHudTelemetry()
     private var started = false
@@ -144,7 +157,7 @@ class ExternalDisplayHudController(
         override fun onDisplayAdded(displayId: Int) {
             Log.i(TAG, "External display added: id=$displayId")
             refreshAttachment()
-            // Some Android 14/15 HDMI/DP & overlay displays report valid mode 100-400ms after onDisplayAdded.
+            // Some Android 14/15 HDMI/DP displays report valid mode 100-400ms after onDisplayAdded.
             mainHandler.postDelayed({
                 if (started && _status.value.takeoverEnabled && !_status.value.active) {
                     refreshAttachment()
@@ -165,7 +178,7 @@ class ExternalDisplayHudController(
 
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == activeDisplayId) {
-                fallbackHudView?.invalidate()
+                fullBleedOverlayView?.invalidate()
             }
             refreshAttachment()
         }
@@ -182,7 +195,6 @@ class ExternalDisplayHudController(
             onAttach = { displayId, w, h ->
                 mainHandler.post {
                     cancelFallbackTimer()
-                    removeFallbackOverlayOnly()
                     val desc = activeDisplayDesc
                     val finalW = if (w > 0) w else (desc?.widthPx ?: 0)
                     val finalH = if (h > 0) h else (desc?.heightPx ?: 0)
@@ -196,17 +208,27 @@ class ExternalDisplayHudController(
                         displayName = desc?.name ?: "Display#$displayId",
                         widthPx = finalW,
                         heightPx = finalH,
-                        modeLabel = "ACTIVITY",
+                        modeLabel = if (fullBleedOverlayView != null) "FULLBLEED" else "ACTIVITY",
                         lastError = ""
                     )
                 }
             },
             onDetach = { displayId ->
                 mainHandler.post {
-                    if (displayId == activeDisplayId && fallbackHudView == null) {
+                    if (displayId == activeDisplayId && fullBleedOverlayView == null) {
                         activeDisplayId = -1
                         _status.value = _status.value.copy(active = false, displayId = -1, modeLabel = "")
                     }
+                }
+            },
+            onShrunk = { displayId, winW, winH, realW, realH ->
+                mainHandler.post {
+                    if (!started || !_status.value.takeoverEnabled || displayId != activeDisplayId) return@post
+                    val targetDisplay = displayManager.getDisplay(displayId) ?: return@post
+                    val desc = activeDisplayDesc?.copy(widthPx = realW, heightPx = realH)
+                        ?: DisplayDescriptor(displayId, targetDisplay.name ?: "Display#$displayId", realW, realH, true, true)
+                    Log.i(TAG, "Promoting shrunk Activity (${winW}x${winH}) on display #$displayId to full-bleed ${realW}x${realH} layer")
+                    attachFullBleedOverlay(targetDisplay, desc, _status.value.availableCount, mode = "FULLBLEED")
                 }
             }
         )
@@ -237,7 +259,7 @@ class ExternalDisplayHudController(
         return next
     }
 
-    /** Explicitly forces an immediate re-scan & takeover of the best external display. */
+    /** Explicitly forces an immediate re-scan & full-screen takeover of the best external display. */
     fun forceGrabNow(): Boolean {
         _status.value = _status.value.copy(takeoverEnabled = true, lastError = "")
         detachCurrent()
@@ -248,7 +270,7 @@ class ExternalDisplayHudController(
     fun updateTelemetry(telemetry: JevHudTelemetry) {
         latestTelemetry = telemetry
         ExternalHudBus.publishTelemetry(telemetry)
-        fallbackHudView?.updateTelemetry(telemetry)
+        fullBleedOverlayView?.updateTelemetry(telemetry)
     }
 
     private fun listExternalDescriptors(): Pair<List<DisplayDescriptor>, Map<Int, Display>> {
@@ -301,7 +323,7 @@ class ExternalDisplayHudController(
         }
 
         val alreadyAttached = activeDisplayId == best.displayId &&
-            (ExternalHudBus.isActivityAttachedTo(best.displayId) || fallbackHudView != null)
+            (ExternalHudBus.isActivityAttachedTo(best.displayId) || fullBleedOverlayView != null)
         if (alreadyAttached) {
             _status.value = _status.value.copy(
                 active = true,
@@ -346,7 +368,7 @@ class ExternalDisplayHudController(
             )
             scheduleFallbackIfActivityNotAttached(display, desc, externalCount)
         } else {
-            attachFallbackOverlay(display, desc, externalCount)
+            attachFullBleedOverlay(display, desc, externalCount, mode = "OVERLAY")
         }
     }
 
@@ -362,11 +384,14 @@ class ExternalDisplayHudController(
                 )
             }
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(desc.displayId)
+            if (desc.widthPx > 0 && desc.heightPx > 0) {
+                options.setLaunchBounds(Rect(0, 0, desc.widthPx, desc.heightPx))
+            }
             serviceContext.startActivity(intent, options.toBundle())
-            Log.i(TAG, "Requested ExternalHudActivity launch on display #${desc.displayId} (${desc.name} ${desc.widthPx}x${desc.heightPx})")
+            Log.i(TAG, "Requested full-screen ExternalHudActivity on display #${desc.displayId} (${desc.name} ${desc.widthPx}x${desc.heightPx})")
             true
         }.getOrElse { err ->
-            Log.w(TAG, "ExternalHudActivity launch failed on display #${desc.displayId}: ${err.message}; falling back to overlay")
+            Log.w(TAG, "ExternalHudActivity launch failed on display #${desc.displayId}: ${err.message}; falling back to full-bleed overlay")
             false
         }
     }
@@ -381,8 +406,8 @@ class ExternalDisplayHudController(
             if (!started || !_status.value.takeoverEnabled) return@Runnable
             if (ExternalHudBus.isActivityAttachedTo(desc.displayId)) return@Runnable
             if (activeDisplayId != desc.displayId) return@Runnable
-            Log.w(TAG, "ExternalHudActivity did not attach to display #${desc.displayId} within ${ACTIVITY_ATTACH_TIMEOUT_MS}ms; using overlay fallback")
-            attachFallbackOverlay(display, desc, externalCount)
+            Log.w(TAG, "ExternalHudActivity did not attach to display #${desc.displayId} within ${ACTIVITY_ATTACH_TIMEOUT_MS}ms; using full-bleed overlay")
+            attachFullBleedOverlay(display, desc, externalCount, mode = "OVERLAY")
         }
         fallbackRunnable = r
         mainHandler.postDelayed(r, ACTIVITY_ATTACH_TIMEOUT_MS)
@@ -393,8 +418,13 @@ class ExternalDisplayHudController(
         fallbackRunnable = null
     }
 
-    private fun attachFallbackOverlay(display: Display, desc: DisplayDescriptor, externalCount: Int) {
-        removeFallbackOverlayOnly()
+    private fun attachFullBleedOverlay(
+        display: Display,
+        desc: DisplayDescriptor,
+        externalCount: Int,
+        mode: String
+    ) {
+        removeFullBleedOverlayOnly()
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -416,26 +446,35 @@ class ExternalDisplayHudController(
                 updateTelemetry(latestTelemetry)
             }
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                if (desc.widthPx > 0) desc.widthPx else WindowManager.LayoutParams.MATCH_PARENT,
+                if (desc.heightPx > 0) desc.heightPx else WindowManager.LayoutParams.MATCH_PARENT,
                 overlayType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
                     WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.OPAQUE
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
                 title = "TeyvatJevExternalHud"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    fitInsetsTypes = 0
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
             wm.addView(view, lp)
             activeDisplayId = display.displayId
             activeWindowManager = wm
-            fallbackHudView = view
+            fullBleedOverlayView = view
         }
 
         if (result.isSuccess) {
-            Log.i(TAG, "Attached fallback overlay HUD to external display #${desc.displayId} (${desc.name} ${desc.widthPx}x${desc.heightPx})")
+            Log.i(TAG, "Attached full-bleed HUD ($mode) to external display #${desc.displayId} (${desc.name} ${desc.widthPx}x${desc.heightPx})")
             _status.value = _status.value.copy(
                 active = true,
                 displayId = desc.displayId,
@@ -443,12 +482,12 @@ class ExternalDisplayHudController(
                 widthPx = desc.widthPx,
                 heightPx = desc.heightPx,
                 availableCount = externalCount,
-                modeLabel = "OVERLAY",
+                modeLabel = mode,
                 lastError = ""
             )
         } else {
             val err = result.exceptionOrNull()?.message ?: "attach failed"
-            Log.w(TAG, "Failed to attach JEV HUD to display #${desc.displayId}: $err")
+            Log.w(TAG, "Failed to attach full-bleed HUD to display #${desc.displayId}: $err")
             _status.value = _status.value.copy(
                 active = false,
                 displayId = -1,
@@ -459,10 +498,10 @@ class ExternalDisplayHudController(
         }
     }
 
-    private fun removeFallbackOverlayOnly() {
-        val v = fallbackHudView
+    private fun removeFullBleedOverlayOnly() {
+        val v = fullBleedOverlayView
         val wm = activeWindowManager
-        fallbackHudView = null
+        fullBleedOverlayView = null
         activeWindowManager = null
         if (v != null && wm != null) {
             runCatching { wm.removeViewImmediate(v) }
@@ -474,7 +513,7 @@ class ExternalDisplayHudController(
     private fun detachCurrent() {
         cancelFallbackTimer()
         ExternalHudBus.requestClose()
-        removeFallbackOverlayOnly()
+        removeFullBleedOverlayOnly()
         activeDisplayId = -1
         activeDisplayDesc = null
         pendingLaunchDisplayId = -1

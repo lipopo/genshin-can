@@ -84,4 +84,27 @@ class JevExternalHudTest {
         assertTrue(near[0].corridorConfidence > 0f)
         assertTrue(near[0].maxObstacleRisk >= 0.7f)
     }
+
+    @Test
+    fun resolutionDrivenScaleAndShrunkWindowDetectionFillExternalMonitors() {
+        // 1920x1080 stays WIDE_COCKPIT even if an OEM reports tablet-high density (2.5)
+        assertEquals(HudLayoutTier.WIDE_COCKPIT, HudLayoutTier.classify(1920, 1080, 2.5f))
+
+        // Scale tracks actual pixel resolution cleanly from 720p -> 1080p -> 1440p -> 4K
+        val s720 = HudScaleMetrics.forViewport(1280, 720)
+        val s1080 = HudScaleMetrics.forViewport(1920, 1080)
+        val s1440 = HudScaleMetrics.forViewport(2560, 1440)
+        val s4k = HudScaleMetrics.forViewport(3840, 2160)
+        assertEquals(1.0f, s720.uiScale, 1e-3f)
+        assertEquals(1.5f, s1080.uiScale, 1e-3f)
+        assertEquals(2.0f, s1440.uiScale, 1e-3f)
+        assertEquals(3.0f, s4k.uiScale, 1e-3f)
+
+        // Shrunk or offset Freeform/PC-Mode window detector triggers below 94% or non-zero top bar offset
+        assertTrue(ExternalWindowFitCheck.isShrunk(1280, 720, 1920, 1080))
+        assertTrue(ExternalWindowFitCheck.isShrunk(1920, 960, 1920, 1080))
+        assertTrue(ExternalWindowFitCheck.isShrunk(1920, 1080, 1920, 1080, offsetX = 0, offsetY = 52))
+        assertTrue(!ExternalWindowFitCheck.isShrunk(1920, 1080, 1920, 1080))
+        assertTrue(!ExternalWindowFitCheck.isShrunk(1900, 1060, 1920, 1080))
+    }
 }
