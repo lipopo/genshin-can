@@ -131,6 +131,40 @@ class UnifiedSpatialExperienceMemory(
     @Synchronized
     fun size(): Int = cells.size
 
+    @Synchronized
+    fun snapshotHudCells(
+        centerX: Float,
+        centerY: Float,
+        mapId: Int = 2,
+        layer: Int = 0,
+        radiusUnits: Float = 800f,
+        maxCells: Int = 180
+    ): List<HudSpatialCell> {
+        if (cells.isEmpty()) return emptyList()
+        val out = ArrayList<HudSpatialCell>(minOf(cells.size, maxCells))
+        for (r in cells.values) {
+            if (r.key.mapId != mapId || r.key.layer != layer) continue
+            val wx = (r.key.cx + 0.5f) * cellSize
+            val wy = (r.key.cy + 0.5f) * cellSize
+            if (abs(wx - centerX) > radiusUnits || abs(wy - centerY) > radiusUnits) continue
+            var maxObs = 0f
+            for (b in r.obstacleBins) if (b > maxObs) maxObs = b
+            out.add(
+                HudSpatialCell(
+                    worldX = wx,
+                    worldY = wy,
+                    corridorCos = r.corridorCos,
+                    corridorSin = r.corridorSin,
+                    corridorConfidence = r.corridorConfidence,
+                    maxObstacleRisk = maxObs,
+                    visits = r.visits
+                )
+            )
+            if (out.size >= maxCells) break
+        }
+        return out
+    }
+
     /**
      * Builds the exact 16D `kinMem16` vector consumed by `JevUnifiedMoENet` V2:
      * `[0..1] vxNorm, vyNorm`

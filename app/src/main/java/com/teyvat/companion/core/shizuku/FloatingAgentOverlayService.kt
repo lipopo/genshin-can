@@ -60,6 +60,9 @@ class FloatingAgentOverlayService : Service() {
     private lateinit var btnToggleLoot: TextView
     private lateinit var btnSpatialMode: TextView
     private lateinit var btnSpatialDebug: TextView
+    private lateinit var btnExternalHud: TextView
+    private lateinit var btnGrabExternalHud: TextView
+    private lateinit var externalHudController: ExternalDisplayHudController
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var expanded = false
@@ -109,6 +112,9 @@ class FloatingAgentOverlayService : Service() {
         rootContainer.addView(panelView)
         windowManager.addView(rootContainer, params)
 
+        externalHudController = ExternalDisplayHudController(this)
+        externalHudController.start(autoTakeover = true)
+
         observeBrainState()
     }
 
@@ -120,6 +126,12 @@ class FloatingAgentOverlayService : Service() {
             }
             ACTION_EXPAND -> setExpanded(true)
             ACTION_COLLAPSE -> setExpanded(false)
+            ACTION_TOGGLE_EXTERNAL_HUD -> if (::externalHudController.isInitialized) {
+                externalHudController.toggleTakeover()
+            }
+            ACTION_GRAB_EXTERNAL_HUD -> if (::externalHudController.isInitialized) {
+                externalHudController.forceGrabNow()
+            }
         }
         return START_STICKY
     }
@@ -127,6 +139,11 @@ class FloatingAgentOverlayService : Service() {
     override fun onDestroy() {
         _isRunning.value = false
         uiScope.cancel()
+        runCatching {
+            if (::externalHudController.isInitialized) {
+                externalHudController.stop()
+            }
+        }
         runCatching {
             if (::rootContainer.isInitialized) {
                 windowManager.removeView(rootContainer)
@@ -143,8 +160,49 @@ class FloatingAgentOverlayService : Service() {
             brain().snapshot.collect { snap ->
                 updateBallAppearance(snap)
                 updatePanelWidgets(snap)
+                // Keep external HUD status synced even while idle/between traversal steps
+                val curHud = brain().hudTelemetry.value
+                externalHudController.updateTelemetry(
+                    curHud.copy(
+                        running = snap.running,
+                        missionLabel = snap.mission?.labelZh ?: curHud.missionLabel,
+                        specialistLabel = snap.specialist.labelZh,
+                        statusLine = snap.statusLine,
+                        recentLogs = snap.recentLogs.take(8)
+                    )
+                )
             }
         }
+        uiScope.launch {
+            brain().hudTelemetry.collect { telemetry ->
+                externalHudController.updateTelemetry(telemetry)
+            }
+        }
+        uiScope.launch {
+            externalHudController.status.collect { ext ->
+                updateExternalHudWidgets(ext)
+            }
+        }
+    }
+
+    private fun updateExternalHudWidgets(ext: ExternalHudStatus) {
+        if (!::btnExternalHud.isInitialized) return
+        btnExternalHud.text = ext.badgeLabel()
+        btnExternalHud.background = roundRectDrawable(
+            when {
+                ext.active -> "#1C4A3B"
+                ext.takeoverEnabled -> "#1F3554"
+                else -> "#2A2E3B"
+            },
+            when {
+                ext.active -> "#3EE29A"
+                ext.takeoverEnabled -> "#5EC2FF"
+                else -> "#4C556A"
+            },
+            dp(1),
+            dp(8)
+        )
+        btnGrabExternalHud.text = if (ext.active) "↻ 重抢外屏" else "🖥 抢占外屏"
     }
 
     private fun setExpanded(expand: Boolean) {
@@ -406,6 +464,27 @@ class FloatingAgentOverlayService : Service() {
         panel.addView(spatialRow)
         panel.addView(vSpace(dp(6)))
 
+        // 4b. External Display HUD Takeover Strip (only renders on external display, controlled here)
+        val extHudRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        btnExternalHud = makeToggleChip("外屏HUD: 待机(未接外屏)") {
+            if (::externalHudController.isInitialized) {
+                externalHudController.toggleTakeover()
+            }
+        }
+        btnGrabExternalHud = makeActionBtn("🖥 抢占外屏", "#234268", "#E8F4FF") {
+            if (::externalHudController.isInitialized) {
+                externalHudController.forceGrabNow()
+            }
+        }
+        extHudRow.addView(btnExternalHud, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f))
+        extHudRow.addView(hSpace(dp(6)))
+        extHudRow.addView(btnGrabExternalHud, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f))
+        panel.addView(extHudRow)
+        panel.addView(vSpace(dp(6)))
+
         // 5. Compact Live Log Box
         val logScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(76))
@@ -601,6 +680,8 @@ class FloatingAgentOverlayService : Service() {
         const val ACTION_STOP = "com.teyvat.companion.action.OVERLAY_STOP"
         const val ACTION_EXPAND = "com.teyvat.companion.action.OVERLAY_EXPAND"
         const val ACTION_COLLAPSE = "com.teyvat.companion.action.OVERLAY_COLLAPSE"
+        const val ACTION_TOGGLE_EXTERNAL_HUD = "com.teyvat.companion.action.TOGGLE_EXTERNAL_HUD"
+        const val ACTION_GRAB_EXTERNAL_HUD = "com.teyvat.companion.action.GRAB_EXTERNAL_HUD"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

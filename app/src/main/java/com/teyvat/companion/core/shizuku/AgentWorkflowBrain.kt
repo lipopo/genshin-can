@@ -244,6 +244,9 @@ class AgentWorkflowBrain(
     private val _snapshot = MutableStateFlow(AgentBrainSnapshot())
     val snapshot: StateFlow<AgentBrainSnapshot> = _snapshot.asStateFlow()
 
+    private val _hudTelemetry = MutableStateFlow(JevHudTelemetry())
+    val hudTelemetry: StateFlow<JevHudTelemetry> = _hudTelemetry.asStateFlow()
+
     @Volatile
     private var activeJob: Job? = null
 
@@ -601,6 +604,9 @@ class AgentWorkflowBrain(
         private var lastMoeVisualRefreshTick = -99
         private var lastMoeNavPred: JevUnifiedMoENet.NavPrediction? = null
         private var lastMoeKinMem16: FloatArray = FloatArray(16)
+        private val hudTrail = ArrayDeque<Pair<Float, Float>>()
+        private val hudRewards = ArrayDeque<Float>()
+        private var lastFixNcc = 0f
         private val pivotGuard = PivotGuard()
         private val pilot = if (gathering || mission == AgentMissionType.SMART_NAVIGATE || mission == AgentMissionType.CLEAR_CAMP)
             OverlandPilot(stallModel) else null
@@ -1078,9 +1084,16 @@ class AgentWorkflowBrain(
                                 mapPrior = null
                                 missedFixes = 0
                                 lowNccStreak = if (fix.ncc < 0.48f) lowNccStreak + 1 else 0
+                                lastFixNcc = fix.ncc
                                 liveX = fix.pos.x
                                 liveY = fix.pos.y
                                 hasGps = true
+                                if (hudTrail.isEmpty() ||
+                                    kotlin.math.hypot((liveX - hudTrail.last().first).toDouble(), (liveY - hudTrail.last().second).toDouble()) >= 2.0
+                                ) {
+                                    hudTrail.addLast(liveX to liveY)
+                                    while (hudTrail.size > 160) hudTrail.removeFirst()
+                                }
                                 lastTrustedFixTick = tick
                                 forceNextGlobalSnap = false
                                 lastGpsTick = tick
@@ -1813,10 +1826,91 @@ class AgentWorkflowBrain(
                                     pred.routing.gateWeights,
                                     rIntrinsic
                                 )
+                                hudRewards.addLast(rIntrinsic)
+                                while (hudRewards.size > 40) hudRewards.removeFirst()
                             } else {
                                 unifiedExpLogger?.discardPending()
                             }
                         }
+                        // Publish unified telemetry snapshot to External Display Tactical HUD
+                        val expWeights6 = FloatArray(6)
+                        val banditBiases6 = FloatArray(6)
+                        lastMoeNavPred?.let { mp ->
+                            for (k in mp.routing.topExperts.indices) {
+                                val e = mp.routing.topExperts[k]
+                                if (e in expWeights6.indices) expWeights6[e] = mp.routing.gateWeights.getOrElse(k) { 0f }
+                            }
+                        }
+                        moeNet?.let { mn ->
+                            for (e in banditBiases6.indices) banditBiases6[e] = mn.routerBandit.biasFor(JevUnifiedMoENet.TASK_NAV, e)
+                        }
+                        val snapNow = _snapshot.value
+                        _hudTelemetry.value = JevHudTelemetry(
+                            updatedEpochMs = observedAt,
+                            running = snapNow.running,
+                            tick = tick,
+                            missionLabel = mission.labelZh,
+                            specialistLabel = snapNow.specialist.labelZh,
+                            statusLine = snapNow.statusLine,
+                            hasGps = hasGps,
+                            worldX = liveX,
+                            worldY = liveY,
+                            mapId = liveMapId,
+                            layer = liveLayer,
+                            headingRad = headingRadNow,
+                            gpsNcc = lastFixNcc,
+                            targetName = targetName,
+                            targetX = navTargetX,
+                            targetY = navTargetY,
+                            hasTarget = true,
+                            remainingDistUnits = position.distanceTo(target),
+                            trail = hudTrail.toList(),
+                            waypoints = waypoints.map { it.x to it.y },
+                            waypointIndex = wpIdx,
+                            spatialCells = spatialExpMem.snapshotHudCells(liveX, liveY, liveMapId, liveLayer),
+                            clearSectors5 = floatArrayOf(
+                                fusedFeat.clearFarLeft,
+                                fusedFeat.clearLeft,
+                                fusedFeat.clearCenter,
+                                fusedFeat.clearRight,
+                                fusedFeat.clearFarRight
+                            ),
+                            hpRatio = fusedFeat.hpRatio,
+                            staminaRatio = fusedFeat.staminaRatio,
+                            staminaSwimFeasible = fusedFeat.v8.staminaSwimFeasible,
+                            staminaClimbFeasible = fusedFeat.v8.staminaClimbFeasible,
+                            postureLabel = fusedFeat.postureLabel,
+                            motionFlow = fusedFeat.motionFlow,
+                            stuckScore = fusedFeat.stuckScore,
+                            localRevisitDensity = localRevisitDensity,
+                            netProgress10s = netProgress10sNorm,
+                            combatDangerScore = fusedFeat.combatDangerScore,
+                            visGate = moeNet?.cachedVisualGate(liveSession.observedMs) ?: 0f,
+                            kinMemCorridorConf = lastMoeKinMem16[7],
+                            kinMemObstacleAhead = lastMoeKinMem16[8],
+                            moeMode = moeMode,
+                            moeDomain = "NAV",
+                            moeExpertWeights = expWeights6,
+                            moeBanditBiases = banditBiases6,
+                            moeTopExperts = lastMoeNavPred?.routing?.topExperts ?: IntArray(0),
+                            moeLatencyUs = (lastMoeNavPred?.routing?.latencyNs ?: 0L) / 1000L,
+                            trav12Probs = lastMoeNavPred?.trav12Probs ?: FloatArray(0),
+                            rawLx = core.rawProposal.lx,
+                            rawLy = core.rawProposal.ly,
+                            rawRx = core.rawProposal.rx,
+                            execLx = finalLx,
+                            execLy = finalLy,
+                            execRx = finalRx,
+                            execButtonsMask = finalMask,
+                            execRt = finalRt,
+                            overriddenByRules = !action.sameCommand(core.rawProposal),
+                            gatherReceipts = gather?.route?.receipts ?: snapNow.lootInteractions,
+                            spatialCellCount = spatialExpMem.size(),
+                            experienceCount = unifiedExpLogger?.count() ?: 0,
+                            recentRewards = hudRewards.toList(),
+                            uiRouteSummary = uiRouteStore.summaryLine(),
+                            recentLogs = snapNow.recentLogs.take(8)
+                        )
                     }
 
                     WorkflowBrainRouter.RouteAction.IDLE_MONITOR -> {
