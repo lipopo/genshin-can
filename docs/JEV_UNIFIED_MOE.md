@@ -174,3 +174,26 @@ adb -s farmer-pad:5555 shell am start -W \
 | **V2 MoE + BC (`E=6, K=2`)** | `3.81e-6` / `1.61e-6` / `1.91e-6` | `1.47e-4` / **`8.29e-3`** | `302/399 µs` · `290/420 µs` · `9.45 ms P50` |
 | **V2 MoE + IQL RL (`E=6, K=2`)** | **`5.89e-7`** / `1.31e-6` / `1.91e-6` | **`9.82e-5`** / `2.52e-2` | **`265/454 µs`** · **`257/361 µs`** · **`6.55/8.45 ms`** |
 | **V2 Continual 冻结 `E0,E4`** | `1.91e-6` / **`5.66e-7`** / **`1.43e-6`** | `2.08e-4` / `2.29e-2` | `267/382 µs` · `261/372 µs` · `8.42/11.20 ms` |
+
+---
+
+## 6. `farmer-pad:5555` 真机端到端完整实测报告（Phase A / B / C）
+
+测试设备：`farmer-pad:5555`（联想 `TB320FC`，2560×1600，温度 `33.7–34.4°C`，电量 `50%`，原神国服 `com.miHoYo.Yuanshen` + 助手 `com.teyvat.companion`，内置 `jev_unified_moe_v2` INT8 `619 KB`）。
+
+### 6.1 实机测试 1：Phase A 声明式 UI 路由与前后核验（`SWITCH_TO_GAMEPAD`）
+- **实机暴露并即时修复的两个真实 Bug**：
+  1. 角色面对亮白天天空打开 `设置 / 控制` 时，左侧磨砂背景亮度达 `150..185`，原 `GenshinScreenStateClassifier`（`< 150` 阈值）将其误判为 `提瓦特大地图`；Phase A 的 `UiTransitionVerifier` 立即捕获并写入 `ui_route_memory.csv`（`PAIMON_OPEN_SETTINGS: 非预期跳转：派蒙菜单 → 提瓦特大地图/UNKNOWN`）。修复磨砂亮度阈值（`< 185`）并联合右上角 `[X]` 校验后准确识别。
+  2. `UiInteractionSpecialist.handleBlockingState` 退出菜单时混淆了「虚拟手柄已连接」与「游戏实际处于触屏模式」，在触屏设置页误发被忽略的 `BTN_A`。修复为严格依据 `snapshot.controlMode == XBOX_GAMEPAD` 决定按键或触屏关闭，且 `SWITCH_TO_GAMEPAD` 入口可直接从设置页接管。
+- **修复后实机复测结果**：**15 秒全自动一次通过**（`FINISH [SUCCESS] 环境自检完成：已核验 Xbox 手柄模式`），截图确认大世界 `RB/RT/Y/B/A/LB+B` 全部生效，`ui_route_memory.csv` 落盘核验记录：
+  - `TOUCH_OPEN_PAIMON`：`1/1` 成功，`1372 ms`
+  - `SETTINGS_SWITCH_TO_GAMEPAD`：`1/1` 成功，`2656 ms`
+  - `SETTINGS_EXIT_TO_PAIMON`：`1/1` 成功，`1502 ms`
+  - `PAIMON_EXIT_TO_GAMEPAD`：`1/1` 成功，`1603 ms`
+
+### 6.2 实机测试 2：Phase B + C（`WORLD_GATHER` 90 步 + `--es moe_mode SHADOW`）
+- **真机 ARM CPU 单步推理延迟**：`moe_shadow domain=nav MoE[3,2|0.86,0.14] m=2 ax=(0.22,-0.97,0.08) mem=7` 实测 **`936 µs`（`0.94 ms`）**，亚毫秒级完成稀疏 Top-2 推理。
+- **双频 3D 视觉融合与 16D 记忆注入实机生效**：
+  - `jev_unified_experience.jsonl` 实时采集 **63 条**标准四元组转移（`89.9 KB`），其中 **42 / 63（66.7%）** 携带有效缓存 3D 视觉 Token（`vis_valid = 1`），`kin_mem16[15] = 1.0` 且实测动态注入历史走廊向量（如 `cos=0.139, sin=0.990, conf=0.15`），内在奖励范围 `[-2.40, +1.83]`。
+  - `unified_spatial_memory.csv` 实时沉淀 **7 个**大世界空间网格 `(mapId=2, layer=0, cx=429..434, cy=586..589)` 的 EMA 走廊方向与访问次数。
+  - 本次 90 步实测同步完成 **1 次真机自主材料采集与 OCR 回执确认**（`gather_ledger.csv`: 节点 `#24876, RECEIPT`），到达 90 步预算后安全停机（`FINISH [TIMEOUT]`，无失控输入）。
